@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifndef RMW_ROSE_CPP__IDENTIFIER_HPP_
+#define RMW_ROSE_CPP__IDENTIFIER_HPP_
+
+// Implementation identifier string, compared by rmw on every typed handle to
+// guard against mixing rmw implementations. Every handle ROSE creates stores
+// this, and every entry point checks it.
+extern const char * const rose_identifier;
+
+// Serialization format token. ROSE never serializes, but rcl requires a
+// non-null format string, so we advertise our own.
+extern const char * const rose_serialization_format;
+
+#endif  // RMW_ROSE_CPP__IDENTIFIER_HPP_

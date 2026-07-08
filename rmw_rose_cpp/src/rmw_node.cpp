@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <sys/ioctl.h>
+
+#include <cstring>
+#include <new>
+
+#include "rcutils/strdup.h"
+#include "rmw/allocators.h"
+#include "rmw/error_handling.h"
+#include "rmw/rmw.h"
+
+#include "rmw_rose_cpp/identifier.hpp"
+#include "rmw_rose_cpp/rose_context.hpp"
+#include "rmw_rose_cpp/rose_types.hpp"
+#include "rmw_rose_cpp/rose_ioctl.h"
+
+extern "C"
+{
+
+rmw_node_t *
+rmw_create_node(rmw_context_t * context, const char * name, const char * namespace_)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(context, nullptr);
+  RMW_CHECK_ARGUMENT_FOR_NULL(name, nullptr);
+  RMW_CHECK_ARGUMENT_FOR_NULL(namespace_, nullptr);
+  if (context->implementation_identifier != rose_identifier) {
+    RMW_SET_ERROR_MSG("expected rose context");
+    return nullptr;
+  }
+  auto ctx = reinterpret_cast<RoseContextImpl *>(context->impl);
+
+  struct rose_node_info kinfo;
+  memset(&kinfo, 0, sizeof(kinfo));
+  strncpy(kinfo.name, name, ROSE_NODE_NAME_MAX - 1);
+  if (ioctl(ctx->rose_fd, ROSE_CREATE_NODE, &kinfo) < 0) {
+    RMW_SET_ERROR_MSG("ROSE_CREATE_NODE ioctl failed");
+    return nullptr;
+  }
+
+  rmw_node_t * node = rmw_node_allocate();
+  if (!node) {
+    RMW_SET_ERROR_MSG("failed to allocate node");
+    return nullptr;
+  }
+
+  auto info = new (std::nothrow) RoseNodeInfo();
+  if (!info) {
+    rmw_node_free(node);
+    RMW_SET_ERROR_MSG("failed to allocate node impl");
+    return nullptr;
+  }
+  info->ctx = ctx;
+  info->node_id = kinfo.node_id;
+
+  // Graph changes are signaled through this guard condition.
+  info->graph_guard_condition = rmw_create_guard_condition(context);
+  if (!info->graph_guard_condition) {
+    delete info;
+    rmw_node_free(node);
+    return nullptr;
+  }
+
+  node->implementation_identifier = rose_identifier;
+  node->data = info;
+  node->context = context;
+
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  node->name = rcutils_strdup(name, alloc);
+  node->namespace_ = rcutils_strdup(namespace_, alloc);
+  if (!node->name || !node->namespace_) {
+    rmw_destroy_node(node);
+    RMW_SET_ERROR_MSG("failed to copy node name/namespace");
+    return nullptr;
+  }
+  return node;
+}
+
+rmw_ret_t
+rmw_destroy_node(rmw_node_t * node)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  if (node->implementation_identifier != rose_identifier) {
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+  }
+  auto info = static_cast<RoseNodeInfo *>(node->data);
+  if (info) {
+    if (info->graph_guard_condition) {
+      rmw_destroy_guard_condition(info->graph_guard_condition);
+    }
+    if (info->ctx) {
+      ioctl(info->ctx->rose_fd, ROSE_DESTROY_NODE, (unsigned long)info->node_id);
+    }
+    delete info;
+  }
+  rcutils_allocator_t alloc = rcutils_get_default_allocator();
+  if (node->name) {
+    alloc.deallocate(const_cast<char *>(node->name), alloc.state);
+  }
+  if (node->namespace_) {
+    alloc.deallocate(const_cast<char *>(node->namespace_), alloc.state);
+  }
+  rmw_node_free(node);
+  return RMW_RET_OK;
+}
+
+const rmw_guard_condition_t *
+rmw_node_get_graph_guard_condition(const rmw_node_t * node)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, nullptr);
+  auto info = static_cast<RoseNodeInfo *>(node->data);
+  if (!info) {
+    return nullptr;
+  }
+  return info->graph_guard_condition;
+}
+
+}  // extern "C"

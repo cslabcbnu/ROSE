@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://relaxng.org/ns/structure/1.0"?>
+<package format="3">
+  <name>rmw_rose_cpp</name>
+  <version>2.0.0</version>
+  <description>
+    ROSE: a kernel-owned Topic Runtime rmw implementation for ROS 2.
+    Replaces the DDS data plane with a kernel shared-memory IPC (rose_core.ko).
+  </description>
+  <maintainer email="rose@example.com">ROSE</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rmw</depend>
+  <depend>rcutils</depend>
+  <depend>rcpputils</depend>
+  <depend>rosidl_runtime_c</depend>
+  <depend>rosidl_typesupport_introspection_c</depend>
+  <depend>rosidl_typesupport_introspection_cpp</depend>
+
+  <export>
+    <rmw_implementation/>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
