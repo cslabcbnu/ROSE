@@ -279,4 +279,110 @@ struct rose_graph_topics {
 #define ROSE_GET_NODES       _IOW (ROSE_MAGIC, 11, uintptr_t)
 #define ROSE_GET_TOPICS      _IOW (ROSE_MAGIC, 12, uintptr_t)
 
+/* ═══════════════════════════════════════════════════════════════════════
+ * Phase 2 — message-centric zero-copy (design: docs/ROSE_v2_Phase2_Design.md)
+ *
+ * Phase 1 (above) keeps the arena in the TOPIC and copies messages into it at
+ * publish time (flatten, 1-copy). Phase 2 moves the arena into the NODE: the
+ * hooked allocator materializes messages directly in the node's arena (topic
+ * unknown at alloc time), and publish only registers a slot->topic mapping in
+ * kernel tables (0-copy on the publisher side). The Phase 1 definitions remain
+ * so the two data planes can coexist during the transition and for baseline
+ * comparison; Phase 2 uses a disjoint ioctl range (20+).
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── Node vaddr band (design 5.1) ──
+ * Each node gets a fixed 4GB virtual window so that absolute pointers inside
+ * messages (std::vector/std::string internals) stay valid across every process
+ * that maps the node's arena. 128TB user space / 4GB ~= 30k nodes.
+ */
+#define ROSE_SYSTEM_BASE     0x500000000000ULL
+#define ROSE_NODE_STRIDE     0x100000000ULL          /* 4 GB per node */
+#define ROSE_NODE_BASE_VADDR(id) \
+	(ROSE_SYSTEM_BASE + (__u64)(id) * ROSE_NODE_STRIDE)
+
+/* Node arena internal layout (VMA-relative offsets). */
+#define ROSE_P2_META_OFF     0x0                      /* [0 .. 4KB) header */
+#define ROSE_P2_META_SIZE    0x1000
+#define ROSE_P2_LUT_OFF      ROSE_P2_META_SIZE        /* page->slot LUT (5.7) */
+#define ROSE_P2_SLOT_NONE    0xFFFF                   /* LUT empty marker */
+
+/* Size threshold (design 5.3): only allocations larger than this are routed to
+ * the node arena; smaller ones fall through to libc malloc. Kept here so the
+ * kernel and the heap hook agree. */
+#define ROSE_P2_SIZE_THRESHOLD  1024
+
+/* ── Phase 2 request structs ──
+ * All offsets/addresses are within the calling node's arena unless noted.
+ */
+
+/* ALLOC_SLOT_P2: hooked malloc asks the kernel for one slot of `size` bytes.
+ * Kernel bumps the node arena, stamps the page->slot LUT, and returns the
+ * slot id plus the VMA-relative payload offset. Userspace computes the absolute
+ * pointer as node_base_vaddr + payload_off. One malloc == one slot in phase 2
+ * stage 1 (no TLS chunking yet), which keeps ptr->slot reverse lookup exact. */
+struct rose_p2_alloc {
+	__u64 size;          /* in:  requested bytes */
+	__u32 slot_id;       /* out: assigned slot */
+	__u32 _pad;
+	__u64 payload_off;   /* out: VMA-relative payload start */
+};
+
+/* FREE_SLOT: hooked free hands back a slot. The kernel checks ref_count and
+ * unrecv_subs; if either is nonzero the slot goes ZOMBIE and physical reclaim
+ * is deferred, otherwise it is freed immediately (design 5.2). */
+struct rose_p2_free {
+	__u32 slot_id;       /* in: slot to release */
+	__u32 _pad;
+};
+
+/* PUBLISH_P2: assign a topic to an already-materialized slot and register it in
+ * the topic-global table. No payload copy. */
+struct rose_p2_publish {
+	__u32 slot_id;       /* in:  slot to publish */
+	__u32 topic_id;      /* in:  destination topic */
+	__u64 msg_size;      /* in:  logical message size */
+	__u32 seq;           /* out: assigned sequence */
+	__u32 _pad;
+};
+
+/* TAKE_P2: subscriber pulls the next entry for a topic from the topic-global
+ * table. The kernel returns which node/slot holds it and its absolute vaddr;
+ * userspace lazily maps that node's arena (design 5.5) then reads directly. */
+struct rose_p2_take {
+	__u32 topic_id;      /* in:  topic to read */
+	__u32 _pad0;
+	__u32 src_node_id;   /* out: node whose arena holds the message */
+	__u32 slot_id;       /* out: slot within that node */
+	__u64 vaddr;         /* out: absolute address to read from */
+	__u64 msg_size;      /* out: logical size */
+	__u32 seq;           /* out: sequence */
+	__u32 taken;         /* out: 1 if a message was returned, else 0 */
+};
+
+/* RETURN_SLOT_P2: subscriber signals it is done with a taken slot. Drops
+ * ref_count; if the slot was ZOMBIE and counts reach zero, it is reclaimed. */
+struct rose_p2_return {
+	__u32 src_node_id;   /* in: node whose slot was taken */
+	__u32 slot_id;       /* in: slot to release */
+};
+
+/* MAP_NODE: subscriber asks to map another node's arena into its own address
+ * space at that node's fixed band (design 5.5 lazy mapping). After this, the
+ * subscriber mmaps /dev/rose with offset encoding the target node id. */
+struct rose_p2_map_node {
+	__u32 node_id;       /* in:  node whose arena to map */
+	__u32 _pad;
+	__u64 vaddr;         /* out: base vaddr it will be mapped at */
+	__u64 size;          /* out: mappable size */
+};
+
+/* ── Phase 2 ioctls (disjoint range, 20+) ── */
+#define ROSE_ALLOC_SLOT_P2   _IOWR(ROSE_MAGIC, 20, struct rose_p2_alloc)
+#define ROSE_FREE_SLOT       _IOW (ROSE_MAGIC, 21, struct rose_p2_free)
+#define ROSE_PUBLISH_P2      _IOWR(ROSE_MAGIC, 22, struct rose_p2_publish)
+#define ROSE_TAKE_P2         _IOWR(ROSE_MAGIC, 23, struct rose_p2_take)
+#define ROSE_RETURN_SLOT_P2  _IOW (ROSE_MAGIC, 24, struct rose_p2_return)
+#define ROSE_MAP_NODE        _IOWR(ROSE_MAGIC, 25, struct rose_p2_map_node)
+
 #endif /* ROSE_IOCTL_H */
