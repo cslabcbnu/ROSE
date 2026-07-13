@@ -1,6 +1,9 @@
 # ROSE Phase 2 heap hook (LD_PRELOAD)
 CC      ?= gcc
-CFLAGS  ?= -O2 -fPIC -Wall -Wextra -fvisibility=hidden
+# NOTE: do NOT use -fvisibility=hidden here. This is an LD_PRELOAD interposer;
+# malloc/free/calloc/realloc MUST be exported (default visibility) so the dynamic
+# linker binds them ahead of libc. Hiding them silently disables all hooking.
+CFLAGS  ?= -O2 -fPIC -Wall -Wextra
 INCLUDES = -I../kernel
 LDFLAGS  = -shared -ldl -lpthread
 
@@ -15,3 +18,7 @@ clean:
 	rm -f $(TARGET)
 
 .PHONY: all clean
+
+# standalone hook unit test (links against the hook)
+test_heaphook: test_heaphook.c $(TARGET)
+	$(CC) -O2 $(INCLUDES) $< -o $@ -L. -lrose_heaphook -Wl,-rpath,.
