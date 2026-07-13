@@ -744,13 +744,16 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 	return 0;
 }
 
-/* FREE_SLOT: hooked free hands back a publisher slot. If still referenced, go
- * ZOMBIE (defer); else free immediately (design 5.2). */
+/* FREE_SLOT: hooked free hands back a publisher slot. Userspace passes the
+ * payload offset; we reverse-look-up the slot via the page->slot LUT (design
+ * 5.7). If still referenced, go ZOMBIE (defer); else free immediately (5.2). */
 static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 {
 	struct rose_p2_free fr;
 	struct rose_node *n = NULL;
 	struct rose_slot *s;
+	u64 page;
+	u32 sid;
 	int i;
 
 	if (copy_from_user(&fr, uarg, sizeof(fr)))
@@ -766,11 +769,28 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 	mutex_unlock(&g_nodes_lock);
 	if (!n)
 		return -ENODEV;
-	if (fr.slot_id >= n->slot_cap)
+
+	/* offset must land inside the payload area */
+	if (fr.payload_off < n->payload_off ||
+	    fr.payload_off >= n->payload_off + n->payload_size)
 		return -EINVAL;
 
 	mutex_lock(&n->lock);
-	s = &n->slots[fr.slot_id];
+
+	/* reverse lookup: payload-relative page -> slot id via LUT */
+	page = (fr.payload_off - n->payload_off) >> PAGE_SHIFT;
+	if (page >= n->lut_pages) {
+		mutex_unlock(&n->lock);
+		return -EINVAL;
+	}
+	sid = n->lut[page];
+	if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
+		/* not an arena-owned pointer (already freed or never a slot) */
+		mutex_unlock(&n->lock);
+		return 0;
+	}
+
+	s = &n->slots[sid];
 	if (atomic_read(&s->ref_count) > 0 || s->unrecv_subs > 0) {
 		s->state = ROSE_S_ZOMBIE;   /* defer physical reclaim */
 	} else {
@@ -779,7 +799,12 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 		s->topic_id = -1;
 		s->owner = NULL;
 	}
+
+	fr.slot_id = sid;
 	mutex_unlock(&n->lock);
+
+	if (copy_to_user(uarg, &fr, sizeof(fr)))
+		return -EFAULT;
 	return 0;
 }
 

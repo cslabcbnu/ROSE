@@ -328,11 +328,14 @@ struct rose_p2_alloc {
 	__u64 payload_off;   /* out: VMA-relative payload start */
 };
 
-/* FREE_SLOT: hooked free hands back a slot. The kernel checks ref_count and
- * unrecv_subs; if either is nonzero the slot goes ZOMBIE and physical reclaim
- * is deferred, otherwise it is freed immediately (design 5.2). */
+/* FREE_SLOT: hooked free hands back a slot. Userspace passes the payload offset
+ * (VMA-relative); the kernel reverse-looks-up the slot via its page->slot LUT
+ * (design 5.7), then checks ref_count and unrecv_subs. If either is nonzero the
+ * slot goes ZOMBIE and physical reclaim is deferred, otherwise it is freed
+ * immediately (design 5.2). Userspace keeps no ptr->slot table this way. */
 struct rose_p2_free {
-	__u32 slot_id;       /* in: slot to release */
+	__u64 payload_off;   /* in:  VMA-relative offset of the freed pointer */
+	__u32 slot_id;       /* out: slot the kernel resolved (debug) */
 	__u32 _pad;
 };
 
