@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * rose_core.c — ROSE v2 kernel module: kernel-owned Topic Runtime.
+ * rose_core.c — ROSE Phase 2 kernel module: node-owned arenas, zero-copy publish.
  *
- * Each topic is materialized as a single kernel-owned virtual memory region
- * (VMA) that every participating process maps at the SAME virtual address.
- * Message data lives in that region, so pointers inside it are valid across
- * processes (the zero-copy invariant). The kernel owns the arena, the ring of
- * slot descriptors, per-slot lifetime (ref_count), and synchronization.
+ * Ownership model (design: docs/ROSE_v2_Phase2_Design.md):
+ *   - A NODE owns one kernel-backed arena, mapped in every participating process
+ *     at the same fixed virtual address ROSE_NODE_BASE_VADDR(node_id). Absolute
+ *     pointers inside messages (std::vector/std::string internals) therefore stay
+ *     valid across processes — the zero-copy invariant.
+ *   - The hooked allocator materializes a message in the node arena at malloc
+ *     time (topic unknown then): one malloc == one slot (stage 1, no TLS chunk).
+ *   - publish assigns a topic to a slot and registers {node, slot, vaddr, seq}
+ *     in the topic-global table. No payload copy.
+ *   - A subscriber reads the topic-global table, lazily maps the source node's
+ *     arena, and (stage 1) copies out an owned message, then returns the slot.
+ *     Publisher-side is zero-copy; subscriber-side is single-copy (design 1.3).
+ *   - The kernel owns arena, slot lifetime (ref_count/ZOMBIE), and discovery.
  *
- * Phase 1 scope (see design doc section 7):
- *   - topic create / subscribe, VMA reservation + mmap
- *   - arena split into per-slot segments (in-segment bump)
- *   - publish  : ALLOC_SLOT -> (userspace flatten) -> COMMIT_SLOT
- *   - take     : TAKE -> (userspace restore) -> RETURN_SLOT
- *   - ref_count lifetime, ring recycle
- *   - fd-based ownership: fops->release drops a dead process's references
- *
- * Not in phase 1: LD_PRELOAD hooking, MMU-paging arena, reliable/durable QoS,
- * services. The arena is reached only through arena_alloc()/arena_reset() so a
- * phase-2 paging allocator can replace it without touching runtime logic.
+ * A page->slot LUT (u16 per payload page) lives in each arena so the userspace
+ * free hook can turn a pointer back into a slot id in O(1) (design 5.7).
  */
 
 #include <linux/module.h>
@@ -30,251 +29,200 @@
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
-#include <linux/spinlock.h>
 #include <linux/eventfd.h>
 #include <linux/file.h>
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
-#include <linux/list.h>
 #include <linux/sched.h>
 
 #include "rose_ioctl.h"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("ROSE");
-MODULE_DESCRIPTION("ROSE v2: kernel-owned Topic Runtime for ROS 2");
-MODULE_VERSION("2.0");
+MODULE_DESCRIPTION("ROSE Phase 2: node-owned arenas, zero-copy publish");
+MODULE_VERSION("2.1");
 
 #define DEVICE_NAME   "rose"
 #define MAX_NODES     256
 #define MAX_TOPICS    ROSE_MAX_GRAPH_TOPICS   /* 1024 */
 
-/*
- * ── Slot descriptor (design 4.4) ──
- *
- * One ring slot. Holds a single committed message plus its lifetime state.
- * The descriptor block is copied into the topic VMA (so userspace can read
- * seq/offset without an ioctl on the hot path in phase 2); the kernel remains
- * the sole writer. For phase 1 we keep the authoritative copy in kernel memory
- * and mirror the minimum into the VMA as needed.
- *
- * msg_off/msg_size are VMA-relative; combined with the topic base vaddr they
- * give the absolute address a subscriber uses directly.
- *
- * owner: the struct file * of the publisher that reserved this slot. Used by
- * fops->release to reclaim slots when a process dies mid-publish.
- */
+/* Per-node arena size (stage 1). The size filter (design 5.3) keeps only large
+ * allocations in the arena, so this is generous; well under the 4GB vaddr band. */
+#define ROSE_ARENA_SIZE   (256UL << 20)       /* 256 MB */
+
+/* mmap offset convention: userspace mmaps /dev/rose with vm_pgoff = node_id to
+ * map that node's arena. (Phase 2 has a single arena kind, so pgoff == node id.) */
+
+/* ─────────────────────────────────────────────────────────────
+ * Slot lifecycle (design 5.2)
+ *   FREE -> BORROWED (alloc) -> COMMITTED (publish) -> ZOMBIE (freed while
+ *   still referenced) -> FREE. ZOMBIE defers physical reclaim until both
+ *   ref_count and unrecv_subs reach zero.
+ * ───────────────────────────────────────────────────────────── */
+enum rose_p2_state {
+	ROSE_S_FREE = 0,
+	ROSE_S_BORROWED,
+	ROSE_S_COMMITTED,
+	ROSE_S_ZOMBIE,
+};
+
 struct rose_slot {
-	u32   state;         /* enum rose_slot_state */
-	u32   seq;           /* sequence number assigned at ALLOC */
-	u64   seg_off;       /* this slot's arena segment start (VMA-relative) */
-	u64   msg_off;       /* committed message start (VMA-relative) */
-	u64   msg_size;      /* committed message size */
-	atomic_t ref_count;  /* subscribers that took but haven't returned */
-	u32   unrecv_subs;   /* subscribers that haven't yet taken (durability) */
-	struct file *owner;  /* publisher fd that holds this slot while BORROWED */
+	u32   state;
+	u32   seq;              /* assigned at publish */
+	int   topic_id;         /* -1 until publish */
+	u64   payload_off;      /* VMA-relative payload start */
+	u64   size;             /* bytes requested by the hook */
+	atomic_t ref_count;     /* subscribers that took but not yet returned */
+	u32   unrecv_subs;      /* subscribers that haven't taken yet */
+	struct file *owner;     /* publisher fd that allocated it */
 };
 
-/*
- * ── Subscriber state ──
- *
- * Per-subscription cursor into the ring plus its wakeup eventfd. tail is the
- * next sequence this subscriber will read; it advances on TAKE.
- */
-struct rose_sub {
-	bool   valid;
-	int    node_id;
-	u32    tail;                 /* next seq to read */
-	struct eventfd_ctx *efd;     /* wakeup */
-	struct file *owner;          /* subscriber fd (fd-based cleanup) */
-};
-
-/*
- * ── Topic Runtime (design 4.1) ──
- *
- * The kernel object behind a (topic name, message type) pair. Owns the VMA,
- * the slot ring, the arena, and all lifetime/sync state.
- *
- * Memory reservation model (design 4.2): shm_base is a vmalloc'd region that
- * userspace maps at base vaddr ROSE_TOPIC_BASE_ADDR(id). Phase 1 backs the
- * whole VMA eagerly; ROSE_ARENA_EXPAND is a no-op fast path until the paging
- * allocator arrives in phase 2.
- *
- * Layout inside shm_base:
- *   [0            .. desc_off)   metadata (reserved; kernel-written)
- *   [desc_off     .. arena_off)  slot descriptor mirror[ring_depth]
- *   [arena_off    .. shm_size)   arena, split into ring_depth equal segments
- */
-struct rose_topic {
-	bool   valid;
-	int    id;
-	char   name[ROSE_TOPIC_NAME_MAX];
-	char   type_name[ROSE_MAX_TYPE_NAME];
-
-	/* layout, fixed on first (publisher) create */
-	struct rose_qos qos;
-	u32    ring_depth;      /* slot count (= clamped qos.depth) */
-	u64    fixed_size;      /* message struct size */
-	u64    seg_size;        /* per-slot arena segment size */
-	u64    desc_off;        /* VMA offset of descriptor mirror */
-	u64    arena_off;       /* VMA offset of arena start */
-	u64    shm_size;        /* total VMA size */
-	void  *shm_base;        /* kernel virtual address (vmalloc_user) */
-	bool   layout_ready;    /* publisher has fixed the layout */
-
-	/* ring (dynamically sized to ring_depth) */
-	struct rose_slot *slots;
-	u32    head;            /* next slot to allocate (publisher side) */
-	u32    committed;       /* slots [.. committed) are READY for readers */
-
-	/* subscribers */
-	struct rose_sub subs[ROSE_MAX_SUBS];
-	int    pub_count;
-	int    sub_count;
-
-	struct mutex lock;      /* guards ring, subs, arena cursors */
-};
-
-/*
- * ── Node ──
- * A ROS 2 node registration. Kept for graph queries; the authoritative
- * lifetime handle is the fd (see fops->release).
- */
+/* ── Node: the arena owner ── */
 struct rose_node {
 	bool   valid;
 	int    id;
 	char   name[ROSE_NODE_NAME_MAX];
 	pid_t  pid;
 	struct file *owner;
+
+	void  *shm_base;        /* vmalloc_user region */
+	u64    shm_size;
+	u64    payload_off;
+	u64    payload_size;
+	u64    bump;            /* bump cursor within payload (design 5.4) */
+
+	struct rose_slot *slots;
+	u32    slot_cap;
+
+	u16   *lut;             /* page->slot, inside shm_base at ROSE_P2_LUT_OFF */
+	u32    lut_pages;
+
+	struct mutex lock;
 };
 
-/* ── Global runtime state ── */
+/* ── Topic: a label + subscriber set + global publish ring ── */
+struct rose_pubentry {
+	bool   valid;
+	int    node_id;
+	u32    slot_id;
+	u64    vaddr;           /* absolute (node band + payload_off) */
+	u64    msg_size;
+	u32    seq;
+};
+
+struct rose_sub {
+	bool   valid;
+	int    sub_node_id;
+	u32    tail;            /* next seq to read */
+	struct eventfd_ctx *efd;
+	struct file *owner;
+};
+
+struct rose_topic {
+	bool   valid;
+	int    id;
+	char   name[ROSE_TOPIC_NAME_MAX];
+	char   type_name[ROSE_MAX_TYPE_NAME];
+	struct rose_qos qos;
+
+	struct rose_pubentry *entries;   /* global publish ring */
+	u32    entry_cap;
+	u32    head;                     /* next write index (monotonic seq source) */
+
+	struct rose_sub subs[ROSE_MAX_SUBS];
+	int    sub_count;
+
+	struct mutex lock;
+};
+
+/* ── Global state ── */
 static struct rose_node  g_nodes[MAX_NODES];
 static struct rose_topic g_topics[MAX_TOPICS];
 static DEFINE_MUTEX(g_nodes_lock);
 static DEFINE_MUTEX(g_topics_lock);
 
-/* ── Character device ── */
 static dev_t          g_devno;
 static struct cdev    g_cdev;
 static struct class  *g_class;
 static struct device *g_device;
 
-/* ─────────────────────────────────────────────────────────────
- * Helpers: layout computation
- * ───────────────────────────────────────────────────────────── */
+/* Ring capacity for a topic's global publish list. Depth from QoS, bounded. */
+#define ROSE_DEFAULT_RING   16
+#define ROSE_MAX_RING       1024
 
-/*
- * rose_compute_layout - fix a topic's VMA layout from (fixed_size, seg_size,
- * ring_depth). Called once, when the publisher creates the topic.
- *
- * VMA layout:
- *   [0            .. desc_off)   metadata (one page, reserved)
- *   [desc_off     .. arena_off)  slot descriptor mirror[ring_depth]
- *                                (reserved in phase 1; kernel is source of truth)
- *   [arena_off    .. shm_size)   arena, ring_depth equal segments of seg_size
- *
- * Each slot's segment must hold the fixed struct plus its variable part, so the
- * effective per-slot segment is max(seg_size, fixed_size) rounded up. shm_size
- * is page-aligned and must not exceed the per-topic VA reservation.
- */
-static int rose_compute_layout(struct rose_topic *t)
+/* ═════════════════════════════════════════════════════════════
+ * Node arena
+ * ═════════════════════════════════════════════════════════════ */
+
+static void rose_free_node_arena(struct rose_node *n)
 {
-	u64 desc_bytes, seg, arena_bytes, total;
-
-	if (t->ring_depth == 0 || t->ring_depth > ROSE_MAX_RING_DEPTH) {
-		pr_err("ROSE: compute_layout bad ring_depth=%u (max=%d)\n",
-		       t->ring_depth, ROSE_MAX_RING_DEPTH);
-		return -EINVAL;
+	if (!n)
+		return;
+	if (n->slots) {
+		kvfree(n->slots);
+		n->slots = NULL;
 	}
+	if (n->shm_base) {
+		vfree(n->shm_base);
+		n->shm_base = NULL;
+	}
+	n->lut = NULL;
+	n->valid = false;
+}
 
-	/*
-	 * per-slot segment: hold fixed struct + variable upper bound.
-	 * Align to 8 bytes only (not PAGE_SIZE): page-aligning every slot would
-	 * blow up small-message topics (e.g. 64B x depth 1000 -> 4MB) and wreck
-	 * cache locality. Only the arena base / total size need page alignment,
-	 * which is applied below. (review item 1)
-	 */
-	seg = t->seg_size;
-	if (seg < t->fixed_size)
-		seg = t->fixed_size;
-	if (seg == 0)
-		seg = 8;
-	seg = ALIGN(seg, 8);
-	t->seg_size = seg;
+/* Allocate + initialize a node's arena, slot table, and page->slot LUT. */
+static int rose_init_node_arena(struct rose_node *n)
+{
+	u64 lut_bytes, payload_start, max_pages;
+	u32 i;
 
-	/* metadata: one page */
-	t->desc_off = PAGE_SIZE;
+	n->shm_size = ROSE_ARENA_SIZE;
+	n->shm_base = vmalloc_user(n->shm_size);
+	if (!n->shm_base)
+		return -ENOMEM;
 
-	/* descriptor mirror: reserved (not written in phase 1) */
-	desc_bytes = PAGE_ALIGN(t->ring_depth * sizeof(struct rose_slot));
-	t->arena_off = t->desc_off + desc_bytes;
-
-	/* arena */
-	arena_bytes = seg * t->ring_depth;
-	total = t->arena_off + arena_bytes;
-	total = PAGE_ALIGN(total);
-
-	if (total > ROSE_TOPIC_STRIDE) {
-		pr_err("ROSE: topic %d layout %llu exceeds VA reservation %llu\n",
-		       t->id, total, (u64)ROSE_TOPIC_STRIDE);
+	/* LUT: one u16 per payload page. Size for the whole region (slight
+	 * over-estimate) to keep offset math simple. */
+	max_pages = n->shm_size >> PAGE_SHIFT;
+	lut_bytes = ALIGN(max_pages * sizeof(u16), PAGE_SIZE);
+	payload_start = ALIGN(ROSE_P2_LUT_OFF + lut_bytes, PAGE_SIZE);
+	if (payload_start >= n->shm_size) {
+		vfree(n->shm_base);
+		n->shm_base = NULL;
 		return -ENOMEM;
 	}
 
-	t->shm_size = total;
+	n->payload_off  = payload_start;
+	n->payload_size = n->shm_size - payload_start;
+	n->bump         = 0;
+
+	n->lut       = (u16 *)((u8 *)n->shm_base + ROSE_P2_LUT_OFF);
+	n->lut_pages = n->payload_size >> PAGE_SHIFT;
+	for (i = 0; i < n->lut_pages; i++)
+		n->lut[i] = ROSE_P2_SLOT_NONE;
+
+	n->slot_cap = n->lut_pages;   /* worst case: one slot per page */
+	n->slots = kvcalloc(n->slot_cap, sizeof(struct rose_slot), GFP_KERNEL);
+	if (!n->slots) {
+		vfree(n->shm_base);
+		n->shm_base = NULL;
+		return -ENOMEM;
+	}
+	for (i = 0; i < n->slot_cap; i++)
+		n->slots[i].state = ROSE_S_FREE;
+
 	return 0;
 }
 
-/*
- * rose_alloc_topic_shm - back the topic VMA with memory.
- *
- * Phase 1 backs the whole region eagerly via vmalloc_user (which is mappable to
- * userspace via remap_vmalloc_range). Phase 2 will replace this with lazy paging
- * behind ROSE_ARENA_EXPAND. Slots are allocated here too, sized to ring_depth.
- */
-static int rose_alloc_topic_shm(struct rose_topic *t)
-{
-	t->slots = kcalloc(t->ring_depth, sizeof(*t->slots), GFP_KERNEL);
-	if (!t->slots)
-		return -ENOMEM;
+/* ═════════════════════════════════════════════════════════════
+ * Node create / destroy
+ * ═════════════════════════════════════════════════════════════ */
 
-	t->shm_base = vmalloc_user(t->shm_size);
-	if (!t->shm_base) {
-		kfree(t->slots);
-		t->slots = NULL;
-		pr_err("ROSE: vmalloc_user(%llu) failed for topic %d\n",
-		       t->shm_size, t->id);
-		return -ENOMEM;
-	}
-
-	pr_info("ROSE: topic %d shm ready [depth=%u seg=%llu shm=%llu arena_off=%llu]\n",
-		t->id, t->ring_depth, t->seg_size, t->shm_size, t->arena_off);
-	return 0;
-}
-
-static void rose_free_topic_shm(struct rose_topic *t)
-{
-	if (t->shm_base) {
-		vfree(t->shm_base);
-		t->shm_base = NULL;
-	}
-	kfree(t->slots);
-	t->slots = NULL;
-}
-
-/* arena segment start (VMA-relative) for a given slot */
-static inline u64 rose_seg_off(struct rose_topic *t, u32 slot_idx)
-{
-	return t->arena_off + (u64)slot_idx * t->seg_size;
-}
-
-/* ─────────────────────────────────────────────────────────────
- * Node management
- * ───────────────────────────────────────────────────────────── */
 static int rose_create_node(struct file *f, struct rose_node_info __user *uinfo)
 {
 	struct rose_node_info info;
-	int i, id = -1;
+	struct rose_node *n;
+	int i, id = -1, ret;
 
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
@@ -291,240 +239,199 @@ static int rose_create_node(struct file *f, struct rose_node_info __user *uinfo)
 		return -ENOMEM;
 	}
 
-	g_nodes[id].valid = true;
-	g_nodes[id].id    = id;
-	g_nodes[id].pid   = current->pid;
-	g_nodes[id].owner = f;
+	n = &g_nodes[id];
+	memset(n, 0, sizeof(*n));
+	mutex_init(&n->lock);
+	n->valid = true;
+	n->id    = id;
+	n->pid   = current->pid;
+	n->owner = f;
 	info.name[ROSE_NODE_NAME_MAX - 1] = '\0';
-	strscpy(g_nodes[id].name, info.name, ROSE_NODE_NAME_MAX);
+	strscpy(n->name, info.name, ROSE_NODE_NAME_MAX);
+
+	ret = rose_init_node_arena(n);
+	if (ret) {
+		n->valid = false;
+		mutex_unlock(&g_nodes_lock);
+		pr_err("ROSE: node arena alloc failed [id=%d ret=%d]\n", id, ret);
+		return ret;
+	}
 	mutex_unlock(&g_nodes_lock);
 
 	info.node_id = id;
-	if (copy_to_user(uinfo, &info, sizeof(info)))
+	if (copy_to_user(uinfo, &info, sizeof(info))) {
+		mutex_lock(&g_nodes_lock);
+		rose_free_node_arena(n);
+		mutex_unlock(&g_nodes_lock);
 		return -EFAULT;
+	}
 
-	pr_info("ROSE: node created [id=%d name=%s pid=%d]\n",
-		id, g_nodes[id].name, current->pid);
+	pr_info("ROSE: node created [id=%d name=%s pid=%d base=0x%llx payload=%llu]\n",
+		id, n->name, current->pid,
+		(unsigned long long)ROSE_NODE_BASE_VADDR(id), n->payload_size);
 	return 0;
 }
 
 static int rose_destroy_node(int node_id)
 {
+	struct rose_node *n;
+
 	if (node_id < 0 || node_id >= MAX_NODES)
 		return -EINVAL;
 	mutex_lock(&g_nodes_lock);
-	g_nodes[node_id].valid = false;
-	g_nodes[node_id].owner = NULL;
+	n = &g_nodes[node_id];
+	if (n->valid)
+		rose_free_node_arena(n);
 	mutex_unlock(&g_nodes_lock);
 	return 0;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * Topic lookup / create
- *
- * find-or-create by exact name. The publisher path fixes the layout; a
- * subscriber that arrives first creates the topic but leaves layout_ready=false
- * until a publisher supplies the authoritative (fixed_size, seg_size).
- * ───────────────────────────────────────────────────────────── */
+/* ═════════════════════════════════════════════════════════════
+ * Topic label management
+ * ═════════════════════════════════════════════════════════════ */
+
 static struct rose_topic *rose_find_topic_locked(const char *name)
 {
 	int i;
 
 	for (i = 0; i < MAX_TOPICS; i++) {
-		if (g_topics[i].valid &&
-		    strncmp(g_topics[i].name, name, ROSE_TOPIC_NAME_MAX) == 0)
+		if (g_topics[i].valid && strcmp(g_topics[i].name, name) == 0)
 			return &g_topics[i];
 	}
 	return NULL;
 }
 
 static struct rose_topic *rose_alloc_topic_locked(const char *name,
-						  const char *type_name)
+						  const char *type_name,
+						  const struct rose_qos *qos)
 {
 	int i;
+	u32 depth;
 	struct rose_topic *t;
 
 	for (i = 0; i < MAX_TOPICS; i++) {
-		if (!g_topics[i].valid) {
-			t = &g_topics[i];
-			memset(t, 0, sizeof(*t));
-			t->valid = true;
-			t->id = i;
-			mutex_init(&t->lock);
-			strscpy(t->name, name, ROSE_TOPIC_NAME_MAX);
+		if (g_topics[i].valid)
+			continue;
+		t = &g_topics[i];
+		memset(t, 0, sizeof(*t));
+		t->valid = true;
+		t->id = i;
+		mutex_init(&t->lock);
+		strscpy(t->name, name, ROSE_TOPIC_NAME_MAX);
+		if (type_name)
 			strscpy(t->type_name, type_name, ROSE_MAX_TYPE_NAME);
-			return t;
+		if (qos)
+			t->qos = *qos;
+
+		depth = qos ? qos->depth : ROSE_DEFAULT_RING;
+		if (depth == 0)
+			depth = ROSE_DEFAULT_RING;
+		if (depth > ROSE_MAX_RING)
+			depth = ROSE_MAX_RING;
+		t->entry_cap = depth;
+		t->entries = kvcalloc(depth, sizeof(struct rose_pubentry),
+				      GFP_KERNEL);
+		if (!t->entries) {
+			t->valid = false;
+			return NULL;
 		}
+		t->head = 0;
+		return t;
 	}
 	return NULL;
 }
 
-/*
- * rose_finalize_layout_locked - apply publisher-supplied layout to a topic that
- * does not yet have one, allocate its shm. Idempotent: if already ready, keep
- * the existing (authoritative) layout.
- */
-static int rose_finalize_layout_locked(struct rose_topic *t,
-				       struct rose_topic_info *info)
-{
-	int ret;
-
-	if (t->layout_ready)
-		return 0;
-
-	t->fixed_size = info->fixed_size;
-	t->seg_size   = info->seg_size;
-	t->qos        = info->qos;
-
-	t->ring_depth = info->qos.depth;
-	if (t->ring_depth == 0)
-		t->ring_depth = 1;
-	if (t->ring_depth > ROSE_MAX_RING_DEPTH)
-		t->ring_depth = ROSE_MAX_RING_DEPTH;
-
-	ret = rose_compute_layout(t);
-	if (ret)
-		return ret;
-
-	ret = rose_alloc_topic_shm(t);
-	if (ret)
-		return ret;
-
-	t->layout_ready = true;
-	return 0;
-}
-
-/* CREATE_TOPIC: publisher side */
+/* CREATE_TOPIC: find-or-create a topic label. In Phase 2 there is no per-topic
+ * arena/layout to fix; the topic just needs to exist with a QoS-sized ring. */
 static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinfo)
 {
 	struct rose_topic_info info;
 	struct rose_topic *t;
-	int ret = 0;
-
-	pr_info("ROSE: create_topic ENTER (uinfo=%px)\n", uinfo);
-	if (copy_from_user(&info, uinfo, sizeof(info))) {
-		pr_err("ROSE: create_topic copy_from_user FAILED (size=%zu)\n",
-		       sizeof(info));
-		return -EFAULT;
-	}
-	info.topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
-	info.type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
-	pr_info("ROSE: create_topic name='%s' after copy\n", info.topic_name);
-
-	mutex_lock(&g_topics_lock);
-	t = rose_find_topic_locked(info.topic_name);
-	if (!t) {
-		t = rose_alloc_topic_locked(info.topic_name, info.type_name);
-		if (!t) {
-			mutex_unlock(&g_topics_lock);
-			return -ENOMEM;
-		}
-	}
-
-	mutex_lock(&t->lock);
-	ret = rose_finalize_layout_locked(t, &info);
-	if (ret) {
-		pr_err("ROSE: create_topic '%s' finalize failed ret=%d [fixed=%llu seg=%llu depth=%u]\n",
-		       info.topic_name, ret, info.fixed_size, info.seg_size,
-		       info.qos.depth);
-		mutex_unlock(&t->lock);
-		mutex_unlock(&g_topics_lock);
-		return ret;
-	}
-	t->pub_count++;
-	mutex_unlock(&t->lock);
-	mutex_unlock(&g_topics_lock);
-
-	info.topic_id   = t->id;
-	info.ring_depth = t->ring_depth;
-	info.shm_size   = t->shm_size;
-	info.base_vaddr = ROSE_TOPIC_BASE_ADDR(t->id);
-	info.desc_off   = t->desc_off;
-	info.arena_off  = t->arena_off;
-	info.seg_size   = t->seg_size;
-
-	if (copy_to_user(uinfo, &info, sizeof(info)))
-		return -EFAULT;
-
-	pr_info("ROSE: topic created [id=%d name=%s type=%s]\n",
-		t->id, t->name, t->type_name);
-	return 0;
-}
-
-/* SUBSCRIBE: subscriber side */
-static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
-{
-	struct rose_topic_info info;
-	struct rose_topic *t;
-	struct eventfd_ctx *efd;
-	int i, sub_id = -1, ret = 0;
 
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
 	info.topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
 	info.type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
 
-	efd = eventfd_ctx_fdget(info.eventfd);
-	if (IS_ERR(efd))
-		return PTR_ERR(efd);
+	mutex_lock(&g_topics_lock);
+	t = rose_find_topic_locked(info.topic_name);
+	if (!t) {
+		t = rose_alloc_topic_locked(info.topic_name, info.type_name, &info.qos);
+		if (!t) {
+			mutex_unlock(&g_topics_lock);
+			return -ENOMEM;
+		}
+		pr_info("ROSE: topic created [id=%d name=%s ring=%u]\n",
+			t->id, t->name, t->entry_cap);
+	} else {
+		pr_info("ROSE: topic found [id=%d name=%s]\n", t->id, t->name);
+	}
+	info.topic_id = t->id;
+	mutex_unlock(&g_topics_lock);
+
+	if (copy_to_user(uinfo, &info, sizeof(info)))
+		return -EFAULT;
+	return 0;
+}
+
+/* SUBSCRIBE: register a subscriber (with its eventfd) on a topic. Creates the
+ * topic label if it does not exist yet (subscriber-first). */
+static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
+{
+	struct rose_topic_info info;
+	struct rose_topic *t;
+	struct eventfd_ctx *efd = NULL;
+	int i, sub_slot = -1;
+
+	if (copy_from_user(&info, uinfo, sizeof(info)))
+		return -EFAULT;
+	info.topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
 
 	mutex_lock(&g_topics_lock);
 	t = rose_find_topic_locked(info.topic_name);
 	if (!t) {
-		/* subscriber-first: create topic, defer layout to publisher */
-		t = rose_alloc_topic_locked(info.topic_name, info.type_name);
+		t = rose_alloc_topic_locked(info.topic_name, info.type_name, &info.qos);
 		if (!t) {
 			mutex_unlock(&g_topics_lock);
-			eventfd_ctx_put(efd);
 			return -ENOMEM;
 		}
+	}
+	mutex_unlock(&g_topics_lock);
+
+	if (info.eventfd >= 0) {
+		efd = eventfd_ctx_fdget(info.eventfd);
+		if (IS_ERR(efd))
+			return PTR_ERR(efd);
 	}
 
 	mutex_lock(&t->lock);
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
 		if (!t->subs[i].valid) {
-			sub_id = i;
+			sub_slot = i;
 			break;
 		}
 	}
-	if (sub_id < 0) {
-		ret = -ENOMEM;
-		goto out_unlock;
-	}
-
-	t->subs[sub_id].valid   = true;
-	t->subs[sub_id].node_id = info.node_id;
-	t->subs[sub_id].tail    = t->committed;   /* only see future messages */
-	t->subs[sub_id].efd     = efd;
-	t->subs[sub_id].owner   = f;
-	t->sub_count++;
-
-	/* account this subscriber against slots not yet delivered */
-	efd = NULL; /* ownership moved into sub state */
-
-out_unlock:
-	mutex_unlock(&t->lock);
-	mutex_unlock(&g_topics_lock);
-
-	if (ret) {
+	if (sub_slot < 0) {
+		mutex_unlock(&t->lock);
 		if (efd)
 			eventfd_ctx_put(efd);
-		return ret;
+		return -ENOMEM;
 	}
+	t->subs[sub_slot].valid       = true;
+	t->subs[sub_slot].sub_node_id = info.node_id;
+	t->subs[sub_slot].tail        = t->head;   /* start at current head */
+	t->subs[sub_slot].efd         = efd;
+	t->subs[sub_slot].owner       = f;
+	t->sub_count++;
+	mutex_unlock(&t->lock);
 
-	info.topic_id   = t->id;
-	info.sub_id     = sub_id;
-	info.ring_depth = t->ring_depth;
-	info.shm_size   = t->shm_size;
-	info.base_vaddr = ROSE_TOPIC_BASE_ADDR(t->id);
-	info.desc_off   = t->desc_off;
-	info.arena_off  = t->arena_off;
-	info.seg_size   = t->seg_size;
-
+	info.topic_id = t->id;
+	info.sub_id   = sub_slot;
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
 
-	pr_info("ROSE: subscribed [topic=%d sub_id=%d]\n", t->id, sub_id);
+	pr_info("ROSE: subscribed [topic=%d name=%s sub_id=%d]\n",
+		t->id, t->name, sub_slot);
 	return 0;
 }
 
@@ -532,410 +439,419 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 {
 	struct rose_topic_info info;
 	struct rose_topic *t;
-	int sub_id;
 
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
-
 	if (info.topic_id < 0 || info.topic_id >= MAX_TOPICS)
 		return -EINVAL;
+
 	t = &g_topics[info.topic_id];
-	if (!t->valid)
-		return -EINVAL;
-
-	sub_id = info.sub_id;
-	if (sub_id < 0 || sub_id >= ROSE_MAX_SUBS)
-		return -EINVAL;
-
 	mutex_lock(&t->lock);
-	if (t->subs[sub_id].valid) {
-		if (t->subs[sub_id].efd)
-			eventfd_ctx_put(t->subs[sub_id].efd);
-		t->subs[sub_id].valid = false;
-		t->subs[sub_id].efd = NULL;
-		t->subs[sub_id].owner = NULL;
+	if (info.sub_id >= 0 && info.sub_id < ROSE_MAX_SUBS &&
+	    t->subs[info.sub_id].valid) {
+		if (t->subs[info.sub_id].efd)
+			eventfd_ctx_put(t->subs[info.sub_id].efd);
+		t->subs[info.sub_id].valid = false;
+		t->subs[info.sub_id].efd = NULL;
 		t->sub_count--;
 	}
 	mutex_unlock(&t->lock);
 	return 0;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * Publish: ALLOC_SLOT -> (userspace flatten) -> COMMIT_SLOT (design 5.1)
- * ───────────────────────────────────────────────────────────── */
+/* ═════════════════════════════════════════════════════════════
+ * Data plane: alloc / publish / take / return / free
+ * ═════════════════════════════════════════════════════════════ */
 
-/* ALLOC: reserve a slot, return its segment location. No signal. */
-static int rose_alloc_slot(struct file *f, struct rose_publish_msg __user *umsg)
+/* Stamp the page->slot LUT for [payload_off, payload_off+size) with slot_id. */
+static void rose_lut_stamp(struct rose_node *n, u64 payload_off, u64 size,
+			   u16 slot_id)
 {
-	struct rose_publish_msg msg;
-	struct rose_topic *t;
-	struct rose_slot *slot;
-	u32 idx;
+	u64 first = (payload_off - n->payload_off) >> PAGE_SHIFT;
+	u64 last  = (payload_off - n->payload_off + size - 1) >> PAGE_SHIFT;
+	u64 p;
 
-	if (copy_from_user(&msg, umsg, sizeof(msg)))
+	for (p = first; p <= last && p < n->lut_pages; p++)
+		n->lut[p] = slot_id;
+}
+
+static void rose_lut_clear(struct rose_node *n, u64 payload_off, u64 size)
+{
+	u64 first = (payload_off - n->payload_off) >> PAGE_SHIFT;
+	u64 last  = (payload_off - n->payload_off + size - 1) >> PAGE_SHIFT;
+	u64 p;
+
+	for (p = first; p <= last && p < n->lut_pages; p++)
+		n->lut[p] = ROSE_P2_SLOT_NONE;
+}
+
+/* ALLOC_SLOT_P2: one hooked malloc -> one slot. Bump the node payload, stamp
+ * the LUT, return slot id + payload offset. Stage 1: no TLS chunking, so each
+ * slot maps to exactly one allocation (keeps ptr->slot reverse lookup exact). */
+static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
+{
+	struct rose_p2_alloc a;
+	struct rose_node *n = NULL;
+	u64 off, aligned;
+	u32 sid;
+	int i;
+
+	if (copy_from_user(&a, uarg, sizeof(a)))
 		return -EFAULT;
-	if (msg.topic_id < 0 || msg.topic_id >= MAX_TOPICS)
-		return -EINVAL;
-	t = &g_topics[msg.topic_id];
-	if (!t->valid || !t->layout_ready)
+	if (a.size == 0)
 		return -EINVAL;
 
-	mutex_lock(&t->lock);
+	/* find the caller's node by owner fd */
+	mutex_lock(&g_nodes_lock);
+	for (i = 0; i < MAX_NODES; i++) {
+		if (g_nodes[i].valid && g_nodes[i].owner == f) {
+			n = &g_nodes[i];
+			break;
+		}
+	}
+	mutex_unlock(&g_nodes_lock);
+	if (!n)
+		return -ENODEV;
 
-	idx = t->head % t->ring_depth;
-	slot = &t->slots[idx];
+	mutex_lock(&n->lock);
 
-	/*
-	 * Best-effort ring: reusing a slot whose readers haven't returned yet
-	 * means the oldest in-flight message is dropped. Reliable QoS (phase 2)
-	 * would block here instead.
-	 */
-	slot->state = ROSE_SLOT_BORROWED;
-	slot->seq   = t->head;
-	slot->seg_off = rose_seg_off(t, idx);
-	slot->msg_off = slot->seg_off;
-	slot->msg_size = 0;
-	slot->owner = f;
-	atomic_set(&slot->ref_count, 0);
+	/* bump-allocate an aligned payload region */
+	aligned = ALIGN(a.size, PAGE_SIZE);
+	off = ALIGN(n->bump, PAGE_SIZE);
+	if (off + aligned > n->payload_size) {
+		mutex_unlock(&n->lock);
+		pr_warn("ROSE: arena OOM [node=%d need=%llu free=%llu]\n",
+			n->id, aligned, n->payload_size - off);
+		return -ENOMEM;
+	}
 
-	msg.slot_idx = idx;
-	msg.seq      = t->head;
-	msg.seg_off  = slot->seg_off;
-	msg.seg_size = t->seg_size;
+	/* find a free slot descriptor */
+	sid = ROSE_P2_SLOT_NONE;
+	for (i = 0; i < (int)n->slot_cap; i++) {
+		if (n->slots[i].state == ROSE_S_FREE) {
+			sid = i;
+			break;
+		}
+	}
+	if (sid == ROSE_P2_SLOT_NONE) {
+		mutex_unlock(&n->lock);
+		return -ENOMEM;
+	}
 
-	t->head++;
-	mutex_unlock(&t->lock);
+	n->bump = off + aligned;
 
-	if (copy_to_user(umsg, &msg, sizeof(msg)))
+	n->slots[sid].state       = ROSE_S_BORROWED;
+	n->slots[sid].topic_id    = -1;
+	n->slots[sid].payload_off = n->payload_off + off;
+	n->slots[sid].size        = a.size;
+	n->slots[sid].seq         = 0;
+	n->slots[sid].unrecv_subs = 0;
+	n->slots[sid].owner       = f;
+	atomic_set(&n->slots[sid].ref_count, 0);
+
+	rose_lut_stamp(n, n->slots[sid].payload_off, a.size, (u16)sid);
+
+	a.slot_id     = sid;
+	a.payload_off = n->slots[sid].payload_off;
+	mutex_unlock(&n->lock);
+
+	if (copy_to_user(uarg, &a, sizeof(a)))
 		return -EFAULT;
 	return 0;
 }
 
-/* COMMIT: mark slot READY, advance committed, signal subscribers. */
-static int rose_commit_slot(struct file *f, struct rose_publish_msg __user *umsg)
+/* PUBLISH_P2: assign a topic to a BORROWED slot and register it in the topic
+ * global ring. No payload copy. Signal subscribers. */
+static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 {
-	struct rose_publish_msg msg;
+	struct rose_p2_publish p;
+	struct rose_node *n = NULL;
 	struct rose_topic *t;
 	struct rose_slot *slot;
-	int i;
+	struct rose_pubentry *e;
+	u32 seq;
+	int i, live_subs = 0;
 
-	if (copy_from_user(&msg, umsg, sizeof(msg)))
+	if (copy_from_user(&p, uarg, sizeof(p)))
 		return -EFAULT;
-	if (msg.topic_id < 0 || msg.topic_id >= MAX_TOPICS)
+	if (p.topic_id >= MAX_TOPICS)
 		return -EINVAL;
-	t = &g_topics[msg.topic_id];
-	if (!t->valid || !t->layout_ready)
+
+	/* caller's node */
+	mutex_lock(&g_nodes_lock);
+	for (i = 0; i < MAX_NODES; i++) {
+		if (g_nodes[i].valid && g_nodes[i].owner == f) {
+			n = &g_nodes[i];
+			break;
+		}
+	}
+	mutex_unlock(&g_nodes_lock);
+	if (!n)
+		return -ENODEV;
+	if (p.slot_id >= n->slot_cap)
 		return -EINVAL;
-	if (msg.slot_idx >= t->ring_depth)
+
+	t = &g_topics[p.topic_id];
+	if (!t->valid)
 		return -EINVAL;
-	if (msg.msg_size > t->seg_size)
-		return -ENOSPC;
 
 	mutex_lock(&t->lock);
-	slot = &t->slots[msg.slot_idx];
 
-	/* record message metadata before making it visible (write-before-signal) */
-	slot->msg_off  = msg.msg_off;
-	slot->msg_size = msg.msg_size;
-	slot->unrecv_subs = t->sub_count;
-	slot->state = ROSE_SLOT_READY;
-	slot->owner = NULL;
+	/* count subscribers so we can defer reclamation until all have taken */
+	for (i = 0; i < ROSE_MAX_SUBS; i++)
+		if (t->subs[i].valid)
+			live_subs++;
 
-	/*
-	 * Advance the committed cursor. head/committed are monotonic sequence
-	 * counters; slot index is (seq % ring_depth). A slot is committed iff its
-	 * stored seq matches the cursor AND it is READY. We do NOT compare against
-	 * the raw ring index, because after one wrap the same slot holds a newer
-	 * seq -- comparing index would stall the cursor forever (bug A).
-	 *
-	 * Publishes commit in-order in phase 1 (single logical writer per topic),
-	 * so at most this loop advances by one; the loop form also tolerates a
-	 * future multi-writer commit arriving slightly out of order.
-	 */
-	while (t->committed < t->head) {
-		struct rose_slot *c = &t->slots[t->committed % t->ring_depth];
+	seq = t->head;
+	e = &t->entries[seq % t->entry_cap];
+	e->valid    = true;
+	e->node_id  = n->id;
+	e->slot_id  = p.slot_id;
+	e->vaddr    = ROSE_NODE_BASE_VADDR(n->id) +
+		      n->slots[p.slot_id].payload_off;
+	e->msg_size = p.msg_size;
+	e->seq      = seq;
+	t->head++;
 
-		if (c->state != ROSE_SLOT_READY || c->seq != t->committed)
-			break;
-		t->committed++;
-	}
+	mutex_lock(&n->lock);
+	slot = &n->slots[p.slot_id];
+	slot->state       = ROSE_S_COMMITTED;
+	slot->topic_id    = p.topic_id;
+	slot->seq         = seq;
+	slot->unrecv_subs = live_subs;
+	mutex_unlock(&n->lock);
 
+	/* signal all subscribers */
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
 		if (t->subs[i].valid && t->subs[i].efd)
 			eventfd_signal(t->subs[i].efd);
 	}
 	mutex_unlock(&t->lock);
+
+	p.seq = seq;
+	if (copy_to_user(uarg, &p, sizeof(p)))
+		return -EFAULT;
 	return 0;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * Take / Return (design 5.2)
- * ───────────────────────────────────────────────────────────── */
-static int rose_take(struct file *f, struct rose_take_msg __user *umsg)
+/* TAKE_P2: pull the next unread entry for a subscriber. Returns node/slot/vaddr
+ * so userspace can map (if needed) and read. Bumps ref_count, drops unrecv_subs. */
+static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 {
-	struct rose_take_msg msg;
+	struct rose_p2_take tk;
 	struct rose_topic *t;
-	struct rose_slot *slot;
-	struct rose_sub *sub;
-	u32 idx, oldest;
+	struct rose_sub *sub = NULL;
+	struct rose_pubentry *e;
+	struct rose_node *sn;
+	int i;
 
-	if (copy_from_user(&msg, umsg, sizeof(msg)))
+	if (copy_from_user(&tk, uarg, sizeof(tk)))
 		return -EFAULT;
-	if (msg.topic_id < 0 || msg.topic_id >= MAX_TOPICS)
+	if (tk.topic_id >= MAX_TOPICS)
 		return -EINVAL;
-	t = &g_topics[msg.topic_id];
+	t = &g_topics[tk.topic_id];
 	if (!t->valid)
-		return -EINVAL;
-	if (msg.sub_id < 0 || msg.sub_id >= ROSE_MAX_SUBS)
 		return -EINVAL;
 
 	mutex_lock(&t->lock);
-	sub = &t->subs[msg.sub_id];
-	if (!sub->valid) {
+
+	/* find this fd's subscription */
+	for (i = 0; i < ROSE_MAX_SUBS; i++) {
+		if (t->subs[i].valid && t->subs[i].owner == f) {
+			sub = &t->subs[i];
+			break;
+		}
+	}
+	if (!sub) {
 		mutex_unlock(&t->lock);
-		return -EINVAL;
+		return -ENODEV;
 	}
 
-	/*
-	 * Drop-oldest (best-effort). The ring physically holds only the most
-	 * recent ring_depth sequences: [head - depth, head - 1]. A reader that
-	 * fell behind that window has lost those messages; jump its cursor to the
-	 * oldest still-present sequence. (Reliable QoS in phase 2 would instead
-	 * block the publisher so nothing is dropped.)
-	 *
-	 * Note: the window is defined by head, not committed. Using committed here
-	 * was wrong -- when head > committed, committed - depth can point at a slot
-	 * already overwritten by a newer, not-yet-committed publish (bug B).
-	 */
-	oldest = (t->head > t->ring_depth) ? (t->head - t->ring_depth) : 0;
-	if (sub->tail < oldest)
-		sub->tail = oldest;
-
-	/* nothing readable yet: caught up to the committed frontier */
-	if (sub->tail >= t->committed) {
+	/* nothing new? */
+	if (sub->tail >= t->head) {
 		mutex_unlock(&t->lock);
-		return -EAGAIN;
+		tk.taken = 0;
+		if (copy_to_user(uarg, &tk, sizeof(tk)))
+			return -EFAULT;
+		return 0;
 	}
 
-	idx = sub->tail % t->ring_depth;
-	slot = &t->slots[idx];
+	/* if the ring has lapped past tail, skip to the oldest still-live entry */
+	if (t->head - sub->tail > t->entry_cap)
+		sub->tail = t->head - t->entry_cap;
 
-	/*
-	 * After clamping, slots[tail % depth] must hold exactly seq == tail. If it
-	 * is not READY (still BORROWED, i.e. reserved but uncommitted) there is
-	 * nothing to hand out for this sequence yet.
-	 */
-	if (slot->state != ROSE_SLOT_READY || slot->seq != sub->tail) {
-		mutex_unlock(&t->lock);
-		return -EAGAIN;
-	}
-
-	msg.slot_idx = idx;
-	msg.seq      = slot->seq;
-	msg.msg_off  = slot->msg_off;
-	msg.msg_size = slot->msg_size;
-
-	atomic_inc(&slot->ref_count);
-	if (slot->unrecv_subs > 0)
-		slot->unrecv_subs--;
+	e = &t->entries[sub->tail % t->entry_cap];
 	sub->tail++;
+
+	tk.src_node_id = e->node_id;
+	tk.slot_id     = e->slot_id;
+	tk.vaddr       = e->vaddr;
+	tk.msg_size    = e->msg_size;
+	tk.seq         = e->seq;
+	tk.taken       = 1;
+
+	/* bump ref_count / drop unrecv on the source slot */
+	sn = &g_nodes[e->node_id];
+	if (sn->valid && e->slot_id < sn->slot_cap) {
+		mutex_lock(&sn->lock);
+		atomic_inc(&sn->slots[e->slot_id].ref_count);
+		if (sn->slots[e->slot_id].unrecv_subs > 0)
+			sn->slots[e->slot_id].unrecv_subs--;
+		mutex_unlock(&sn->lock);
+	}
 	mutex_unlock(&t->lock);
 
-	if (copy_to_user(umsg, &msg, sizeof(msg)))
+	if (copy_to_user(uarg, &tk, sizeof(tk)))
 		return -EFAULT;
 	return 0;
 }
 
-static int rose_return_slot(struct file *f, struct rose_take_msg __user *umsg)
+/* Try to reclaim a slot if it is ZOMBIE and no longer referenced. Caller holds
+ * the node lock. */
+static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 {
-	struct rose_take_msg msg;
-	struct rose_topic *t;
-	struct rose_slot *slot;
+	struct rose_slot *s = &n->slots[slot_id];
 
-	if (copy_from_user(&msg, umsg, sizeof(msg)))
+	if (s->state == ROSE_S_ZOMBIE &&
+	    atomic_read(&s->ref_count) == 0 && s->unrecv_subs == 0) {
+		rose_lut_clear(n, s->payload_off, s->size);
+		s->state = ROSE_S_FREE;
+		s->topic_id = -1;
+		s->owner = NULL;
+	}
+}
+
+/* RETURN_SLOT_P2: subscriber done with a taken slot. Drop ref_count; reclaim if
+ * the slot was ZOMBIE and counts hit zero. */
+static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
+{
+	struct rose_p2_return r;
+	struct rose_node *sn;
+
+	if (copy_from_user(&r, uarg, sizeof(r)))
 		return -EFAULT;
-	if (msg.topic_id < 0 || msg.topic_id >= MAX_TOPICS)
+	if (r.src_node_id >= MAX_NODES)
 		return -EINVAL;
-	t = &g_topics[msg.topic_id];
-	if (!t->valid)
-		return -EINVAL;
-	if (msg.slot_idx >= t->ring_depth)
+	sn = &g_nodes[r.src_node_id];
+	if (!sn->valid || r.slot_id >= sn->slot_cap)
 		return -EINVAL;
 
-	mutex_lock(&t->lock);
-	slot = &t->slots[msg.slot_idx];
-	if (atomic_read(&slot->ref_count) > 0)
-		atomic_dec(&slot->ref_count);
-	/*
-	 * Phase 1 recycles slots implicitly when the ring wraps (best-effort).
-	 * ref_count==0 && unrecv_subs==0 marks a slot as safe to reclaim; the
-	 * paging allocator in phase 2 will use this to free arena segments.
-	 */
-	mutex_unlock(&t->lock);
+	mutex_lock(&sn->lock);
+	if (atomic_read(&sn->slots[r.slot_id].ref_count) > 0)
+		atomic_dec(&sn->slots[r.slot_id].ref_count);
+	rose_try_reclaim(sn, r.slot_id);
+	mutex_unlock(&sn->lock);
 	return 0;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * Arena expand (design 4.2, method b)
- *
- * Phase 1 backs the whole VMA eagerly, so expansion is a no-op that simply
- * reports the full arena as committed. Phase 2 replaces this with real lazy
- * paging within the reserved VA range.
- * ───────────────────────────────────────────────────────────── */
-static int rose_arena_expand(struct file *f, struct rose_arena_expand __user *umsg)
+/* FREE_SLOT: hooked free hands back a publisher slot. If still referenced, go
+ * ZOMBIE (defer); else free immediately (design 5.2). */
+static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 {
-	struct rose_arena_expand msg;
-	struct rose_topic *t;
+	struct rose_p2_free fr;
+	struct rose_node *n = NULL;
+	struct rose_slot *s;
+	int i;
 
-	if (copy_from_user(&msg, umsg, sizeof(msg)))
+	if (copy_from_user(&fr, uarg, sizeof(fr)))
 		return -EFAULT;
-	if (msg.topic_id < 0 || msg.topic_id >= MAX_TOPICS)
-		return -EINVAL;
-	t = &g_topics[msg.topic_id];
-	if (!t->valid || !t->layout_ready)
-		return -EINVAL;
-
-	if (msg.need_off > t->shm_size)
-		return -ENOSPC;
-
-	msg.committed_off = t->shm_size;   /* whole VMA already backed */
-	if (copy_to_user(umsg, &msg, sizeof(msg)))
-		return -EFAULT;
-	return 0;
-}
-
-/* ─────────────────────────────────────────────────────────────
- * Graph queries
- * ───────────────────────────────────────────────────────────── */
-static int rose_get_nodes(struct rose_graph_nodes __user *uptr)
-{
-	struct rose_graph_nodes *g;
-	int i, count = 0;
-
-	g = kvzalloc(sizeof(*g), GFP_KERNEL);
-	if (!g)
-		return -ENOMEM;
 
 	mutex_lock(&g_nodes_lock);
-	for (i = 0; i < MAX_NODES && count < ROSE_MAX_GRAPH_NODES; i++) {
-		if (!g_nodes[i].valid)
-			continue;
-		g->nodes[count].node_id = g_nodes[i].id;
-		strscpy(g->nodes[count].name, g_nodes[i].name, ROSE_NODE_NAME_MAX);
-		strscpy(g->nodes[count].ns, "/", ROSE_NODE_NAME_MAX);
-		g->nodes[count].valid = 1;
-		count++;
+	for (i = 0; i < MAX_NODES; i++) {
+		if (g_nodes[i].valid && g_nodes[i].owner == f) {
+			n = &g_nodes[i];
+			break;
+		}
 	}
-	g->count = count;
 	mutex_unlock(&g_nodes_lock);
+	if (!n)
+		return -ENODEV;
+	if (fr.slot_id >= n->slot_cap)
+		return -EINVAL;
 
-	if (copy_to_user(uptr, g, sizeof(*g))) {
-		kvfree(g);
-		return -EFAULT;
+	mutex_lock(&n->lock);
+	s = &n->slots[fr.slot_id];
+	if (atomic_read(&s->ref_count) > 0 || s->unrecv_subs > 0) {
+		s->state = ROSE_S_ZOMBIE;   /* defer physical reclaim */
+	} else {
+		rose_lut_clear(n, s->payload_off, s->size);
+		s->state = ROSE_S_FREE;
+		s->topic_id = -1;
+		s->owner = NULL;
 	}
-	kvfree(g);
+	mutex_unlock(&n->lock);
 	return 0;
 }
 
-static int rose_get_topics(struct rose_graph_topics __user *uptr)
+/* MAP_NODE: tell userspace where a node's arena will map (its fixed band) and
+ * how big it is. Userspace then mmaps /dev/rose with vm_pgoff = node_id. */
+static int rose_map_node(struct file *f, struct rose_p2_map_node __user *uarg)
 {
-	struct rose_graph_topics *g;
-	int i, count = 0;
+	struct rose_p2_map_node m;
+	struct rose_node *n;
 
-	g = kvzalloc(sizeof(*g), GFP_KERNEL);
-	if (!g)
-		return -ENOMEM;
-
-	mutex_lock(&g_topics_lock);
-	for (i = 0; i < MAX_TOPICS && count < ROSE_MAX_GRAPH_TOPICS; i++) {
-		if (!g_topics[i].valid)
-			continue;
-		g->topics[count].topic_id = g_topics[i].id;
-		strscpy(g->topics[count].name, g_topics[i].name, ROSE_TOPIC_NAME_MAX);
-		strscpy(g->topics[count].type_name, g_topics[i].type_name,
-			ROSE_MAX_TYPE_NAME);
-		g->topics[count].publisher_count  = g_topics[i].pub_count;
-		g->topics[count].subscriber_count = g_topics[i].sub_count;
-		g->topics[count].valid = 1;
-		count++;
-	}
-	g->count = count;
-	mutex_unlock(&g_topics_lock);
-
-	if (copy_to_user(uptr, g, sizeof(*g))) {
-		kvfree(g);
+	if (copy_from_user(&m, uarg, sizeof(m)))
 		return -EFAULT;
-	}
-	kvfree(g);
+	if (m.node_id >= MAX_NODES)
+		return -EINVAL;
+	n = &g_nodes[m.node_id];
+	if (!n->valid || !n->shm_base)
+		return -ENODEV;
+
+	m.vaddr = ROSE_NODE_BASE_VADDR(m.node_id);
+	m.size  = n->shm_size;
+	if (copy_to_user(uarg, &m, sizeof(m)))
+		return -EFAULT;
 	return 0;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * mmap: map a topic VMA at its fixed vaddr
- *
- * userspace: mmap(base_vaddr, shm_size, PROT_READ|PROT_WRITE,
- *                 MAP_SHARED|MAP_FIXED_NOREPLACE, fd,
- *                 ROSE_MMAP_OFFSET(topic_id))
- * The topic id is recovered from vm_pgoff.
- * ───────────────────────────────────────────────────────────── */
+/* ═════════════════════════════════════════════════════════════
+ * mmap: map a node's arena. vm_pgoff carries the node id. Userspace requests
+ * MAP_FIXED at ROSE_NODE_BASE_VADDR(node_id) so the arena lands at the same
+ * address in every process (zero-copy invariant).
+ * ═════════════════════════════════════════════════════════════ */
 static int rose_mmap(struct file *f, struct vm_area_struct *vma)
 {
-	int topic_id = (int)vma->vm_pgoff;
+	int node_id = (int)vma->vm_pgoff;
 	size_t vsize = vma->vm_end - vma->vm_start;
-	struct rose_topic *t;
+	struct rose_node *n;
 	int ret;
 
-	if (topic_id < 0 || topic_id >= MAX_TOPICS)
+	if (node_id < 0 || node_id >= MAX_NODES)
 		return -EINVAL;
-	t = &g_topics[topic_id];
-	if (!t->valid || !t->shm_base)
+	n = &g_nodes[node_id];
+	if (!n->valid || !n->shm_base)
 		return -EINVAL;
-	if (vsize > t->shm_size)
+	if (vsize > n->shm_size)
 		return -EINVAL;
 
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 
-	ret = remap_vmalloc_range(vma, t->shm_base, 0);
+	ret = remap_vmalloc_range(vma, n->shm_base, 0);
 	if (ret) {
-		pr_err("ROSE: remap_vmalloc_range failed [topic=%d ret=%d]\n",
-		       topic_id, ret);
+		pr_err("ROSE: remap_vmalloc_range failed [node=%d ret=%d]\n",
+		       node_id, ret);
 		return ret;
 	}
 
-	pr_info("ROSE: mmap [topic=%d vaddr=0x%lx size=%zu]\n",
-		topic_id, vma->vm_start, vsize);
+	pr_info("ROSE: mmap [node=%d vaddr=0x%lx size=%zu]\n",
+		node_id, vma->vm_start, vsize);
 	return 0;
 }
 
-/* ─────────────────────────────────────────────────────────────
- * fd-based cleanup: drop everything owned by a dying process
- *
- * On the last close of a process's /dev/rose fd (crash, SIGKILL, normal exit),
- * release() reclaims that process's subscribers and any slots it still holds
- * BORROWED. This is the kernel-authoritative, publisher-independent lifecycle.
- * ───────────────────────────────────────────────────────────── */
+/* ═════════════════════════════════════════════════════════════
+ * fd-based cleanup: drop everything owned by a dying process.
+ * ═════════════════════════════════════════════════════════════ */
 static void rose_release_owner(struct file *f)
 {
 	int i, s;
 
-	/* nodes */
-	mutex_lock(&g_nodes_lock);
-	for (i = 0; i < MAX_NODES; i++) {
-		if (g_nodes[i].valid && g_nodes[i].owner == f) {
-			g_nodes[i].valid = false;
-			g_nodes[i].owner = NULL;
-		}
-	}
-	mutex_unlock(&g_nodes_lock);
-
-	/* topics: subscribers and borrowed slots owned by this fd */
-	mutex_lock(&g_topics_lock);
+	/* drop this fd's subscriptions */
 	for (i = 0; i < MAX_TOPICS; i++) {
 		struct rose_topic *t = &g_topics[i];
 
 		if (!t->valid)
 			continue;
-
 		mutex_lock(&t->lock);
 		for (s = 0; s < ROSE_MAX_SUBS; s++) {
 			if (t->subs[s].valid && t->subs[s].owner == f) {
@@ -943,53 +859,47 @@ static void rose_release_owner(struct file *f)
 					eventfd_ctx_put(t->subs[s].efd);
 				t->subs[s].valid = false;
 				t->subs[s].efd = NULL;
-				t->subs[s].owner = NULL;
 				t->sub_count--;
-			}
-		}
-		if (t->slots) {
-			for (s = 0; s < (int)t->ring_depth; s++) {
-				if (t->slots[s].owner == f &&
-				    t->slots[s].state == ROSE_SLOT_BORROWED) {
-					/* publisher died mid-publish: drop slot */
-					t->slots[s].state = ROSE_SLOT_FREE;
-					t->slots[s].owner = NULL;
-				}
 			}
 		}
 		mutex_unlock(&t->lock);
 	}
-	mutex_unlock(&g_topics_lock);
+
+	/* free this fd's node arena (kernel-owned, publisher-independent: only
+	 * torn down when the owning fd closes) */
+	mutex_lock(&g_nodes_lock);
+	for (i = 0; i < MAX_NODES; i++) {
+		if (g_nodes[i].valid && g_nodes[i].owner == f) {
+			pr_info("ROSE: releasing node [id=%d name=%s]\n",
+				i, g_nodes[i].name);
+			rose_free_node_arena(&g_nodes[i]);
+		}
+	}
+	mutex_unlock(&g_nodes_lock);
 }
 
-/* ─────────────────────────────────────────────────────────────
- * ioctl dispatch
- * ───────────────────────────────────────────────────────────── */
+/* ═════════════════════════════════════════════════════════════
+ * ioctl dispatch / fops / init / exit
+ * ═════════════════════════════════════════════════════════════ */
 static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	void __user *uarg = (void __user *)arg;
 
 	switch (cmd) {
-	case ROSE_CREATE_NODE:   return rose_create_node(f, uarg);
-	case ROSE_DESTROY_NODE:  return rose_destroy_node((int)arg);
-	case ROSE_CREATE_TOPIC:  return rose_create_topic(f, uarg);
-	case ROSE_SUBSCRIBE:     return rose_subscribe(f, uarg);
-	case ROSE_UNSUBSCRIBE:   return rose_unsubscribe(f, uarg);
-	case ROSE_ALLOC_SLOT:    return rose_alloc_slot(f, uarg);
-	case ROSE_COMMIT_SLOT:   return rose_commit_slot(f, uarg);
-	case ROSE_TAKE:          return rose_take(f, uarg);
-	case ROSE_RETURN_SLOT:   return rose_return_slot(f, uarg);
-	case ROSE_ARENA_EXPAND:  return rose_arena_expand(f, uarg);
+	case ROSE_CREATE_NODE:    return rose_create_node(f, uarg);
+	case ROSE_DESTROY_NODE:   return rose_destroy_node((int)arg);
+	case ROSE_CREATE_TOPIC:   return rose_create_topic(f, uarg);
+	case ROSE_SUBSCRIBE:      return rose_subscribe(f, uarg);
+	case ROSE_UNSUBSCRIBE:    return rose_unsubscribe(f, uarg);
+	case ROSE_ALLOC_SLOT_P2:  return rose_alloc_slot(f, uarg);
+	case ROSE_FREE_SLOT:      return rose_free_slot(f, uarg);
+	case ROSE_PUBLISH_P2:     return rose_publish(f, uarg);
+	case ROSE_TAKE_P2:        return rose_take(f, uarg);
+	case ROSE_RETURN_SLOT_P2: return rose_return_slot(f, uarg);
+	case ROSE_MAP_NODE:       return rose_map_node(f, uarg);
 	default:
 		break;
 	}
-
-	/* large-struct ioctls pass a userspace pointer via arg */
-	if (cmd == ROSE_GET_NODES)
-		return rose_get_nodes((struct rose_graph_nodes __user *)arg);
-	if (cmd == ROSE_GET_TOPICS)
-		return rose_get_topics((struct rose_graph_topics __user *)arg);
-
 	return -ENOTTY;
 }
 
@@ -1012,9 +922,6 @@ static const struct file_operations rose_fops = {
 	.mmap           = rose_mmap,
 };
 
-/* ─────────────────────────────────────────────────────────────
- * Module init / exit
- * ───────────────────────────────────────────────────────────── */
 static int __init rose_init(void)
 {
 	int ret;
@@ -1044,9 +951,10 @@ static int __init rose_init(void)
 		goto err_device;
 	}
 
-	pr_info("ROSE: loaded [/dev/%s] max_topics=%d max_subs=%d base=0x%llx stride=0x%llx\n",
-		DEVICE_NAME, MAX_TOPICS, ROSE_MAX_SUBS,
-		(u64)ROSE_TOPIC_BASE, (u64)ROSE_TOPIC_STRIDE);
+	pr_info("ROSE: loaded [/dev/%s] max_nodes=%d max_topics=%d base=0x%llx stride=0x%llx arena=%luMB\n",
+		DEVICE_NAME, MAX_NODES, MAX_TOPICS,
+		(u64)ROSE_SYSTEM_BASE, (u64)ROSE_NODE_STRIDE,
+		ROSE_ARENA_SIZE >> 20);
 	return 0;
 
 err_device:
@@ -1071,7 +979,13 @@ static void __exit rose_exit(void)
 			if (t->subs[s].valid && t->subs[s].efd)
 				eventfd_ctx_put(t->subs[s].efd);
 		}
-		rose_free_topic_shm(t);
+		if (t->entries)
+			kvfree(t->entries);
+	}
+
+	for (i = 0; i < MAX_NODES; i++) {
+		if (g_nodes[i].valid)
+			rose_free_node_arena(&g_nodes[i]);
 	}
 
 	device_destroy(g_class, g_devno);
