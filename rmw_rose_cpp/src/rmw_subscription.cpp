@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -18,24 +17,13 @@
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
 
-namespace
-{
-bool map_topic_sub(int fd, RoseTopicMap & tm)
-{
-  void * want = reinterpret_cast<void *>(ROSE_TOPIC_BASE_ADDR(tm.topic_id));
-  void * got = mmap(want, tm.shm_size, PROT_READ | PROT_WRITE,
-                    MAP_SHARED | MAP_FIXED_NOREPLACE, fd,
-                    (off_t)ROSE_MMAP_OFFSET(tm.topic_id));
-  if (got == MAP_FAILED || got != want) {
-    if (got != MAP_FAILED) {
-      munmap(got, tm.shm_size);
-    }
-    return false;
-  }
-  tm.base = static_cast<uint8_t *>(got);
-  return true;
-}
-}  // namespace
+/*
+ * Messages are read out of the PUBLISHING node's arena, whose identity is only
+ * known per-message at take time (ROSE_TAKE_P2 returns src_node_id). So
+ * creating a subscription maps nothing: ROSE_SUBSCRIBE registers the
+ * subscriber and its wakeup eventfd with the topic, and the take path
+ * lazy-maps source node arenas on first contact (see rmw_take.cpp).
+ */
 
 extern "C"
 {
@@ -101,30 +89,12 @@ rmw_create_subscription(
   info->topic.ring_depth = ti.ring_depth;
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
-  info->topic.shm_size = ti.shm_size;
-  info->topic.desc_off = ti.desc_off;
-  info->topic.arena_off = ti.arena_off;
-
-  // The topic may not be laid out yet if the subscriber arrived before any
-  // publisher. shm_size==0 means "defer mapping until first take"; phase 1
-  // assumes a publisher exists, so map now when the layout is present.
-  if (info->topic.shm_size > 0) {
-    if (!map_topic_sub(ctx->rose_fd, info->topic)) {
-      close(efd);
-      delete info;
-      RMW_SET_ERROR_MSG("failed to mmap topic VMA (subscription)");
-      return nullptr;
-    }
-  }
 
   memset(&info->gid, 0, sizeof(info->gid));
   memcpy(info->gid.data, &ti.topic_id, sizeof(int));
 
   auto sub = rmw_subscription_allocate();
   if (!sub) {
-    if (info->topic.base) {
-      munmap(info->topic.base, info->topic.shm_size);
-    }
     close(efd);
     delete info;
     return nullptr;
@@ -152,9 +122,6 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
     ti.sub_id = info->sub_id;
     if (info->ctx) {
       ioctl(info->ctx->rose_fd, ROSE_UNSUBSCRIBE, &ti);
-    }
-    if (info->topic.base) {
-      munmap(info->topic.base, info->topic.shm_size);
     }
     if (info->eventfd >= 0) {
       close(info->eventfd);

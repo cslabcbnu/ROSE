@@ -68,12 +68,8 @@ get_members(const rosidl_message_type_support_t * type_supports)
 
 /*
  * Estimate the per-slot variable-part upper bound (seg_size hint) for a type.
- *
- * Phase 1 keeps this simple and conservative: the fixed struct size plus a
- * generous headroom for variable members. Bounded members could be summed
- * precisely, but a per-type default with an env override is enough to get the
- * data plane running. ROSE_SEG_SIZE (bytes) overrides for all topics; refine
- * per-type later.
+ * Passed to the kernel at topic creation as sizing metadata. ROSE_SEG_SIZE
+ * (bytes) overrides for all topics.
  */
 inline uint64_t
 estimate_seg_size(const MessageMembers * members)
@@ -91,35 +87,84 @@ estimate_seg_size(const MessageMembers * members)
 }
 
 /*
- * Phase-1 flatten: copy a C++ message into a contiguous arena segment with no
- * serialization. The fixed struct is memcpy'd first; each variable member's
- * payload is copied into the segment's tail and the in-struct pointer is
- * rewritten to the segment address (valid in every process because the segment
- * is mapped at the same vaddr).
+ * Node-arena data plane: a published message is materialized as one kernel
+ * slot (the "message master") holding a self-describing flattened image:
  *
- * Returns total bytes written, or 0 on overflow (caller reports -ENOSPC).
+ *   [ SegHeader ]
+ *   [ VarEntry * member_count ]   (var_count entries used)
+ *   [ fixed struct image (members->size_of_) ]
+ *   [ inline variable payloads ]
  *
- * NOTE: phase 1 handles the common leaf cases (string, primitive sequences).
- * Nested messages and arrays of messages are a follow-up; the recursion point
- * is marked. The restore side must mirror this layout exactly.
+ * Each variable member (string, primitive sequence) gets a VarEntry of one of
+ * two kinds:
+ *
+ *   VAR_INLINE     payload copied into this slot; addr = offset from seg_base
+ *   VAR_ARENA_REF  payload already lives in a node arena, placed there by the
+ *                  allocation hook at message-construction time; addr = its
+ *                  absolute vaddr, valid in every process because node arenas
+ *                  map at fixed per-node bands. No copy is made: this is the
+ *                  publisher-side zero-copy path.
+ *
+ * The restore side never trusts pointer fields inside the fixed image. Every
+ * pointer-bearing member is first re-constructed (placement-new) as an owned
+ * empty object, then filled from the VarEntry table, so the subscriber-side
+ * destructor only ever frees memory it owns.
+ *
+ * Supported member set: primitive scalars, fixed-size primitive arrays
+ * (inline in the struct image), std::string scalars, and vector-backed
+ * sequences of non-bool primitives (bounded or unbounded). Anything else
+ * (nested messages, string sequences, wstring, vector<bool>) makes
+ * measure/flatten return 0 so publish fails loudly instead of corrupting.
+ */
+
+// Kind tags recorded in VarEntry::kind.
+enum : uint32_t {
+  VAR_INLINE    = 0,
+  VAR_ARENA_REF = 1,
+};
+
+/*
+ * Compute the exact slot size needed to flatten `ros_message`:
+ * header + var table + fixed image + all inline payload bytes (arena-referenced
+ * payloads contribute nothing). Returns 0 if the type contains an unsupported
+ * member.
+ */
+uint64_t measure_flatten_size(
+  const MessageMembers * members,
+  const void * ros_message);
+
+/*
+ * Flatten a C++ message into `seg_base` (the slot's payload, an absolute
+ * arena vaddr). Returns total bytes written, or 0 on unsupported member /
+ * capacity overflow.
  */
 uint64_t flatten_message(
   const MessageMembers * members,
   const void * ros_message,
-  uint8_t * seg_base,     // arena segment start (also the absolute vaddr)
+  uint8_t * seg_base,
   uint64_t seg_capacity);
 
 /*
- * Phase-1 restore: rebuild an owned C++ message from a flattened segment into
- * caller-provided storage that rclcpp will own and destroy. Copies variable
- * payloads out of the arena into freshly owned std::string/std::vector so the
- * destructor never frees arena memory.
+ * Called by restore for every VAR_ARENA_REF entry before the referenced bytes
+ * are read. The callback must make [vaddr, vaddr+length) readable in this
+ * process (lazy-map the owning node's arena) and return true, or return false
+ * to abort the restore. `user` is passed through untouched.
+ */
+using EnsureMappedFn = bool (*)(uint64_t vaddr, uint64_t length, void * user);
+
+/*
+ * Rebuild an owned C++ message from a flattened slot into caller-provided
+ * storage that rclcpp will own and destroy. Inline payloads are copied out of
+ * the slot; arena-referenced payloads are copied out of the source node arena
+ * after `ensure_mapped` makes it readable (the subscriber-side single copy).
  */
 bool restore_message(
   const MessageMembers * members,
   const uint8_t * seg_base,
   uint64_t msg_size,
-  void * ros_message_out);
+  void * ros_message_out,
+  EnsureMappedFn ensure_mapped,
+  void * ensure_user);
 
 }  // namespace rose
 

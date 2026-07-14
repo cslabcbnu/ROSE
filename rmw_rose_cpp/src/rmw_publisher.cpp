@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <errno.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 
 #include <cstdio>
 #include <cstring>
@@ -18,30 +17,13 @@
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
 
-namespace
-{
-
-// Map a topic VMA at its fixed base address. Shared by publisher and
-// subscription. MAP_FIXED_NOREPLACE turns an address clash into an error rather
-// than a silent clobber.
-bool map_topic(int fd, RoseTopicMap & tm)
-{
-  void * want = reinterpret_cast<void *>(ROSE_TOPIC_BASE_ADDR(tm.topic_id));
-  void * got = mmap(want, tm.shm_size, PROT_READ | PROT_WRITE,
-                    MAP_SHARED | MAP_FIXED_NOREPLACE, fd,
-                    (off_t)ROSE_MMAP_OFFSET(tm.topic_id));
-  if (got == MAP_FAILED) {
-    return false;
-  }
-  if (got != want) {
-    munmap(got, tm.shm_size);
-    return false;
-  }
-  tm.base = static_cast<uint8_t *>(got);
-  return true;
-}
-
-}  // namespace
+/*
+ * Message payloads live in the publishing NODE's arena, not in a per-topic
+ * VMA, so creating a publisher does not map anything: ROSE_CREATE_TOPIC only
+ * registers the topic with the kernel and returns the topic id used by the
+ * publish path. The node's own arena was installed by the kernel at
+ * ROSE_CREATE_NODE.
+ */
 
 extern "C"
 {
@@ -73,8 +55,8 @@ rmw_create_publisher(
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
   // type_name is graph/debug metadata only; introspection field names for the
-  // message type string differ across distributions, so we leave it empty in
-  // phase 1 rather than depend on a specific field. pub/sub does not need it.
+  // message type string differ across distributions, so we leave it empty
+  // rather than depend on a specific field. pub/sub does not need it.
   ti.type_name[0] = '\0';
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
@@ -108,23 +90,13 @@ rmw_create_publisher(
   info->topic.ring_depth = ti.ring_depth;
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
-  info->topic.shm_size = ti.shm_size;
-  info->topic.desc_off = ti.desc_off;
-  info->topic.arena_off = ti.arena_off;
 
-  if (!map_topic(ctx->rose_fd, info->topic)) {
-    delete info;
-    RMW_SET_ERROR_MSG("failed to mmap topic VMA");
-    return nullptr;
-  }
-
-  // gid: topic_id in the low bytes is enough to be locally unique for phase 1.
+  // gid: topic_id in the low bytes is enough to be locally unique for now.
   memset(&info->gid, 0, sizeof(info->gid));
   memcpy(info->gid.data, &ti.topic_id, sizeof(int));
 
   auto pub = rmw_publisher_allocate();
   if (!pub) {
-    munmap(info->topic.base, info->topic.shm_size);
     delete info;
     return nullptr;
   }
@@ -143,12 +115,7 @@ rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
   (void)node;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   auto info = static_cast<RosePublisherInfo *>(publisher->data);
-  if (info) {
-    if (info->topic.base) {
-      munmap(info->topic.base, info->topic.shm_size);
-    }
-    delete info;
-  }
+  delete info;
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   if (publisher->topic_name) {
     alloc.deallocate(const_cast<char *>(publisher->topic_name), alloc.state);
@@ -177,7 +144,7 @@ rmw_publisher_count_matched_subscriptions(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription_count, RMW_RET_INVALID_ARGUMENT);
-  *subscription_count = 0;  // phase 1: graph matching not wired
+  *subscription_count = 0;  // graph matching not wired yet
   return RMW_RET_OK;
 }
 

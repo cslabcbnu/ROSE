@@ -12,6 +12,7 @@
 #include "rmw_rose_cpp/identifier.hpp"
 #include "rmw_rose_cpp/rose_context.hpp"
 #include "rmw_rose_cpp/rose_types.hpp"
+#include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
 
 /*
@@ -43,6 +44,17 @@ rmw_create_node(rmw_context_t * context, const char * name, const char * namespa
   strncpy(kinfo.name, name, ROSE_NODE_NAME_MAX - 1);
   if (ioctl(ctx->rose_fd, ROSE_CREATE_NODE, &kinfo) < 0) {
     RMW_SET_ERROR_MSG("ROSE_CREATE_NODE ioctl failed");
+    return nullptr;
+  }
+
+  /* Map this node's arena at its fixed band. Everything downstream — the heap
+   * hook writing message payloads, the publish path flattening the message
+   * master — dereferences band addresses, so the mapping must exist before
+   * either can run. The kernel does not install it from CREATE_NODE; the
+   * explicit MAP_NODE + mmap sequence here does (see rose_node_map.hpp). */
+  if (!rose_map_node_band(ctx->rose_fd, (uint32_t)kinfo.node_id, nullptr, nullptr)) {
+    ioctl(ctx->rose_fd, ROSE_DESTROY_NODE, (unsigned long)kinfo.node_id);
+    RMW_SET_ERROR_MSG("failed to map node arena band");
     return nullptr;
   }
 
