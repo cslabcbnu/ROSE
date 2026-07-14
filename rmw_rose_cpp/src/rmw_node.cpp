@@ -14,6 +14,15 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
 
+/*
+ * The heap hook (librose_heaphook.so) is injected via LD_PRELOAD. When present,
+ * it exports rose_heaphook_attach(fd, node_id); we call it right after creating
+ * a node so the hook knows which /dev/rose fd and node band to route large
+ * allocations into. Weak symbol: the rmw still links and runs when the hook is
+ * NOT preloaded (attach is then null → skipped, no publisher-side zero-copy).
+ */
+extern "C" void rose_heaphook_attach(int fd, int node_id) __attribute__((weak));
+
 extern "C"
 {
 
@@ -35,6 +44,12 @@ rmw_create_node(rmw_context_t * context, const char * name, const char * namespa
   if (ioctl(ctx->rose_fd, ROSE_CREATE_NODE, &kinfo) < 0) {
     RMW_SET_ERROR_MSG("ROSE_CREATE_NODE ioctl failed");
     return nullptr;
+  }
+
+  /* Turn on allocation routing for this process's large mallocs. If the hook is
+   * not preloaded, rose_heaphook_attach is null (weak) and we skip it. */
+  if (rose_heaphook_attach) {
+    rose_heaphook_attach(ctx->rose_fd, kinfo.node_id);
   }
 
   rmw_node_t * node = rmw_node_allocate();
