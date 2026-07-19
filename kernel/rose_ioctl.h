@@ -340,13 +340,27 @@ struct rose_p2_free {
 };
 
 /* PUBLISH_P2: assign a topic to an already-materialized slot and register it in
- * the topic-global table. No payload copy. */
+ * the topic-global table. No payload copy.
+ *
+ * ref_vaddrs / ref_count: absolute node-arena addresses of payloads the
+ * message references (recorded as VAR_ARENA_REF in the flattened image). The
+ * message slot itself carries these only as opaque bytes, so the kernel cannot
+ * discover them; passing them here lets it pin each referenced slot with the
+ * same unreceived-subscriber accounting as the message slot. Without this, a
+ * publisher freeing its message right after publish (the normal rclcpp
+ * pattern) would reclaim the payload before slow subscribers read it. The
+ * kernel resolves each vaddr to a slot through the same page->slot LUT used
+ * by FREE_SLOT and mirrors take/return accounting onto it, so a referenced
+ * payload always outlives the message that points at it. */
+#define ROSE_P2_MAX_REFS 8
+
 struct rose_p2_publish {
 	__u32 slot_id;       /* in:  slot to publish */
 	__u32 topic_id;      /* in:  destination topic */
 	__u64 msg_size;      /* in:  logical message size */
+	__u64 ref_vaddrs[ROSE_P2_MAX_REFS]; /* in: referenced arena payloads */
+	__u32 ref_count;     /* in:  number of valid ref_vaddrs entries */
 	__u32 seq;           /* out: assigned sequence */
-	__u32 _pad;
 };
 
 /* TAKE_P2: subscriber pulls the next entry for a topic from the topic-global

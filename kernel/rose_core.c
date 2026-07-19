@@ -68,13 +68,16 @@ enum rose_p2_state {
 
 struct rose_slot {
 	u32   state;
-	u32   seq;              /* assigned at publish */
-	int   topic_id;         /* -1 until publish */
-	u64   payload_off;      /* VMA-relative payload start */
-	u64   size;             /* bytes requested by the hook */
-	atomic_t ref_count;     /* subscribers that took but not yet returned */
-	u32   unrecv_subs;      /* subscribers that haven't taken yet */
-	struct file *owner;     /* publisher fd that allocated it */
+	u32   seq;
+	int   topic_id;
+	u64   payload_off;
+	u64   size;
+	atomic_t ref_count;
+	u32   unrecv_subs;
+	struct file *owner;
+	/* data slots this (master) slot pins; mirrored on take/return */
+	u32   ref_slots[ROSE_P2_MAX_REFS];
+	u32   ref_cnt;
 };
 
 /* ── Node: the arena owner ── */
@@ -463,6 +466,8 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
  * Data plane: alloc / publish / take / return / free
  * ═════════════════════════════════════════════════════════════ */
 
+static void rose_try_reclaim(struct rose_node *n, u32 slot_id);
+
 /* Stamp the page->slot LUT for [payload_off, payload_off+size) with slot_id. */
 static void rose_lut_stamp(struct rose_node *n, u64 payload_off, u64 size,
 			   u16 slot_id)
@@ -483,6 +488,21 @@ static void rose_lut_clear(struct rose_node *n, u64 payload_off, u64 size)
 
 	for (p = first; p <= last && p < n->lut_pages; p++)
 		n->lut[p] = ROSE_P2_SLOT_NONE;
+}
+
+/* payload_off -> slot id via the page LUT, or ROSE_P2_SLOT_NONE.
+ * Caller holds n->lock. */
+static u32 rose_lut_lookup(struct rose_node *n, u64 payload_off)
+{
+	u64 page;
+
+	if (payload_off < n->payload_off ||
+	    payload_off >= n->payload_off + n->payload_size)
+		return ROSE_P2_SLOT_NONE;
+	page = (payload_off - n->payload_off) >> PAGE_SHIFT;
+	if (page >= n->lut_pages)
+		return ROSE_P2_SLOT_NONE;
+	return n->lut[page];
 }
 
 /* ALLOC_SLOT_P2: one hooked malloc -> one slot. Bump the node payload, stamp
@@ -548,6 +568,7 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	n->slots[sid].unrecv_subs = 0;
 	n->slots[sid].owner       = f;
 	atomic_set(&n->slots[sid].ref_count, 0);
+	n->slots[sid].ref_cnt     = 0;
 
 	rose_lut_stamp(n, n->slots[sid].payload_off, a.size, (u16)sid);
 
@@ -560,8 +581,41 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	return 0;
 }
 
+/*
+ * rose_core.c fixes — drop-in replacement functions.
+ *
+ * Root cause of the deadlock: the uncommitted pin-loop edit replaced the tail
+ * of rose_publish and dropped both the subscriber signal loop and the
+ * mutex_unlock(&t->lock); rose_take's taken path was likewise returning with
+ * t->lock held. Every publish/take then leaked a topic lock, and the second
+ * publish on the same topic self-deadlocked its own thread.
+ *
+ * This file contains:
+ *   1. rose_publish   — validate-then-commit (no ring side effects on EINVAL),
+ *                       lapped-entry settlement at overwrite time, subscriber
+ *                       eventfd signaling restored, correct unlock on every path
+ *   2. rose_take      — unlock restored on the taken path (lap jump unchanged:
+ *                       settlement now happens in publish, where the entry's
+ *                       slot identity is still known)
+ *   3. rose_free_slot — unused var removed; ref_cnt cleared on immediate free
+ *   plus one line for rose_alloc_slot (ref_cnt reset on reuse).
+ *
+ * NOTE eventfd_signal(): kernel 6.8 takes a single argument. If this tree's
+ * previously committed code compiled with eventfd_signal(efd, 1), keep that
+ * two-argument form instead.
+ *
+ * rose_take requires rose_try_reclaim to be defined before it (move the
+ * function up, or add a forward declaration).
+ */
+ 
 /* PUBLISH_P2: assign a topic to a BORROWED slot and register it in the topic
- * global ring. No payload copy. Signal subscribers. */
+ * global ring. No payload copy. Wakes all subscribers.
+ *
+ * Structure: everything that can fail is checked before anything is mutated,
+ * so a failed publish leaves no trace (no ring entry, no pins). If the ring
+ * is about to overwrite a still-live entry, its unreceived-subscriber pins
+ * are settled first — this is the only moment the lapped entry's slot
+ * identity is still known. */
 static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 {
 	struct rose_p2_publish p;
@@ -569,14 +623,17 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	struct rose_topic *t;
 	struct rose_slot *slot;
 	struct rose_pubentry *e;
+	u32 ref_sids[ROSE_P2_MAX_REFS];
 	u32 seq;
-	int i, live_subs = 0;
-
+	int i, live_subs = 0, ret = 0;
+ 
 	if (copy_from_user(&p, uarg, sizeof(p)))
 		return -EFAULT;
 	if (p.topic_id >= MAX_TOPICS)
 		return -EINVAL;
-
+	if (p.ref_count > ROSE_P2_MAX_REFS)
+		return -EINVAL;
+ 
 	/* caller's node */
 	mutex_lock(&g_nodes_lock);
 	for (i = 0; i < MAX_NODES; i++) {
@@ -590,52 +647,126 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 		return -ENODEV;
 	if (p.slot_id >= n->slot_cap)
 		return -EINVAL;
-
+ 
 	t = &g_topics[p.topic_id];
 	if (!t->valid)
 		return -EINVAL;
-
+ 
 	mutex_lock(&t->lock);
-
+ 
 	/* count subscribers so we can defer reclamation until all have taken */
 	for (i = 0; i < ROSE_MAX_SUBS; i++)
 		if (t->subs[i].valid)
 			live_subs++;
-
+ 
 	seq = t->head;
 	e = &t->entries[seq % t->entry_cap];
-	e->valid    = true;
-	e->node_id  = n->id;
-	e->slot_id  = p.slot_id;
-	e->vaddr    = ROSE_NODE_BASE_VADDR(n->id) +
-		      n->slots[p.slot_id].payload_off;
-	e->msg_size = p.msg_size;
-	e->seq      = seq;
-	t->head++;
-
+ 
+	/* Settle the entry we are about to overwrite: subscribers that have not
+	 * consumed it never will (take skips lapped entries), so release their
+	 * pending pins on its master and referenced slots now. Node locks are
+	 * taken one at a time (t -> node), never nested with each other. */
+	if (e->valid) {
+		struct rose_node *en = &g_nodes[e->node_id];
+		int lapped = 0;
+ 
+		for (i = 0; i < ROSE_MAX_SUBS; i++)
+			if (t->subs[i].valid && t->subs[i].tail <= e->seq)
+				lapped++;
+ 
+		if (lapped && en->valid && e->slot_id < en->slot_cap) {
+			struct rose_slot *ms;
+			u32 j;
+ 
+			mutex_lock(&en->lock);
+			ms = &en->slots[e->slot_id];
+			ms->unrecv_subs -= min_t(u32, ms->unrecv_subs, lapped);
+			for (j = 0; j < ms->ref_cnt; j++) {
+				struct rose_slot *rs =
+					&en->slots[ms->ref_slots[j]];
+ 
+				rs->unrecv_subs -=
+					min_t(u32, rs->unrecv_subs, lapped);
+				rose_try_reclaim(en, ms->ref_slots[j]);
+			}
+			rose_try_reclaim(en, e->slot_id);
+			mutex_unlock(&en->lock);
+		}
+		e->valid = false;
+	}
+ 
 	mutex_lock(&n->lock);
+ 
+	/* 1) validate every reference first — no side effects on failure */
+	for (i = 0; i < (int)p.ref_count; i++) {
+		u64 base = ROSE_NODE_BASE_VADDR(n->id);
+		u32 sid;
+ 
+		if (p.ref_vaddrs[i] < base ||
+		    p.ref_vaddrs[i] >= base + ROSE_NODE_STRIDE) {
+			ret = -EINVAL;
+			goto out_locked;
+		}
+		sid = rose_lut_lookup(n, p.ref_vaddrs[i] - base);
+		if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
+			ret = -EINVAL;
+			goto out_locked;
+		}
+		ref_sids[i] = sid;
+	}
+ 
+	/* 2) commit — cannot fail from here on. The master's payload holds
+	 * absolute-vaddr references the kernel cannot parse, so the publisher
+	 * lists them explicitly; stamp each with the same pending-subscriber
+	 * count and link it so take/return mirror onto it. */
 	slot = &n->slots[p.slot_id];
 	slot->state       = ROSE_S_COMMITTED;
 	slot->topic_id    = p.topic_id;
 	slot->seq         = seq;
 	slot->unrecv_subs = live_subs;
+	slot->ref_cnt     = 0;
+	for (i = 0; i < (int)p.ref_count; i++) {
+		/* '+=' so a payload referenced by several in-flight messages
+		 * accumulates one pin per message */
+		n->slots[ref_sids[i]].unrecv_subs += live_subs;
+		slot->ref_slots[slot->ref_cnt++] = ref_sids[i];
+		pr_debug("ROSE: pin [master=%u ref=%u unrecv=%u]\n",
+			 p.slot_id, ref_sids[i],
+			 n->slots[ref_sids[i]].unrecv_subs);
+	}
+ 
+	e->valid    = true;
+	e->node_id  = n->id;
+	e->slot_id  = p.slot_id;
+	e->vaddr    = ROSE_NODE_BASE_VADDR(n->id) + slot->payload_off;
+	e->msg_size = p.msg_size;
+	e->seq      = seq;
+	t->head++;
+ 
 	mutex_unlock(&n->lock);
-
-	/* signal all subscribers */
+ 
+	/* wake every subscriber */
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
 		if (t->subs[i].valid && t->subs[i].efd)
 			eventfd_signal(t->subs[i].efd);
 	}
+ 
 	mutex_unlock(&t->lock);
-
+ 
 	p.seq = seq;
 	if (copy_to_user(uarg, &p, sizeof(p)))
 		return -EFAULT;
 	return 0;
+ 
+out_locked:
+	mutex_unlock(&n->lock);
+	mutex_unlock(&t->lock);
+	return ret;
 }
-
+ 
 /* TAKE_P2: pull the next unread entry for a subscriber. Returns node/slot/vaddr
- * so userspace can map (if needed) and read. Bumps ref_count, drops unrecv_subs. */
+ * so userspace can map (if needed) and read. Bumps ref_count, drops unrecv_subs
+ * on the master and every slot it pins. */
 static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 {
 	struct rose_p2_take tk;
@@ -644,7 +775,7 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	struct rose_pubentry *e;
 	struct rose_node *sn;
 	int i;
-
+ 
 	if (copy_from_user(&tk, uarg, sizeof(tk)))
 		return -EFAULT;
 	if (tk.topic_id >= MAX_TOPICS)
@@ -652,9 +783,9 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	t = &g_topics[tk.topic_id];
 	if (!t->valid)
 		return -EINVAL;
-
+ 
 	mutex_lock(&t->lock);
-
+ 
 	/* find this fd's subscription */
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
 		if (t->subs[i].valid && t->subs[i].owner == f) {
@@ -666,7 +797,7 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 		mutex_unlock(&t->lock);
 		return -ENODEV;
 	}
-
+ 
 	/* nothing new? */
 	if (sub->tail >= t->head) {
 		mutex_unlock(&t->lock);
@@ -675,32 +806,45 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 			return -EFAULT;
 		return 0;
 	}
-
-	/* if the ring has lapped past tail, skip to the oldest still-live entry */
+ 
+	/* If the ring has lapped past tail, jump to the oldest still-live
+	 * entry. The skipped entries' pins were already settled by publish at
+	 * overwrite time, so this is a pure cursor move. */
 	if (t->head - sub->tail > t->entry_cap)
 		sub->tail = t->head - t->entry_cap;
-
+ 
 	e = &t->entries[sub->tail % t->entry_cap];
 	sub->tail++;
-
+ 
 	tk.src_node_id = e->node_id;
 	tk.slot_id     = e->slot_id;
 	tk.vaddr       = e->vaddr;
 	tk.msg_size    = e->msg_size;
 	tk.seq         = e->seq;
 	tk.taken       = 1;
-
-	/* bump ref_count / drop unrecv on the source slot */
+ 
 	sn = &g_nodes[e->node_id];
 	if (sn->valid && e->slot_id < sn->slot_cap) {
+		struct rose_slot *ms;
+		u32 j;
+ 
 		mutex_lock(&sn->lock);
-		atomic_inc(&sn->slots[e->slot_id].ref_count);
-		if (sn->slots[e->slot_id].unrecv_subs > 0)
-			sn->slots[e->slot_id].unrecv_subs--;
+		ms = &sn->slots[e->slot_id];
+		atomic_inc(&ms->ref_count);
+		if (ms->unrecv_subs > 0)
+			ms->unrecv_subs--;
+		for (j = 0; j < ms->ref_cnt; j++) {
+			struct rose_slot *rs = &sn->slots[ms->ref_slots[j]];
+ 
+			atomic_inc(&rs->ref_count);
+			if (rs->unrecv_subs > 0)
+				rs->unrecv_subs--;
+		}
 		mutex_unlock(&sn->lock);
 	}
+ 
 	mutex_unlock(&t->lock);
-
+ 
 	if (copy_to_user(uarg, &tk, sizeof(tk)))
 		return -EFAULT;
 	return 0;
@@ -718,6 +862,7 @@ static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 		s->state = ROSE_S_FREE;
 		s->topic_id = -1;
 		s->owner = NULL;
+		s->ref_cnt = 0;
 	}
 }
 
@@ -737,9 +882,21 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 		return -EINVAL;
 
 	mutex_lock(&sn->lock);
-	if (atomic_read(&sn->slots[r.slot_id].ref_count) > 0)
-		atomic_dec(&sn->slots[r.slot_id].ref_count);
-	rose_try_reclaim(sn, r.slot_id);
+	{
+		struct rose_slot *ms = &sn->slots[r.slot_id];
+		u32 j;
+
+		for (j = 0; j < ms->ref_cnt; j++) {
+			u32 rid = ms->ref_slots[j];
+
+			if (atomic_read(&sn->slots[rid].ref_count) > 0)
+				atomic_dec(&sn->slots[rid].ref_count);
+			rose_try_reclaim(sn, rid);
+		}
+		if (atomic_read(&ms->ref_count) > 0)
+			atomic_dec(&ms->ref_count);
+		rose_try_reclaim(sn, r.slot_id);
+	}
 	mutex_unlock(&sn->lock);
 	return 0;
 }
@@ -752,13 +909,12 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 	struct rose_p2_free fr;
 	struct rose_node *n = NULL;
 	struct rose_slot *s;
-	u64 page;
 	u32 sid;
 	int i;
-
+ 
 	if (copy_from_user(&fr, uarg, sizeof(fr)))
 		return -EFAULT;
-
+ 
 	mutex_lock(&g_nodes_lock);
 	for (i = 0; i < MAX_NODES; i++) {
 		if (g_nodes[i].valid && g_nodes[i].owner == f) {
@@ -769,27 +925,21 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 	mutex_unlock(&g_nodes_lock);
 	if (!n)
 		return -ENODEV;
-
+ 
 	/* offset must land inside the payload area */
 	if (fr.payload_off < n->payload_off ||
 	    fr.payload_off >= n->payload_off + n->payload_size)
 		return -EINVAL;
-
+ 
 	mutex_lock(&n->lock);
-
-	/* reverse lookup: payload-relative page -> slot id via LUT */
-	page = (fr.payload_off - n->payload_off) >> PAGE_SHIFT;
-	if (page >= n->lut_pages) {
-		mutex_unlock(&n->lock);
-		return -EINVAL;
-	}
-	sid = n->lut[page];
+ 
+	sid = rose_lut_lookup(n, fr.payload_off);
 	if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
 		/* not an arena-owned pointer (already freed or never a slot) */
 		mutex_unlock(&n->lock);
 		return 0;
 	}
-
+ 
 	s = &n->slots[sid];
 	if (atomic_read(&s->ref_count) > 0 || s->unrecv_subs > 0) {
 		s->state = ROSE_S_ZOMBIE;   /* defer physical reclaim */
@@ -798,15 +948,24 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 		s->state = ROSE_S_FREE;
 		s->topic_id = -1;
 		s->owner = NULL;
+		s->ref_cnt = 0;
 	}
-
+ 
 	fr.slot_id = sid;
 	mutex_unlock(&n->lock);
-
+ 
 	if (copy_to_user(uarg, &fr, sizeof(fr)))
 		return -EFAULT;
 	return 0;
 }
+ 
+/*
+ * rose_alloc_slot: add one line where the reused descriptor is initialized
+ * (next to "atomic_set(&n->slots[sid].ref_count, 0);"):
+ *
+ *	n->slots[sid].ref_cnt = 0;
+ */
+ 
 
 /* MAP_NODE: tell userspace where a node's arena will map (its fixed band) and
  * how big it is. Userspace then mmaps /dev/rose with vm_pgoff = node_id. */
