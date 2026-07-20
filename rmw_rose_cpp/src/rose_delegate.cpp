@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "rmw_rose_cpp/rose_delegate.hpp"
+
+#include <dlfcn.h>
+#include "rmw/error_handling.h"
+
+RoseDelegate & rose_delegate()
+{
+  static RoseDelegate d;
+  return d;
+}
+
+// Keep the symbol name and the member in one line so the table cannot drift.
+#define ROSE_DLG_LOAD(member, symbol) \
+  do { \
+    member = reinterpret_cast<decltype(member)>(dlsym(dl, symbol)); \
+    if (!member) { \
+      RMW_SET_ERROR_MSG("rose delegate: missing symbol " symbol); \
+      return false; \
+    } \
+  } while (0)
+
+bool RoseDelegate::load()
+{
+  if (dl) {
+    return true;   // already loaded
+  }
+  // RTLD_LOCAL is the point: fastrtps defines the same rmw_* names we do.
+  dl = dlopen("librmw_fastrtps_cpp.so", RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+  if (!dl) {
+    RMW_SET_ERROR_MSG("rose delegate: dlopen librmw_fastrtps_cpp.so failed");
+    return false;
+  }
+
+  const char * (*get_id)();
+  ROSE_DLG_LOAD(get_id, "rmw_get_implementation_identifier");
+  identifier = get_id();
+
+  ROSE_DLG_LOAD(init_options_init, "rmw_init_options_init");
+  ROSE_DLG_LOAD(init_options_fini, "rmw_init_options_fini");
+  ROSE_DLG_LOAD(init,              "rmw_init");
+  ROSE_DLG_LOAD(shutdown,          "rmw_shutdown");
+  ROSE_DLG_LOAD(context_fini,      "rmw_context_fini");
+  ROSE_DLG_LOAD(create_node,       "rmw_create_node");
+  ROSE_DLG_LOAD(destroy_node,      "rmw_destroy_node");
+  ROSE_DLG_LOAD(create_publisher,  "rmw_create_publisher");
+  ROSE_DLG_LOAD(destroy_publisher, "rmw_destroy_publisher");
+  ROSE_DLG_LOAD(publish,           "rmw_publish");
+  ROSE_DLG_LOAD(create_subscription,  "rmw_create_subscription");
+  ROSE_DLG_LOAD(destroy_subscription, "rmw_destroy_subscription");
+  ROSE_DLG_LOAD(take_with_info,    "rmw_take_with_info");
+  ROSE_DLG_LOAD(create_guard_condition,  "rmw_create_guard_condition");
+  ROSE_DLG_LOAD(destroy_guard_condition, "rmw_destroy_guard_condition");
+  ROSE_DLG_LOAD(trigger_guard_condition, "rmw_trigger_guard_condition");
+  ROSE_DLG_LOAD(create_wait_set,   "rmw_create_wait_set");
+  ROSE_DLG_LOAD(destroy_wait_set,  "rmw_destroy_wait_set");
+  ROSE_DLG_LOAD(wait,              "rmw_wait");
+  ROSE_DLG_LOAD(create_service,    "rmw_create_service");
+  ROSE_DLG_LOAD(destroy_service,   "rmw_destroy_service");
+  ROSE_DLG_LOAD(create_client,     "rmw_create_client");
+  ROSE_DLG_LOAD(destroy_client,    "rmw_destroy_client");
+  ROSE_DLG_LOAD(send_request,      "rmw_send_request");
+  ROSE_DLG_LOAD(take_request,      "rmw_take_request");
+  ROSE_DLG_LOAD(send_response,     "rmw_send_response");
+  ROSE_DLG_LOAD(take_response,     "rmw_take_response");
+  ROSE_DLG_LOAD(service_server_is_available, "rmw_service_server_is_available");
+  ROSE_DLG_LOAD(service_request_subscription_get_actual_qos,
+                "rmw_service_request_subscription_get_actual_qos");
+  ROSE_DLG_LOAD(service_response_publisher_get_actual_qos,
+                "rmw_service_response_publisher_get_actual_qos");
+  ROSE_DLG_LOAD(client_request_publisher_get_actual_qos,
+                "rmw_client_request_publisher_get_actual_qos");
+  ROSE_DLG_LOAD(client_response_subscription_get_actual_qos,
+                "rmw_client_response_subscription_get_actual_qos");
+  ROSE_DLG_LOAD(node_get_graph_guard_condition,
+                "rmw_node_get_graph_guard_condition");
+                ROSE_DLG_LOAD(take, "rmw_take");
+  ROSE_DLG_LOAD(subscription_count_matched_publishers,
+                "rmw_subscription_count_matched_publishers");
+  ROSE_DLG_LOAD(subscription_get_actual_qos, "rmw_subscription_get_actual_qos");
+  ROSE_DLG_LOAD(publisher_count_matched_subscriptions,
+                "rmw_publisher_count_matched_subscriptions");
+  ROSE_DLG_LOAD(publisher_get_actual_qos, "rmw_publisher_get_actual_qos");
+  return true;
+}
+
+void RoseDelegate::unload()
+{
+  if (dl) {
+    dlclose(dl);
+    dl = nullptr;
+  }
+}

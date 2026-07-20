@@ -16,6 +16,8 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_delegate.hpp"
+#include "rmw_rose_cpp/rose_routing.hpp"
 
 /*
  * Message payloads live in the publishing NODE's arena, not in a per-topic
@@ -30,6 +32,7 @@ extern "C"
 
 rmw_publisher_t *
 rmw_create_publisher(
+
   const rmw_node_t * node,
   const rosidl_message_type_support_t * type_support,
   const char * topic_name,
@@ -41,6 +44,18 @@ rmw_create_publisher(
   RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(qos_profile, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher_options, nullptr);
+
+  // Routing decision, made once at creation: non-ROSE topics live entirely
+  // on the delegate (handle carries its identifier; all later calls branch).
+  if (!rose_routes_topic(topic_name)) {
+    auto ni = static_cast<RoseNodeInfo *>(node->data);
+    if (!ni || !ni->fts_node) {
+      RMW_SET_ERROR_MSG("rose node has no delegate twin");
+      return nullptr;
+    }
+    return rose_delegate().create_publisher(
+      ni->fts_node, type_support, topic_name, qos_profile, publisher_options);
+  }
 
   auto node_info = static_cast<RoseNodeInfo *>(node->data);
   auto ctx = node_info->ctx;
@@ -56,6 +71,7 @@ rmw_create_publisher(
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
   // type_name is graph/debug metadata only; introspection field names for the
   // message type string differ across distributions, so we leave it empty
+  
   // rather than depend on a specific field. pub/sub does not need it.
   ti.type_name[0] = '\0';
   ti.node_id = node_info->node_id;
@@ -112,13 +128,25 @@ rmw_create_publisher(
 rmw_ret_t
 rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
 {
-  (void)node;
+  
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+
+  if (publisher->implementation_identifier == rose_delegate().identifier) {
+    auto ni = node ? static_cast<RoseNodeInfo *>(node->data) : nullptr;
+    if (!ni || !ni->fts_node) {
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+    return rose_delegate().destroy_publisher(ni->fts_node, publisher);
+  }
   auto info = static_cast<RosePublisherInfo *>(publisher->data);
   delete info;
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   if (publisher->topic_name) {
     alloc.deallocate(const_cast<char *>(publisher->topic_name), alloc.state);
+  }
+  if (publisher->implementation_identifier == rose_delegate().identifier) {
+    auto node_info = static_cast<RoseNodeInfo *>(node->data);
+    return rose_delegate().destroy_publisher(node_info->fts_node, publisher);
   }
   rmw_publisher_free(publisher);
   return RMW_RET_OK;
@@ -129,6 +157,11 @@ rmw_publisher_get_actual_qos(const rmw_publisher_t * publisher, rmw_qos_profile_
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(qos, RMW_RET_INVALID_ARGUMENT);
+
+  if (publisher->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().publisher_get_actual_qos(publisher, qos);
+  }
+
   auto info = static_cast<RosePublisherInfo *>(publisher->data);
   *qos = rmw_qos_profile_default;
   qos->history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
@@ -144,6 +177,7 @@ rmw_publisher_count_matched_subscriptions(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription_count, RMW_RET_INVALID_ARGUMENT);
+
   *subscription_count = 0;  // graph matching not wired yet
   return RMW_RET_OK;
 }

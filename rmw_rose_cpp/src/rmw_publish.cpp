@@ -10,6 +10,7 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_delegate.hpp"
 
 extern "C"
 {
@@ -47,8 +48,9 @@ rmw_publish(
   (void)allocation;
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
-  if (publisher->implementation_identifier != rose_identifier) {
-    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+
+  if (publisher->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().publish(publisher, ros_message, allocation);
   }
 
   auto info = static_cast<RosePublisherInfo *>(publisher->data);

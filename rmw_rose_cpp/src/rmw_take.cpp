@@ -15,6 +15,7 @@
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_delegate.hpp"
 
 namespace
 {
@@ -162,6 +163,9 @@ rmw_take(
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().take(subscription, ros_message, taken, allocation);
+  }
   if (subscription->implementation_identifier != rose_identifier) {
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
   }
@@ -182,6 +186,10 @@ rmw_take_with_info(
   RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(message_info, RMW_RET_INVALID_ARGUMENT);
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().take_with_info(
+      subscription, ros_message, taken, message_info, allocation);
+  }
   if (subscription->implementation_identifier != rose_identifier) {
     return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
   }

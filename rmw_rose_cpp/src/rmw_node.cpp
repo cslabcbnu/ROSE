@@ -14,6 +14,7 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_delegate.hpp"
 
 /*
  * The heap hook (librose_heaphook.so) is injected via LD_PRELOAD. When present,
@@ -64,6 +65,16 @@ rmw_create_node(rmw_context_t * context, const char * name, const char * namespa
     rose_heaphook_attach(ctx->rose_fd, kinfo.node_id);
   }
 
+  /* Twin node on the fallback rmw: services, graph and non-routed topics for
+   * this node live there. Created against the twin context from rmw_init. */
+  auto & dlg = rose_delegate();
+  rmw_node_t * fts_node = dlg.create_node(&ctx->fts_context, name, namespace_);
+  if (!fts_node) {
+    ioctl(ctx->rose_fd, ROSE_DESTROY_NODE, (unsigned long)kinfo.node_id);
+    RMW_SET_ERROR_MSG("rose delegate: fastrtps create_node failed");
+    return nullptr;
+  }
+
   rmw_node_t * node = rmw_node_allocate();
   if (!node) {
     RMW_SET_ERROR_MSG("failed to allocate node");
@@ -76,14 +87,21 @@ rmw_create_node(rmw_context_t * context, const char * name, const char * namespa
     RMW_SET_ERROR_MSG("failed to allocate node impl");
     return nullptr;
   }
+
   info->ctx = ctx;
   info->node_id = kinfo.node_id;
-
-  // Graph changes are signaled through this guard condition.
-  info->graph_guard_condition = rmw_create_guard_condition(context);
+  info->fts_node = fts_node;
+  
+  // Graph changes are the delegate's discovery events; borrow its guard.
+  // Owned by the twin node — do not destroy it ourselves.
+  info->graph_guard_condition = const_cast<rmw_guard_condition_t *>(
+    rose_delegate().node_get_graph_guard_condition(fts_node));
   if (!info->graph_guard_condition) {
+    rose_delegate().destroy_node(fts_node);
+    ioctl(ctx->rose_fd, ROSE_DESTROY_NODE, (unsigned long)kinfo.node_id);
     delete info;
     rmw_node_free(node);
+    RMW_SET_ERROR_MSG("delegate graph guard condition unavailable");
     return nullptr;
   }
 
@@ -111,8 +129,8 @@ rmw_destroy_node(rmw_node_t * node)
   }
   auto info = static_cast<RoseNodeInfo *>(node->data);
   if (info) {
-    if (info->graph_guard_condition) {
-      rmw_destroy_guard_condition(info->graph_guard_condition);
+    if (info->fts_node) {
+      rose_delegate().destroy_node(info->fts_node);
     }
     if (info->ctx) {
       ioctl(info->ctx->rose_fd, ROSE_DESTROY_NODE, (unsigned long)info->node_id);

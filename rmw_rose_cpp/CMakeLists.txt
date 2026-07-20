@@ -41,6 +41,7 @@ add_library(rmw_rose_cpp SHARED
 								  src/rmw_service.cpp
 								    # everything else (unsupported in phase 1)
 									  src/rmw_stubs.cpp
+									  src/rose_delegate.cpp
 									  )
 
 target_include_directories(rmw_rose_cpp PUBLIC
@@ -56,6 +57,8 @@ ament_target_dependencies(rmw_rose_cpp
 		  rosidl_typesupport_introspection_c
 		    rosidl_typesupport_introspection_cpp
 			)
+
+target_link_libraries(rmw_rose_cpp dl) 		
 
 # Register as an rmw implementation so RMW_IMPLEMENTATION=rmw_rose_cpp resolves.
 find_package(rmw_implementation_cmake QUIET)

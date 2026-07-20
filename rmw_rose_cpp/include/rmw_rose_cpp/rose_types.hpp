@@ -18,6 +18,7 @@ struct RoseNodeInfo {
   RoseContextImpl * ctx = nullptr;
   int node_id = -1;
   rmw_guard_condition_t * graph_guard_condition = nullptr;
+  rmw_node_t * fts_node = nullptr;  // back-pointer for rmw_destroy_node
 };
 
 // Common view of a mapped topic VMA, shared by publisher and subscription.

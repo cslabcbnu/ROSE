@@ -30,6 +30,8 @@ struct RoseContextImpl {
   // map the same node.
   std::unordered_map<uint32_t, RoseMappedNode> mapped_nodes;
   std::mutex mapped_nodes_mutex;
+  rmw_init_options_t fts_options;   // fallback rmw's own options/context
+  rmw_context_t      fts_context;
 };
 
 #endif  // RMW_ROSE_CPP__ROSE_CONTEXT_HPP_

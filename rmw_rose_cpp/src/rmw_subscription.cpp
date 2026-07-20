@@ -16,6 +16,8 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_delegate.hpp"
+#include "rmw_rose_cpp/rose_routing.hpp"
 
 /*
  * Messages are read out of the PUBLISHING node's arena, whose identity is only
@@ -41,6 +43,18 @@ rmw_create_subscription(
   RMW_CHECK_ARGUMENT_FOR_NULL(topic_name, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(qos_policies, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription_options, nullptr);
+
+  // Routing decision, made once at creation: non-ROSE topics live entirely
+  // on the delegate (handle carries its identifier; all later calls branch).
+  if (!rose_routes_topic(topic_name)) {
+    auto ni = static_cast<RoseNodeInfo *>(node->data);
+    if (!ni || !ni->fts_node) {
+      RMW_SET_ERROR_MSG("rose node has no delegate twin");
+      return nullptr;
+    }
+    return rose_delegate().create_subscription(
+      ni->fts_node, type_support, topic_name, qos_policies, subscription_options);
+  }
 
   auto node_info = static_cast<RoseNodeInfo *>(node->data);
   auto ctx = node_info->ctx;
@@ -112,8 +126,16 @@ rmw_create_subscription(
 rmw_ret_t
 rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
 {
-  (void)node;
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    auto ni = node ? static_cast<RoseNodeInfo *>(node->data) : nullptr;
+    if (!ni || !ni->fts_node) {
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+    return rose_delegate().destroy_subscription(ni->fts_node, subscription);
+  }
+
   auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
   if (info) {
     struct rose_topic_info ti;
@@ -142,6 +164,10 @@ rmw_subscription_count_matched_publishers(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher_count, RMW_RET_INVALID_ARGUMENT);
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().subscription_count_matched_publishers(
+      subscription, publisher_count);
+  }
   *publisher_count = 0;
   return RMW_RET_OK;
 }
@@ -152,6 +178,9 @@ rmw_subscription_get_actual_qos(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(qos, RMW_RET_INVALID_ARGUMENT);
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().subscription_get_actual_qos(subscription, qos);
+  }
   auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
   *qos = rmw_qos_profile_default;
   qos->history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
