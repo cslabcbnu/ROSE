@@ -13,3 +13,8 @@ install/
 log/
 heaphook/*.so
 heaphook/test_heaphook
+heaphook/test_multinode
+*.tgz
+*.ko
+*.o
+*.mod*
