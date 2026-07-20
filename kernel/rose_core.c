@@ -34,6 +34,7 @@
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
 #include <linux/sched.h>
+#include <linux/bitmap.h>
 
 #include "rose_ioctl.h"
 
@@ -92,7 +93,8 @@ struct rose_node {
 	u64    shm_size;
 	u64    payload_off;
 	u64    payload_size;
-	u64    bump;            /* bump cursor within payload (design 5.4) */
+	unsigned long *pmap;
+	unsigned long alloc_hint;
 
 	struct rose_slot *slots;
 	u32    slot_cap;
@@ -165,6 +167,10 @@ static void rose_free_node_arena(struct rose_node *n)
 		kvfree(n->slots);
 		n->slots = NULL;
 	}
+	if (n->pmap) {
+		bitmap_free(n->pmap);
+		n->pmap = NULL;
+	}
 	if (n->shm_base) {
 		vfree(n->shm_base);
 		n->shm_base = NULL;
@@ -197,7 +203,6 @@ static int rose_init_node_arena(struct rose_node *n)
 
 	n->payload_off  = payload_start;
 	n->payload_size = n->shm_size - payload_start;
-	n->bump         = 0;
 
 	n->lut       = (u16 *)((u8 *)n->shm_base + ROSE_P2_LUT_OFF);
 	n->lut_pages = n->payload_size >> PAGE_SHIFT;
@@ -206,11 +211,22 @@ static int rose_init_node_arena(struct rose_node *n)
 
 	n->slot_cap = n->lut_pages;   /* worst case: one slot per page */
 	n->slots = kvcalloc(n->slot_cap, sizeof(struct rose_slot), GFP_KERNEL);
+
 	if (!n->slots) {
 		vfree(n->shm_base);
 		n->shm_base = NULL;
 		return -ENOMEM;
 	}
+
+	n->pmap = bitmap_zalloc(n->lut_pages, GFP_KERNEL);
+	if (!n->pmap) {
+		kvfree(n->slots);
+		n->slots = NULL;
+		vfree(n->shm_base);
+		n->shm_base = NULL;
+		return -ENOMEM;
+	}
+	n->alloc_hint = 0;
 	for (i = 0; i < n->slot_cap; i++)
 		n->slots[i].state = ROSE_S_FREE;
 
@@ -490,6 +506,21 @@ static void rose_lut_clear(struct rose_node *n, u64 payload_off, u64 size)
 		n->lut[p] = ROSE_P2_SLOT_NONE;
 }
 
+/* Resolve an explicitly addressed node, enforcing fd ownership. A single fd
+ * may own several nodes (component container), so identity comes from
+ * node_id; the fd check prevents cross-process spoofing. */
+static struct rose_node *rose_get_owned_node(struct file *f, u32 node_id)
+{
+	struct rose_node *n;
+
+	if (node_id >= MAX_NODES)
+		return NULL;
+	n = &g_nodes[node_id];
+	if (!n->valid || n->owner != f)
+		return NULL;
+	return n;
+}
+
 /* payload_off -> slot id via the page LUT, or ROSE_P2_SLOT_NONE.
  * Caller holds n->lock. */
 static u32 rose_lut_lookup(struct rose_node *n, u64 payload_off)
@@ -505,14 +536,11 @@ static u32 rose_lut_lookup(struct rose_node *n, u64 payload_off)
 	return n->lut[page];
 }
 
-/* ALLOC_SLOT_P2: one hooked malloc -> one slot. Bump the node payload, stamp
- * the LUT, return slot id + payload offset. Stage 1: no TLS chunking, so each
- * slot maps to exactly one allocation (keeps ptr->slot reverse lookup exact). */
 static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 {
 	struct rose_p2_alloc a;
 	struct rose_node *n = NULL;
-	u64 off, aligned;
+	unsigned long idx, nr;
 	u32 sid;
 	int i;
 
@@ -521,27 +549,28 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	if (a.size == 0)
 		return -EINVAL;
 
-	/* find the caller's node by owner fd */
-	mutex_lock(&g_nodes_lock);
-	for (i = 0; i < MAX_NODES; i++) {
-		if (g_nodes[i].valid && g_nodes[i].owner == f) {
-			n = &g_nodes[i];
-			break;
-		}
-	}
-	mutex_unlock(&g_nodes_lock);
+	n = rose_get_owned_node(f, a.node_id);   /* fr.node_id / p.node_id */
 	if (!n)
 		return -ENODEV;
 
 	mutex_lock(&n->lock);
 
-	/* bump-allocate an aligned payload region */
-	aligned = ALIGN(a.size, PAGE_SIZE);
-	off = ALIGN(n->bump, PAGE_SIZE);
-	if (off + aligned > n->payload_size) {
+	/* Page-bitmap allocation, next-fit: scan forward from alloc_hint,
+	 * wrap once. The forward-moving hint delays reuse of freshly freed
+	 * pages so use-after-reclaim bugs stay visible in stress tests
+	 * instead of being masked by immediate rewrites. */
+	nr  = ALIGN(a.size, PAGE_SIZE) >> PAGE_SHIFT;
+	idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
+					 n->alloc_hint, nr, 0);
+	if (idx >= n->lut_pages && n->alloc_hint)
+		idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
+						 0, nr, 0);
+	if (idx >= n->lut_pages) {
 		mutex_unlock(&n->lock);
-		pr_warn("ROSE: arena OOM [node=%d need=%llu free=%llu]\n",
-			n->id, aligned, n->payload_size - off);
+		pr_warn("ROSE: arena OOM [node=%d need=%lu pages inuse=%lu/%u]\n",
+			n->id, nr,
+			(unsigned long)bitmap_weight(n->pmap, n->lut_pages),
+			n->lut_pages);
 		return -ENOMEM;
 	}
 
@@ -558,11 +587,12 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 		return -ENOMEM;
 	}
 
-	n->bump = off + aligned;
+	bitmap_set(n->pmap, idx, nr);
+	n->alloc_hint = idx + nr;
 
 	n->slots[sid].state       = ROSE_S_BORROWED;
 	n->slots[sid].topic_id    = -1;
-	n->slots[sid].payload_off = n->payload_off + off;
+	n->slots[sid].payload_off = n->payload_off + ((u64)idx << PAGE_SHIFT);
 	n->slots[sid].size        = a.size;
 	n->slots[sid].seq         = 0;
 	n->slots[sid].unrecv_subs = 0;
@@ -634,17 +664,10 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	if (p.ref_count > ROSE_P2_MAX_REFS)
 		return -EINVAL;
  
-	/* caller's node */
-	mutex_lock(&g_nodes_lock);
-	for (i = 0; i < MAX_NODES; i++) {
-		if (g_nodes[i].valid && g_nodes[i].owner == f) {
-			n = &g_nodes[i];
-			break;
-		}
-	}
-	mutex_unlock(&g_nodes_lock);
+	n = rose_get_owned_node(f, p.node_id);   /* fr.node_id / p.node_id */
 	if (!n)
 		return -ENODEV;
+
 	if (p.slot_id >= n->slot_cap)
 		return -EINVAL;
  
@@ -774,7 +797,6 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	struct rose_sub *sub = NULL;
 	struct rose_pubentry *e;
 	struct rose_node *sn;
-	int i;
  
 	if (copy_from_user(&tk, uarg, sizeof(tk)))
 		return -EFAULT;
@@ -786,17 +808,12 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
  
 	mutex_lock(&t->lock);
  
-	/* find this fd's subscription */
-	for (i = 0; i < ROSE_MAX_SUBS; i++) {
-		if (t->subs[i].valid && t->subs[i].owner == f) {
-			sub = &t->subs[i];
-			break;
-		}
-	}
-	if (!sub) {
+	if (tk.sub_id >= ROSE_MAX_SUBS ||
+	    !t->subs[tk.sub_id].valid || t->subs[tk.sub_id].owner != f) {
 		mutex_unlock(&t->lock);
 		return -ENODEV;
 	}
+	sub = &t->subs[tk.sub_id];
  
 	/* nothing new? */
 	if (sub->tail >= t->head) {
@@ -850,6 +867,24 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	return 0;
 }
 
+/* Return a slot's payload pages to the arena bitmap. Caller holds n->lock.
+ * Payload regions are always page-aligned: alloc rounds both start and
+ * size up to PAGE_SIZE, so (payload_off, size) fully determines the pages. */
+static void rose_payload_free(struct rose_node *n, struct rose_slot *s)
+{
+	unsigned long idx = (s->payload_off - n->payload_off) >> PAGE_SHIFT;
+	unsigned long nr  = ALIGN(s->size, PAGE_SIZE) >> PAGE_SHIFT;
+
+	if (WARN_ON(idx + nr > n->lut_pages))
+		return;
+#ifdef ROSE_DEBUG_POISON
+	/* Deterministic garbage: a stale reader sees 0x5A immediately
+	 * instead of passing by luck on not-yet-rewritten pages. */
+	memset((u8 *)n->shm_base + s->payload_off, 0x5A, nr << PAGE_SHIFT);
+#endif
+	bitmap_clear(n->pmap, idx, nr);
+}
+
 /* Try to reclaim a slot if it is ZOMBIE and no longer referenced. Caller holds
  * the node lock. */
 static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
@@ -859,6 +894,7 @@ static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 	if (s->state == ROSE_S_ZOMBIE &&
 	    atomic_read(&s->ref_count) == 0 && s->unrecv_subs == 0) {
 		rose_lut_clear(n, s->payload_off, s->size);
+		rose_payload_free(n, s);
 		s->state = ROSE_S_FREE;
 		s->topic_id = -1;
 		s->owner = NULL;
@@ -910,19 +946,11 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 	struct rose_node *n = NULL;
 	struct rose_slot *s;
 	u32 sid;
-	int i;
  
 	if (copy_from_user(&fr, uarg, sizeof(fr)))
 		return -EFAULT;
  
-	mutex_lock(&g_nodes_lock);
-	for (i = 0; i < MAX_NODES; i++) {
-		if (g_nodes[i].valid && g_nodes[i].owner == f) {
-			n = &g_nodes[i];
-			break;
-		}
-	}
-	mutex_unlock(&g_nodes_lock);
+	n = rose_get_owned_node(f, fr.node_id);   /* fr.node_id / p.node_id */
 	if (!n)
 		return -ENODEV;
  
@@ -945,6 +973,7 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 		s->state = ROSE_S_ZOMBIE;   /* defer physical reclaim */
 	} else {
 		rose_lut_clear(n, s->payload_off, s->size);
+		rose_payload_free(n, s);
 		s->state = ROSE_S_FREE;
 		s->topic_id = -1;
 		s->owner = NULL;
@@ -958,13 +987,6 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 		return -EFAULT;
 	return 0;
 }
- 
-/*
- * rose_alloc_slot: add one line where the reused descriptor is initialized
- * (next to "atomic_set(&n->slots[sid].ref_count, 0);"):
- *
- *	n->slots[sid].ref_cnt = 0;
- */
  
 
 /* MAP_NODE: tell userspace where a node's arena will map (its fixed band) and

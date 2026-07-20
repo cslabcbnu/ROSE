@@ -275,6 +275,36 @@ flatten_message(
   return var_cursor;
 }
 
+uint32_t
+collect_arena_refs(
+  const MessageMembers * members,
+  const uint8_t * seg_base,
+  uint64_t * out,
+  uint32_t max)
+{
+  if (!members || !seg_base) {
+    return UINT32_MAX;
+  }
+  const auto * hdr = reinterpret_cast<const SegHeader *>(seg_base);
+  const auto * table =
+    reinterpret_cast<const VarEntry *>(seg_base + sizeof(SegHeader));
+  if (hdr->magic != kSegMagic || hdr->var_count > members->member_count_) {
+    return UINT32_MAX;
+  }
+
+  uint32_t total = 0;
+  for (uint32_t v = 0; v < hdr->var_count; ++v) {
+    if (table[v].kind != VAR_ARENA_REF) {
+      continue;
+    }
+    if (out && total < max) {
+      out[total] = table[v].addr;
+    }
+    total++;
+  }
+  return total;
+}
+
 bool
 restore_message(
   const MessageMembers * members,

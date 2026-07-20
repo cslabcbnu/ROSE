@@ -145,6 +145,19 @@ uint64_t flatten_message(
   uint64_t seg_capacity);
 
 /*
+ * Scan a flattened image and write up to `max` VAR_ARENA_REF vaddrs to `out`.
+ * Returns the TOTAL number of arena references in the image (which may exceed
+ * `max`; the caller must treat total > max as an error since unreported
+ * references cannot be lifetime-pinned by the kernel). Returns UINT32_MAX on
+ * a malformed image.
+ */
+uint32_t collect_arena_refs(
+  const MessageMembers * members,
+  const uint8_t * seg_base,
+  uint64_t * out,
+  uint32_t max);
+
+/*
  * Called by restore for every VAR_ARENA_REF entry before the referenced bytes
  * are read. The callback must make [vaddr, vaddr+length) readable in this
  * process (lazy-map the owning node's arena) and return true, or return false

@@ -13,7 +13,11 @@
  * the VFS closes its fd and the kernel's fops->release drops every slot
  * reference held by that process. This is the authoritative, publisher-
  * independent lifecycle that distinguishes ROSE from user-space schemes.
- * Because ownership is keyed on the fd, publish/take structs carry no owner id.
+ 
+	* The fd remains the cleanup/security boundary (fops->release, owner checks),
+ * but a single fd may own multiple nodes and subscriptions, so data-plane
+ * structs carry explicit node_id/sub_id; the kernel validates ownership
+ * against the fd instead of inferring identity from it.
  *
  * Maps to design doc: section 4 (layout), 5 (data plane), 7 (phase-1 scope).
  */
@@ -324,7 +328,7 @@ struct rose_graph_topics {
 struct rose_p2_alloc {
 	__u64 size;          /* in:  requested bytes */
 	__u32 slot_id;       /* out: assigned slot */
-	__u32 _pad;
+	__u32 node_id;       /* in:  target node (must be owned by this fd) */
 	__u64 payload_off;   /* out: VMA-relative payload start */
 };
 
@@ -336,7 +340,7 @@ struct rose_p2_alloc {
 struct rose_p2_free {
 	__u64 payload_off;   /* in:  VMA-relative offset of the freed pointer */
 	__u32 slot_id;       /* out: slot the kernel resolved (debug) */
-	__u32 _pad;
+	__u32 node_id;       /* in:  owning node */
 };
 
 /* PUBLISH_P2: assign a topic to an already-materialized slot and register it in
@@ -355,12 +359,14 @@ struct rose_p2_free {
 #define ROSE_P2_MAX_REFS 8
 
 struct rose_p2_publish {
-	__u32 slot_id;       /* in:  slot to publish */
-	__u32 topic_id;      /* in:  destination topic */
-	__u64 msg_size;      /* in:  logical message size */
-	__u64 ref_vaddrs[ROSE_P2_MAX_REFS]; /* in: referenced arena payloads */
-	__u32 ref_count;     /* in:  number of valid ref_vaddrs entries */
-	__u32 seq;           /* out: assigned sequence */
+	__u32 slot_id;
+	__u32 topic_id;
+	__u32 node_id;       /* in:  publishing node (must be owned by this fd) */
+	__u32 _pad;
+	__u64 msg_size;
+	__u64 ref_vaddrs[ROSE_P2_MAX_REFS];
+	__u32 ref_count;
+	__u32 seq;
 };
 
 /* TAKE_P2: subscriber pulls the next entry for a topic from the topic-global
@@ -368,7 +374,7 @@ struct rose_p2_publish {
  * userspace lazily maps that node's arena (design 5.5) then reads directly. */
 struct rose_p2_take {
 	__u32 topic_id;      /* in:  topic to read */
-	__u32 _pad0;
+	__u32 sub_id;        /* in:  this fd's subscription id (from SUBSCRIBE) */
 	__u32 src_node_id;   /* out: node whose arena holds the message */
 	__u32 slot_id;       /* out: slot within that node */
 	__u64 vaddr;         /* out: absolute address to read from */

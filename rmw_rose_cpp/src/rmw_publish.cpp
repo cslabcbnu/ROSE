@@ -71,6 +71,8 @@ rmw_publish(
   struct rose_p2_alloc a;
   memset(&a, 0, sizeof(a));
   a.size = need;
+  a.node_id = (uint32_t)info->node_id;
+
   if (ioctl(fd, ROSE_ALLOC_SLOT_P2, &a) < 0) {
     RMW_SET_ERROR_MSG("ROSE_ALLOC_SLOT_P2 failed");
     return RMW_RET_ERROR;
@@ -83,6 +85,7 @@ rmw_publish(
       struct rose_p2_free fr;
       memset(&fr, 0, sizeof(fr));
       fr.payload_off = a.payload_off;
+      fr.node_id = (uint32_t)info->node_id;
       ioctl(fd, ROSE_FREE_SLOT, &fr);
     };
 
@@ -95,12 +98,25 @@ rmw_publish(
     return RMW_RET_ERROR;
   }
 
-  // 4) register the slot with the topic and wake subscribers
+  // 4) register the slot with the topic and wake subscribers. The kernel
+  // lifetime-pins every referenced arena payload alongside the message slot,
+  // so the publisher may free its message immediately after this returns.
   struct rose_p2_publish pm;
   memset(&pm, 0, sizeof(pm));
   pm.slot_id = a.slot_id;
   pm.topic_id = (uint32_t)info->topic.topic_id;
   pm.msg_size = written;
+  pm.node_id = (uint32_t)info->node_id;
+  const uint32_t nrefs = rose::collect_arena_refs(
+    info->members, payload, pm.ref_vaddrs, ROSE_P2_MAX_REFS);
+  if (nrefs == UINT32_MAX || nrefs > ROSE_P2_MAX_REFS) {
+    release_slot();
+    RMW_SET_ERROR_MSG("message references more arena payloads than the "
+                      "publish ABI can lifetime-pin");
+    return RMW_RET_ERROR;
+  }
+
+  pm.ref_count = nrefs;
   if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
     release_slot();
     RMW_SET_ERROR_MSG("ROSE_PUBLISH_P2 failed");

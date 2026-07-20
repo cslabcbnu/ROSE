@@ -89,6 +89,7 @@ static void *arena_alloc(size_t size)
 
 	memset(&a, 0, sizeof(a));
 	a.size = size;
+	a.node_id = rose_node_id;
 	if (ioctl(rose_fd, ROSE_ALLOC_SLOT_P2, &a) != 0)
 		return NULL;
 
@@ -105,6 +106,7 @@ static void arena_free(void *ptr)
 
 	memset(&fr, 0, sizeof(fr));
 	fr.payload_off = (uintptr_t)ptr - node_base_vaddr;
+	fr.node_id = rose_node_id;
 	ioctl(rose_fd, ROSE_FREE_SLOT, &fr);
 }
 

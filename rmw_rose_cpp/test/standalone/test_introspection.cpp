@@ -183,7 +183,51 @@ static void test_bad_magic_rejected()
   printf("[ok] bad magic rejected\n");
 }
 
+
+static void test_collect_arena_refs()
+{
+  const uint64_t band = ROSE_NODE_BASE_VADDR(9);
+  void * arena = mmap((void *)(uintptr_t)band, 1 << 20, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  assert(arena != MAP_FAILED);
+  uint8_t * payload = (uint8_t *)arena + 8192;
+
+  alignas(TestMsg) unsigned char raw[sizeof(TestMsg)];
+  memset(raw, 0, sizeof(raw));
+  auto * in = reinterpret_cast<TestMsg *>(raw);
+  in->seq = 3;
+  struct RawVec { void * b; void * e; void * c; };
+  auto * rv = reinterpret_cast<RawVec *>(raw + off_of_data);
+  rv->b = payload; rv->e = payload + 5000; rv->c = payload + 5000;
+  new (raw + off_of_name) std::string("x");
+
+  uint64_t need = rose::measure_flatten_size(&g_members, in);
+  std::vector<uint8_t> slot(need);
+  assert(rose::flatten_message(&g_members, in, slot.data(), need) == need);
+
+  uint64_t refs[8] = {0};
+  uint32_t n = rose::collect_arena_refs(&g_members, slot.data(), refs, 8);
+  assert(n == 1);
+  assert(refs[0] == (uint64_t)(uintptr_t)payload);
+
+  // inline-only image must report zero refs
+  TestMsg small; small.seq = 1; small.data = {1,2,3}; small.name = "y";
+  uint64_t need2 = rose::measure_flatten_size(&g_members, &small);
+  std::vector<uint8_t> slot2(need2);
+  rose::flatten_message(&g_members, &small, slot2.data(), need2);
+  assert(rose::collect_arena_refs(&g_members, slot2.data(), refs, 8) == 0);
+
+  // malformed image
+  slot[0] ^= 0xFF;
+  assert(rose::collect_arena_refs(&g_members, slot.data(), refs, 8) == UINT32_MAX);
+
+  reinterpret_cast<std::string *>(raw + off_of_name)->~basic_string();
+  munmap(arena, 1 << 20);
+  printf("[ok] collect_arena_refs\n");
+}
+
 int main()
+
 {
   init_members();
   test_inline_roundtrip();
@@ -191,6 +235,7 @@ int main()
   test_empty_members();
   test_unsupported_rejected();
   test_bad_magic_rejected();
+  test_collect_arena_refs();
   printf("all tests passed\n");
   return 0;
 }

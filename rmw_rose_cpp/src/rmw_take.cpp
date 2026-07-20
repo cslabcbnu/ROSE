@@ -91,6 +91,7 @@ rmw_ret_t take_impl(
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
   tm.topic_id = (uint32_t)info->topic.topic_id;
+  tm.sub_id   = (uint32_t)info->sub_id;
 
   if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
     // -EAGAIN: nothing available; not an error for take
