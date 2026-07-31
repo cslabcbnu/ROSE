@@ -90,6 +90,13 @@ rmw_create_subscription(
   ti.seg_size = rose::estimate_seg_size(members);
   ti.qos.history = ROSE_HISTORY_KEEP_LAST;
   ti.qos.depth = qos_policies->depth ? (uint32_t)qos_policies->depth : 1;
+  // A TRANSIENT_LOCAL reader asks the kernel to start its cursor behind the
+  // topic head so it receives the retained history rather than only what is
+  // published from now on. Volatile readers are unaffected.
+  ti.qos.durability =
+    (qos_policies->durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL)
+      ? ROSE_DURABILITY_TRANSIENT_LOCAL
+      : ROSE_DURABILITY_VOLATILE;
   ti.eventfd = efd;
 
   if (ioctl(ctx->rose_fd, ROSE_SUBSCRIBE, &ti) < 0) {
@@ -118,6 +125,7 @@ rmw_create_subscription(
   }
   info->topic.topic_id = ti.topic_id;
   info->topic.ring_depth = ti.ring_depth;
+  info->topic.durability = ti.qos.durability;   // actual, see RoseTopicMap
   info->req_depth = ti.qos.depth;   // already clamped to >= 1 above
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
@@ -265,7 +273,12 @@ rmw_subscription_get_actual_qos(
     qos->depth = 1;
   }
   qos->reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
-  qos->durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
+  // Report what the kernel actually enforces, not a fixed value: rclcpp
+  // uses this for compatibility and for its own late-joiner handling.
+  qos->durability =
+    (info && info->topic.durability == ROSE_DURABILITY_TRANSIENT_LOCAL)
+      ? RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL
+      : RMW_QOS_POLICY_DURABILITY_VOLATILE;
   return RMW_RET_OK;
 }
 

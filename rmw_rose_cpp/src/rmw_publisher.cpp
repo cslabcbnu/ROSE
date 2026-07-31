@@ -94,7 +94,13 @@ rmw_create_publisher(
   ti.qos.history = ROSE_HISTORY_KEEP_LAST;
   ti.qos.depth = qos_profile->depth ? (uint32_t)qos_profile->depth : 1;
   ti.qos.reliability = ROSE_RELIABILITY_BEST_EFFORT;
-  ti.qos.durability = ROSE_DURABILITY_VOLATILE;
+  // Durability is honoured now (kernel item 4): a TRANSIENT_LOCAL publisher
+  // makes the kernel pin its last messages so a late joiner gets them, with no
+  // copy and no history cache. Anything else stays volatile.
+  ti.qos.durability =
+    (qos_profile->durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL)
+      ? ROSE_DURABILITY_TRANSIENT_LOCAL
+      : ROSE_DURABILITY_VOLATILE;
 
   if (ioctl(ctx->rose_fd, ROSE_CREATE_TOPIC, &ti) < 0) {
     int e = errno;
@@ -118,6 +124,7 @@ rmw_create_publisher(
   info->members = members;
   info->topic.topic_id = ti.topic_id;
   info->topic.ring_depth = ti.ring_depth;
+  info->topic.durability = ti.qos.durability;   // actual, see RoseTopicMap
   info->req_depth = ti.qos.depth;   // already clamped to >= 1 above
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
@@ -206,7 +213,12 @@ rmw_publisher_get_actual_qos(const rmw_publisher_t * publisher, rmw_qos_profile_
     qos->depth = 1;
   }
   qos->reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
-  qos->durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
+  // Report what the kernel actually enforces, not a fixed value: rclcpp
+  // uses this for compatibility and for its own late-joiner handling.
+  qos->durability =
+    (info && info->topic.durability == ROSE_DURABILITY_TRANSIENT_LOCAL)
+      ? RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL
+      : RMW_QOS_POLICY_DURABILITY_VOLATILE;
   return RMW_RET_OK;
 }
 

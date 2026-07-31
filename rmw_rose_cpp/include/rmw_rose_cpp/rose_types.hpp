@@ -27,6 +27,10 @@ struct RoseNodeInfo {
 struct RoseTopicMap {
   int      topic_id = -1;
   uint32_t ring_depth = 0;
+  // Durability actually in force on the topic, as the kernel reports it back
+  // from CREATE_TOPIC/SUBSCRIBE. Not necessarily what this endpoint asked for:
+  // the topic label is shared, and a TRANSIENT_LOCAL publisher upgrades it.
+  uint32_t durability = 0;      // enum rose_qos_durability
   uint64_t fixed_size = 0;
   uint64_t seg_size = 0;
   uint64_t shm_size = 0;

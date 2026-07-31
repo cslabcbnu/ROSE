@@ -30,9 +30,14 @@
 #else
 #  include <sys/ioctl.h>
 #  include <stdint.h>
-typedef uint8_t  __u8;
-typedef uint32_t __u32;
-typedef uint64_t __u64;
+/* linux/types.h rather than hand-rolled typedefs: it is a UAPI header, usable
+ * from userspace C and C++, and it gives byte-for-byte the same __u32/__u64/__s32
+ * the kernel side compiles against. Local typedefs made __u64 an `unsigned long`
+ * where the kernel's is `unsigned long long` — the same width on LP64, so the
+ * ABI matched, but they collided with any other UAPI header in the same
+ * translation unit (linux/udmabuf.h, linux/videodev2.h — exactly the headers a
+ * dma-buf user needs). */
+#  include <linux/types.h>
 #endif
 
 #define ROSE_MAGIC           'R'
@@ -108,7 +113,11 @@ enum rose_qos_reliability {
 };
 enum rose_qos_durability {
 	ROSE_DURABILITY_VOLATILE        = 0,
-	ROSE_DURABILITY_TRANSIENT_LOCAL = 1,  /* phase-1: unsupported, field only */
+	/* Supported: the kernel pins a publisher's last messages (bounded by the
+	 * QoS depth and the retain_mb budget) so a late joiner receives them.
+	 * Retention costs no copy — the pages simply are not reclaimed. Set 0 in
+	 * retain_mb to disable and get volatile behaviour back exactly. */
+	ROSE_DURABILITY_TRANSIENT_LOCAL = 1,
 };
 
 struct rose_qos {
@@ -450,5 +459,48 @@ struct rose_topic_counts {
 #define ROSE_RETURN_SLOT_P2  _IOW (ROSE_MAGIC, 24, struct rose_p2_return)
 #define ROSE_MAP_NODE        _IOWR(ROSE_MAGIC, 25, struct rose_p2_map_node)
 #define ROSE_TOPIC_COUNTS    _IOWR(ROSE_MAGIC, 26, struct rose_topic_counts)
+
+/* ─────────────────────────────────────────────────────────────
+ * dma-buf: move device buffers and topic memory into each other with no copy
+ * (design item 5)
+ *
+ * EXPORT wraps an already-allocated arena slot in a dma-buf and returns its fd.
+ * Hand that fd to a device — a V4L2 capture node in V4L2_MEMORY_DMABUF mode, a
+ * GPU, an FPGA — and the device DMAs its output straight into topic memory. The
+ * publisher then PUBLISHes the slot as usual and every subscriber reads the
+ * bytes the hardware wrote, without a copy anywhere in the path. Nothing in the
+ * device driver has to know ROSE exists.
+ *
+ * Sequence:
+ *   ALLOC_SLOT_P2(size)          -> slot_id, payload_off
+ *   EXPORT_DMABUF(node, slot)    -> fd
+ *   <device DMAs into fd>
+ *   PUBLISH_P2(node, slot, ...)
+ *
+ * IMPORT is the mirror, for when the device owns the allocation (its own
+ * allocator, a GPU heap, a carved-out CMA region): the exporter's pages are
+ * attached into a reserved region of the node's address band, so they appear at
+ * a ROSE virtual address and can be published like any other slot.
+ *
+ * The exported fd holds a reference on the slot, so the kernel will not reclaim
+ * it while a device may still be writing — the arena's ownership model extends
+ * to devices without a new mechanism. This is the part a library that maps a
+ * publisher's heap cannot do: it does not own the pages, so it cannot lend them
+ * to a device or promise they will stay put.
+ * ───────────────────────────────────────────────────────────── */
+struct rose_p2_dmabuf {
+	__u32 node_id;       /* in:  node owning the arena (owned by this fd) */
+	__u32 slot_id;       /* export: in;  import: out */
+	__u64 payload_off;   /* export: out (band-relative, = the publish vaddr
+			      *   offset); import: out (same) */
+	__u64 size;          /* export: out, page-aligned slot size;
+			      * import: in, bytes to take from the dma-buf */
+	__s32 fd;            /* export: out, the new dma-buf fd;
+			      * import: in, an existing dma-buf fd */
+	__u32 flags;         /* reserved, must be 0 */
+};
+
+#define ROSE_EXPORT_DMABUF   _IOWR(ROSE_MAGIC, 27, struct rose_p2_dmabuf)
+#define ROSE_IMPORT_DMABUF   _IOWR(ROSE_MAGIC, 28, struct rose_p2_dmabuf)
 
 #endif /* ROSE_IOCTL_H */

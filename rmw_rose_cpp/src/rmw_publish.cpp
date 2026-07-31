@@ -154,8 +154,18 @@ rmw_publish(
   pm.topic_id = (uint32_t)info->topic.topic_id;
   pm.msg_size = total;
   pm.node_id = (uint32_t)arena_node;
+  // Collected into a local array rather than straight into pm.ref_vaddrs: the
+  // ABI field is __u64 (unsigned long long) while introspection deals in
+  // uint64_t (unsigned long here). Same width, but distinct types, so a cast
+  // would be a strict-aliasing violation for no gain — this copies 64 bytes.
+  static_assert(sizeof(uint64_t) == sizeof(pm.ref_vaddrs[0]),
+                "arena ref width must match the publish ABI");
+  uint64_t refs[ROSE_P2_MAX_REFS];
   const uint32_t nrefs = rose::collect_arena_refs(
-    info->members, payload, pm.ref_vaddrs, ROSE_P2_MAX_REFS);
+    info->members, payload, refs, ROSE_P2_MAX_REFS);
+  for (uint32_t r = 0; r < nrefs && r < ROSE_P2_MAX_REFS; ++r) {
+    pm.ref_vaddrs[r] = refs[r];
+  }
   if (nrefs == UINT32_MAX || nrefs > ROSE_P2_MAX_REFS) {
     release_slot();
     RMW_SET_ERROR_MSG("message references more arena payloads than the "
