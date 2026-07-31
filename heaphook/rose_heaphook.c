@@ -45,20 +45,46 @@ static void *(*real_realloc)(void *, size_t) = NULL;
  * while inside the hook we must serve allocations from libc directly, never
  * re-enter the arena path. __thread avoids the dynamic-init allocation that a
  * C++ thread_local can trigger. */
-static __thread int in_hook = 0;
+static __thread int in_hook __attribute__((tls_model("initial-exec"))) = 0;
 
 /* ROSE device fd and this process's node id. Set up by rose_heaphook_attach(),
  * which the rmw layer calls right after ROSE_CREATE_NODE. Until attached,
- * arena_enabled == 0 and everything falls through to libc. */
+ * arena_enabled == 0 and everything falls through to libc.
+ *
+ * rose_node_id is the node NEW allocations are drawn from — the most recently
+ * created one. It is deliberately NOT used to classify existing pointers: a
+ * process routinely hosts many nodes (every rclcpp component container loads
+ * ~10), so by the time a payload is freed the "current" node has usually moved
+ * on. Classification goes through the band region instead, and the owning node
+ * is recovered from the pointer itself. Getting this wrong hands arena memory
+ * to libc free(), which aborts the process with "free(): invalid pointer". */
 static int  rose_fd       = -1;
 static int  rose_node_id  = -1;
 static int  arena_enabled = 0;
 static uint64_t node_base_vaddr = 0;
+static int  ever_attached = 0;
+
+/* Bands this process owns, i.e. nodes it created (as opposed to bands it merely
+ * mapped to read another node's published payloads). Only our own slots may be
+ * handed back with ROSE_FREE_SLOT. */
+static unsigned char node_owned[ROSE_MAX_NODES];
 
 /* calloc during dlsym bootstrap: glibc's dlsym may call calloc before we've
  * resolved real_calloc. Serve those from a tiny static buffer. */
 static char boot_buf[65536];
 static size_t boot_off = 0;
+
+static void *boot_serve(size_t size, int zero)
+{
+        size_t a = (size + 15) & ~((size_t)15);
+        size_t off = __sync_fetch_and_add(&boot_off, a);
+        if (off + a > sizeof(boot_buf))
+                return NULL;
+        void *p = boot_buf + off;
+        if (zero)
+                memset(p, 0, size);
+        return p;
+}
 
 static void resolve_libc(void)
 {
@@ -72,14 +98,14 @@ static void resolve_libc(void)
 		real_realloc = dlsym(RTLD_NEXT, "realloc");
 }
 
-/* Is this pointer inside our node's arena band? */
+/* Is this pointer kernel-owned arena memory (any node's band, not just the
+ * current one)? A true answer means libc must never see the pointer. */
 static inline int in_arena(void *ptr)
 {
 	uintptr_t p = (uintptr_t)ptr;
-	if (!arena_enabled)
+	if (!ever_attached)          // arena never used in this process
 		return 0;
-	return p >= node_base_vaddr &&
-	       p <  node_base_vaddr + ROSE_NODE_STRIDE;
+	return p >= ROSE_SYSTEM_BASE && p < ROSE_SYSTEM_END;
 }
 
 /* Ask the kernel for a slot; returns the arena pointer or NULL on failure. */
@@ -103,10 +129,17 @@ static void *arena_alloc(size_t size)
 static void arena_free(void *ptr)
 {
 	struct rose_p2_free fr;
+	uint32_t id = ROSE_NODE_ID_OF_VADDR(ptr);
+
+	/* Recover the owner from the address, not from rose_node_id: the payload
+	 * may well have been allocated under a different node of this process. */
+	if (id >= ROSE_MAX_NODES || !node_owned[id])
+		return;   /* another node's published payload — the kernel reclaims
+			   * it by refcount; nothing for us to release here. */
 
 	memset(&fr, 0, sizeof(fr));
-	fr.payload_off = (uintptr_t)ptr - node_base_vaddr;
-	fr.node_id = rose_node_id;
+	fr.payload_off = (uintptr_t)ptr - ROSE_NODE_BASE_VADDR(id);
+	fr.node_id = id;
 	ioctl(rose_fd, ROSE_FREE_SLOT, &fr);
 }
 
@@ -114,18 +147,98 @@ static void arena_free(void *ptr)
 __attribute__((visibility("default")))
 void rose_heaphook_attach(int fd, int node_id)
 {
-	rose_fd         = fd;
-	rose_node_id    = node_id;
-	node_base_vaddr = ROSE_NODE_BASE_VADDR(node_id);
-	arena_enabled   = 1;
+	if (node_id < 0 || node_id >= ROSE_MAX_NODES)
+		return;
+
+	rose_fd = fd;
+	node_owned[node_id] = 1;
+	ever_attached = 1;
+
+	/* Pin the arena to the FIRST node this process creates and keep it there.
+	 * ROSE_PUBLISH_P2 validates that every referenced payload vaddr lies in
+	 * the publishing node's band, so all payloads in a process must come from
+	 * one band — otherwise a container's second node publishes a message
+	 * whose data the kernel rejects with -EINVAL. One arena per process is
+	 * also what the design assumes ("the kernel resolves the calling fd's
+	 * node"); it just was not enforced. rmw_publish reads this back through
+	 * rose_heaphook_arena_node() so both sides pick the same band. */
+	if (rose_node_id < 0) {
+		rose_node_id    = node_id;
+		node_base_vaddr = ROSE_NODE_BASE_VADDR(node_id);
+	}
+}
+
+/* The band new allocations come from, or -1 if the arena is not attached.
+ * rmw_publish uses this for its master slot so it lands beside the payloads. */
+__attribute__((visibility("default")))
+int rose_heaphook_arena_node(void)
+{
+	return rose_node_id;
 }
 
 __attribute__((visibility("default")))
 void rose_heaphook_detach(void)
 {
-	arena_enabled = 0;
 	rose_fd       = -1;
 	rose_node_id  = -1;
+	arena_enabled = 0;
+	/* node_owned/ever_attached are deliberately sticky: payloads handed out
+	 * earlier are still live and must keep being recognized as arena memory
+	 * rather than being passed to libc free(). */
+}
+
+/* ── publisher-presence gate ──
+ * arena routing is ON only while this process holds >= 1 ROSE-native
+ * publisher. The rmw layer bumps this from rmw_create_publisher (native path)
+ * and drops it from rmw_destroy_publisher. Refcounted so multiple native
+ * publishers in one process compose correctly. Guarded by arena_enabled's
+ * companions; the flag itself stays a plain int read on the malloc hot path. */
+static int pub_refs = 0;
+static pthread_mutex_t pub_refs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ── arena-routing suspend (per thread) ──
+ * The subscriber-side restore rebuilds an application-owned message: rclcpp
+ * destroys it, it is never published, and nothing needs its bytes at a shared
+ * vaddr. Routing its buffers into the arena therefore buys nothing and costs a
+ * kernel round trip per received message (3 MB per pointcloud under Autoware),
+ * plus arena footprint that the ring must then reclaim. rmw_take brackets the
+ * restore with these so those allocations go straight to libc.
+ *
+ * Thread-local, not global: other threads of the same process are publishing
+ * concurrently and must keep their arena routing. Counted so nesting is safe.
+ * free() is unaffected either way — it classifies by address, so buffers
+ * allocated before a suspend still return to the arena correctly. */
+static __thread int route_suspend __attribute__((tls_model("initial-exec"))) = 0;
+
+__attribute__((visibility("default")))
+void rose_heaphook_route_suspend(void)
+{
+	route_suspend++;
+}
+
+__attribute__((visibility("default")))
+void rose_heaphook_route_resume(void)
+{
+	if (route_suspend > 0)
+		route_suspend--;
+}
+
+__attribute__((visibility("default")))
+void rose_heaphook_publish_enable(void)
+{
+	pthread_mutex_lock(&pub_refs_lock);
+	if (++pub_refs == 1 && rose_fd >= 0)
+		arena_enabled = 1;
+	pthread_mutex_unlock(&pub_refs_lock);
+}
+
+__attribute__((visibility("default")))
+void rose_heaphook_publish_disable(void)
+{
+	pthread_mutex_lock(&pub_refs_lock);
+	if (pub_refs > 0 && --pub_refs == 0)
+		arena_enabled = 0;
+	pthread_mutex_unlock(&pub_refs_lock);
 }
 
 /* ── intercepted entry points ── */
@@ -133,23 +246,17 @@ void rose_heaphook_detach(void)
 void *malloc(size_t size)
 {
 	if (!real_malloc) {
-		/* bootstrap: may be called before dlsym resolves */
-		if (in_hook || !real_malloc) {
-			resolve_libc();
-			if (!real_malloc) {
-				/* still bootstrapping: serve from boot buffer */
-				size_t a = (size + 15) & ~((size_t)15);
-				if (boot_off + a <= sizeof(boot_buf)) {
-					void *p = boot_buf + boot_off;
-					boot_off += a;
-					return p;
-				}
-				return NULL;
-			}
-		}
-	}
+                /* dlsym itself allocates; guard against hook<->ld.so recursion */
+                if (in_hook)
+                        return boot_serve(size, 0);
+                in_hook = 1;
+                resolve_libc();
+                in_hook = 0;
+                if (!real_malloc)
+                        return boot_serve(size, 0);
+        }
 
-	if (in_hook || !arena_enabled || size <= ROSE_P2_SIZE_THRESHOLD)
+	if (in_hook || route_suspend || !arena_enabled || size <= ROSE_P2_SIZE_THRESHOLD)
 		return real_malloc(size);
 
 	in_hook = 1;
@@ -175,9 +282,16 @@ void free(void *ptr)
 		in_hook = 0;
 		return;
 	}
-	if (!real_free)
-		resolve_libc();
-	real_free(ptr);
+	if (!real_free) {
+                if (in_hook)
+                        return;
+                in_hook = 1;
+                resolve_libc();
+                in_hook = 0;
+                if (!real_free)
+                        return;
+        }
+        real_free(ptr);
 }
 
 void *calloc(size_t nmemb, size_t size)
@@ -185,21 +299,16 @@ void *calloc(size_t nmemb, size_t size)
 	size_t total = nmemb * size;
 
 	if (!real_calloc) {
-		/* bootstrap path: serve from boot buffer, zeroed */
-		resolve_libc();
-		if (!real_calloc) {
-			size_t a = (total + 15) & ~((size_t)15);
-			if (boot_off + a <= sizeof(boot_buf)) {
-				void *p = boot_buf + boot_off;
-				boot_off += a;
-				memset(p, 0, total);
-				return p;
-			}
-			return NULL;
-		}
-	}
+                if (in_hook)
+                        return boot_serve(total, 1);
+                in_hook = 1;
+                resolve_libc();
+                in_hook = 0;
+                if (!real_calloc)
+                        return boot_serve(total, 1);
+        }
 
-	if (in_hook || !arena_enabled || total <= ROSE_P2_SIZE_THRESHOLD)
+	if (in_hook || route_suspend || !arena_enabled || total <= ROSE_P2_SIZE_THRESHOLD)
 		return real_calloc(nmemb, size);
 
 	in_hook = 1;
@@ -214,8 +323,15 @@ void *calloc(size_t nmemb, size_t size)
 
 void *realloc(void *ptr, size_t size)
 {
-	if (!real_realloc)
-		resolve_libc();
+	if (!real_realloc) {
+                if (in_hook)
+                        return ptr ? NULL : boot_serve(size, 0);
+                in_hook = 1;
+                resolve_libc();
+                in_hook = 0;
+                if (!real_realloc)
+                        return ptr ? NULL : boot_serve(size, 0);
+        }
 
 	/* If the old pointer is in the arena, we cannot grow it in place safely in
 	 * stage 1; allocate anew (arena or libc per size), copy, and free the old

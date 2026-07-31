@@ -2,10 +2,16 @@
 #ifndef RMW_ROSE_CPP__ROSE_CONTEXT_HPP_
 #define RMW_ROSE_CPP__ROSE_CONTEXT_HPP_
 
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <thread>
+#include <atomic>
+#include "rmw/init.h"
+#include "rmw/init_options.h"
 
 // A foreign node arena this process has mapped (subscriber-side lazy mapping).
 // Arenas live at fixed per-node vaddr bands, identical in every process, so
@@ -30,8 +36,11 @@ struct RoseContextImpl {
   // map the same node.
   std::unordered_map<uint32_t, RoseMappedNode> mapped_nodes;
   std::mutex mapped_nodes_mutex;
+  std::unordered_set<void *> rose_subs;   // registered RoseSubscriptionInfo*
+  std::mutex rose_subs_mutex;
   rmw_init_options_t fts_options;   // fallback rmw's own options/context
   rmw_context_t      fts_context;
+  rmw_guard_condition_t * bridge_guard = nullptr;
 };
 
 #endif  // RMW_ROSE_CPP__ROSE_CONTEXT_HPP_

@@ -30,6 +30,12 @@ inline bool rose_routes_topic(const char * topic_name)
     }
     p = sep ? sep + 1 : p + len;
   }
+
+  if (const char * dbg = std::getenv("ROSE_ROUTE_DEBUG")) {
+  (void)dbg;
+  fprintf(stderr, "[rose-route] MISS topic='%s' env='%s'\n",
+          topic_name, env ? env : "(null)");
+}
   return false;
 }
 

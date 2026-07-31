@@ -27,6 +27,11 @@
  * ROSE_CREATE_NODE.
  */
 
+
+/* Publisher-presence gate on the heap hook. Weak: rmw links and runs when the
+ * hook is not preloaded (null → skipped, no zero-copy but no crash). */
+extern "C" void rose_heaphook_publish_enable(void) __attribute__((weak));
+extern "C" void rose_heaphook_publish_disable(void) __attribute__((weak));
 extern "C"
 {
 
@@ -104,6 +109,7 @@ rmw_create_publisher(
   info->members = members;
   info->topic.topic_id = ti.topic_id;
   info->topic.ring_depth = ti.ring_depth;
+  info->req_depth = ti.qos.depth;   // already clamped to >= 1 above
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
 
@@ -121,6 +127,14 @@ rmw_create_publisher(
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   pub->topic_name = rcutils_strdup(topic_name, alloc);
   pub->options = *publisher_options;
+
+  /* This process now holds a ROSE-native publisher: turn on arena routing so
+   * the application's large message allocations land in the node band (the
+   * publisher-side zero-copy invariant). Balanced in rmw_destroy_publisher. */
+  if (rose_heaphook_publish_enable) {
+    rose_heaphook_publish_enable();
+  }
+
   pub->can_loan_messages = false;
   return pub;
 }
@@ -138,18 +152,25 @@ rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
     }
     return rose_delegate().destroy_publisher(ni->fts_node, publisher);
   }
+
+  /* Native publisher teardown. The delegate case already returned above, so
+   * this path is unconditionally a ROSE-native publisher. Drop the arena
+   * routing refcount first (balances rmw_create_publisher); when the last
+   * native publisher in this process goes away, routing turns off. */
+  if (rose_heaphook_publish_disable) {
+    rose_heaphook_publish_disable();
+  }
+
   auto info = static_cast<RosePublisherInfo *>(publisher->data);
   delete info;
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   if (publisher->topic_name) {
     alloc.deallocate(const_cast<char *>(publisher->topic_name), alloc.state);
   }
-  if (publisher->implementation_identifier == rose_delegate().identifier) {
-    auto node_info = static_cast<RoseNodeInfo *>(node->data);
-    return rose_delegate().destroy_publisher(node_info->fts_node, publisher);
-  }
+  
   rmw_publisher_free(publisher);
   return RMW_RET_OK;
+
 }
 
 rmw_ret_t
@@ -165,7 +186,16 @@ rmw_publisher_get_actual_qos(const rmw_publisher_t * publisher, rmw_qos_profile_
   auto info = static_cast<RosePublisherInfo *>(publisher->data);
   *qos = rmw_qos_profile_default;
   qos->history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  qos->depth = info ? info->topic.ring_depth : 1;
+  // Depth must never come back 0: rclcpp rejects KEEP_LAST(0) outright
+  // ("intraprocess communication ... zero qos history depth"), which kills
+  // the whole node rather than degrading the topic. Prefer the kernel's
+  // actual ring size, fall back to what the app asked for.
+  qos->depth = info ? (info->topic.ring_depth ? info->topic.ring_depth
+                                              : info->req_depth)
+                    : 1;
+  if (qos->depth == 0) {
+    qos->depth = 1;
+  }
   qos->reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
   qos->durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
   return RMW_RET_OK;
@@ -178,7 +208,35 @@ rmw_publisher_count_matched_subscriptions(
   RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription_count, RMW_RET_INVALID_ARGUMENT);
 
-  *subscription_count = 0;  // graph matching not wired yet
+  if (publisher->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().publisher_count_matched_subscriptions(
+      publisher, subscription_count);
+  }
+  /* This is on the publish path, not an introspection extra: rclcpp computes
+   *   inter_process_publish_needed = get_subscription_count() >
+   *                                 get_intra_process_subscription_count()
+   * and skips rmw_publish altogether when it does not hold. Reporting a
+   * constant 1 therefore silently removed any topic whose publisher and
+   * subscriber share a process (every component container) from the ROSE data
+   * plane — the publisher looked alive, the kernel just never saw a message.
+   * Ask the kernel for the real subscriber count instead. */
+  auto info = static_cast<RosePublisherInfo *>(publisher->data);
+  if (!info || !info->ctx) {
+    RMW_SET_ERROR_MSG("publisher not initialized");
+    return RMW_RET_ERROR;
+  }
+
+  struct rose_topic_counts c;
+  memset(&c, 0, sizeof(c));
+  c.topic_id = (uint32_t)info->topic.topic_id;
+  if (ioctl(info->ctx->rose_fd, ROSE_TOPIC_COUNTS, &c) < 0) {
+    // Topic gone or query failed: claim one so the inter-process path stays
+    // enabled. Over-reporting costs a publish nobody reads; under-reporting
+    // loses data.
+    *subscription_count = 1;
+    return RMW_RET_OK;
+  }
+  *subscription_count = (size_t)c.subscriber_count;
   return RMW_RET_OK;
 }
 

@@ -3,6 +3,8 @@
 #define RMW_ROSE_CPP__ROSE_TYPES_HPP_
 
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 #include "rmw/types.h"
 #include "rosidl_typesupport_introspection_cpp/message_introspection.hpp"
@@ -41,6 +43,7 @@ struct RosePublisherInfo {
   const rosidl_typesupport_introspection_cpp::MessageMembers * members = nullptr;
   rmw_gid_t gid{};
   uint32_t seq = 0;
+  uint32_t req_depth = 1;   // depth the app asked for; get_actual_qos fallback
 };
 
 struct RoseSubscriptionInfo {
@@ -51,7 +54,21 @@ struct RoseSubscriptionInfo {
   const rosidl_message_type_support_t * type_supports = nullptr;
   const rosidl_typesupport_introspection_cpp::MessageMembers * members = nullptr;
   int eventfd = -1;            // subscriber wakeup, registered with the kernel
+  rmw_guard_condition_t * bridge_gc = nullptr;
   rmw_gid_t gid{};
+  uint32_t req_depth = 1;   // depth the app asked for; get_actual_qos fallback
+
+  /* Outstanding loans. A loaned take deliberately does NOT return its slot:
+   * the reader is looking straight at arena memory, so the kernel must keep
+   * the slot pinned until rmw_return_loaned_message_from_subscription. The
+   * pointer rclcpp hands back is the map key. */
+  struct Loan {
+    uint32_t src_node_id;
+    uint32_t slot_id;
+    void * owned;   // non-null: an rmw-built fallback copy to destroy on return
+  };
+  std::mutex loans_mutex;
+  std::unordered_map<void *, Loan> loans;
 };
 
 struct RoseGuardConditionInfo {

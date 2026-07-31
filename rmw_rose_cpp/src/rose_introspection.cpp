@@ -1,16 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Flatten/restore for the node-arena data plane. See rose_introspection.hpp
-// for the wire layout and the VAR_INLINE / VAR_ARENA_REF contract.
+// for the wire layout and the VAR_INLINE / VAR_ARENA_REF / VAR_MSGSEQ
+// contract.
+//
+// v2 image layout (magic "ROS3"): supports nested messages and sequences of
+// messages. Nested scalar messages contribute no entry of their own: their
+// bytes are inline in the parent's fixed image, and their variable members
+// are emitted into the SAME var table in depth-first order. A sequence of
+// messages is one VAR_MSGSEQ entry whose payload is a self-similar blob:
+//
+//   [ u64 element_count ]
+//   repeat element_count times, 8-byte aligned:
+//     [ u64 element_image_size ][ element image (recursive flatten) ]
+//
+// Element images are flattened with force_inline: no VAR_ARENA_REF may occur
+// inside a blob, because collect_arena_refs only scans the top-level table
+// and an unscanned reference could not be lifetime-pinned by the kernel.
+// Element payloads (e.g. PointField) are tiny, so inlining costs nothing.
+//
+// VarEntry::member_index is the depth-first ordinal of the entry, not a
+// top-level member index: measure, flatten and restore all walk the same
+// deterministic DFS, so ordinals correspond and double as a drift check.
+//
+// measure and flatten share ONE walker (seg == nullptr means measure) so the
+// two can never disagree on a single byte.
 //
 // ABI note on sequences: every vector-backed member is accessed through a raw
 // three-pointer view {begin, end, cap}. This matches libstdc++ and libc++
-// std::vector<T> for trivially-copyable T. We never mutate a live vector
-// through this view; flatten only reads it, and restore reconstructs vectors
-// with placement-new before assigning. std::vector<bool> is a bit-packed
-// specialization with a different layout and is deliberately unsupported.
+// std::vector<T>. We never mutate a live vector through this view; flatten
+// only reads it, and restore reconstructs vectors before assigning. An
+// all-zero three-pointer image is a valid EMPTY vector for any element type
+// in both ABIs, which restore relies on for message-sequence members before
+// calling the introspection resize_function. std::vector<bool> is bit-packed
+// with a different layout and is deliberately unsupported.
 //
-// ABI note on element types: restore reconstructs sequence objects as
+// ABI note on element types: restore reconstructs primitive sequences as
 // std::vector<uintN_t> matching the element size, regardless of the declared
 // element's signedness or floatness. All vector<T> with trivially-copyable T
 // of equal size are layout- and destructor-identical, and payloads are copied
@@ -20,6 +45,7 @@
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -32,20 +58,35 @@ namespace rose
 namespace
 {
 
-constexpr uint32_t kSegMagic = 0x32534F52u;  // "ROS2" little-endian
+// "ROS4" little-endian: v3 layout (adds the optional loanable-image region).
+// Bumped on every layout change so a publisher and subscriber built across it
+// fail cleanly at take instead of decoding garbage.
+constexpr uint32_t kSegMagic = 0x34534F52u;
+
+// ROS message definitions cannot be recursive, so any depth beyond a few
+// levels indicates a corrupt typesupport; bound it defensively.
+constexpr uint32_t kMaxDepth = 16;
 
 // Slot payload prefix. `magic` catches header-format drift between publisher
 // and subscriber builds early, as a clean take failure instead of garbage.
 struct SegHeader {
   uint32_t magic;
   uint32_t var_count;
+  // Offset from seg_base of the loanable object image, or 0 if the publisher
+  // did not emit one (type not loanable). Every other offset in the slot is
+  // derived from table_bytes(), so growing this header shifts them all
+  // consistently.
+  uint32_t loan_off;
+  uint32_t _pad;
 };
 
-// One record per variable member.
+// One record per variable member, in DFS order.
 //   kind == VAR_INLINE:    addr is an offset from seg_base
 //   kind == VAR_ARENA_REF: addr is an absolute node-arena vaddr
+//   kind == VAR_MSGSEQ:    addr is an offset from seg_base of a blob
+//                          (see layout note at the top)
 struct VarEntry {
-  uint32_t member_index;
+  uint32_t member_index;   // DFS ordinal (drift check)
   uint32_t kind;
   uint64_t addr;
   uint64_t length;
@@ -57,6 +98,11 @@ struct RawVec {
   const void * end;
   const void * cap;
 };
+
+inline uint64_t align8(uint64_t v)
+{
+  return (v + 7u) & ~(uint64_t)7u;
+}
 
 // True if `p` falls inside the node-arena vaddr band. Node arenas occupy
 // [ROSE_SYSTEM_BASE, ROSE_TOPIC_BASE); anything the allocation hook routed
@@ -132,52 +178,925 @@ inline bool is_primitive_scalar(const MessageMember & m)
          m.type_id_ == fields::ROS_TYPE_BOOLEAN;
 }
 
-// Classification result for one variable member.
+inline bool is_message_scalar(const MessageMember & m)
+{
+  return m.type_id_ == fields::ROS_TYPE_MESSAGE && !m.is_array_;
+}
+
+// Fixed-size array of nested messages: elements are inline in the struct
+// image (std::array<T, N>), contiguous with stride sub->size_of_.
+inline bool is_message_fixed_array(const MessageMember & m)
+{
+  return m.type_id_ == fields::ROS_TYPE_MESSAGE && m.is_array_ &&
+         m.array_size_ > 0 && !m.is_upper_bound_;
+}
+
+// Vector-backed sequence of nested messages (bounded or unbounded).
+inline bool is_message_sequence(const MessageMember & m)
+{
+  return m.type_id_ == fields::ROS_TYPE_MESSAGE && m.is_array_ &&
+         (m.array_size_ == 0 || m.is_upper_bound_);
+}
+
+inline const MessageMembers * sub_members(const MessageMember & m)
+{
+  return get_members(m.members_);
+}
+
+inline uint64_t table_bytes(uint32_t entry_count)
+{
+  return sizeof(SegHeader) + (uint64_t)entry_count * sizeof(VarEntry);
+}
+
+/*
+ * Number of var-table entries a type produces, walking the same DFS the
+ * flatten walker uses. This is a static property of the type (no runtime
+ * message needed): strings, primitive sequences and message sequences emit
+ * one entry each; nested scalar messages and fixed message arrays emit their
+ * children's entries. Returns -1 if the type contains an unsupported member.
+ */
+int64_t count_var_entries(const MessageMembers * members, uint32_t depth)
+{
+  if (!members || depth > kMaxDepth) {
+    return -1;
+  }
+  int64_t cnt = 0;
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const MessageMember & m = members->members_[i];
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+      continue;
+    }
+    if (is_plain_string(m) || is_primitive_sequence(m)) {
+      cnt += 1;
+      continue;
+    }
+    if (is_message_scalar(m) || is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return -1;
+      }
+      int64_t c = count_var_entries(sub, depth + 1);
+      if (c < 0) {
+        return -1;
+      }
+      cnt += is_message_scalar(m) ? c : (int64_t)m.array_size_ * c;
+      continue;
+    }
+    if (is_message_sequence(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || count_var_entries(sub, depth + 1) < 0) {
+        return -1;
+      }
+      cnt += 1;  // one VAR_MSGSEQ entry; element entries live in the blob
+      continue;
+    }
+    // string/wstring sequences, wstring scalars, fixed string arrays,
+    // vector<bool>: out of the supported set. Fail loudly at publish rather
+    // than silently dropping payload.
+    return -1;
+  }
+  return cnt;
+}
+
+// Classification result for one leaf variable member (string / prim seq).
 struct VarView {
   const uint8_t * data;   // payload start in the publisher's address space
   uint64_t length;        // payload bytes
   bool arena_ref;         // payload already lives in a node arena
 };
 
-// Classify one member of `ros_message`. Returns:
-//   1  variable member, `out` filled
-//   0  fixed member (fully covered by the struct image), nothing to record
-//  -1  unsupported member type
-inline int classify_member(
-  const MessageMember & m, const uint8_t * base, VarView * out)
+inline void view_string(const MessageMember & m, const uint8_t * base, VarView * out)
 {
-  if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+  const auto * s = reinterpret_cast<const std::string *>(base + m.offset_);
+  out->data = reinterpret_cast<const uint8_t *>(s->data());
+  out->length = s->size();
+  // Short strings live in the SSO buffer inside the string object itself and
+  // always take the inline path; only heap buffers that the allocation hook
+  // routed into the arena test true here.
+  out->arena_ref = out->length > 0 && in_node_band(out->data);
+}
+
+inline void view_prim_seq(const MessageMember & m, const uint8_t * base, VarView * out)
+{
+  const auto * rv = reinterpret_cast<const RawVec *>(base + m.offset_);
+  out->data = static_cast<const uint8_t *>(rv->begin);
+  out->length = (uint64_t)((const uint8_t *)rv->end - (const uint8_t *)rv->begin);
+  out->arena_ref = out->length > 0 && in_node_band(out->data);
+}
+
+/*
+ * Unified measure/flatten context. seg == nullptr selects measure mode: the
+ * walker performs no writes and no capacity checks but advances the cursor
+ * through exactly the same byte layout, so measure and flatten cannot drift.
+ */
+struct FlatCtx {
+  uint8_t * seg;        // slot payload base, or nullptr (measure mode)
+  uint64_t cap;         // capacity (UINT64_MAX in measure mode)
+  VarEntry * table;     // var table base, or nullptr (measure mode)
+  uint32_t ordinal;     // DFS entry ordinal
+  uint64_t cursor;      // next inline-payload byte
+  bool force_inline;    // inside a msgseq blob: arena refs forbidden
+};
+
+uint64_t flatten_core(
+  const MessageMembers * members, const void * ros_message,
+  uint8_t * seg, uint64_t cap, bool force_inline, uint32_t depth);
+
+inline bool emit_leaf(FlatCtx & ctx, const VarView & vin)
+{
+  VarView v = vin;
+  if (ctx.force_inline) {
+    v.arena_ref = false;
+  }
+
+  uint32_t kind;
+  uint64_t addr;
+  if (v.arena_ref) {
+    // Zero-copy: the payload was materialized in the node arena by the
+    // allocation hook; record its absolute vaddr, valid in every process
+    // that maps the owning node's band.
+    kind = VAR_ARENA_REF;
+    addr = (uint64_t)(uintptr_t)v.data;
+  } else {
+    if (ctx.seg) {
+      if (ctx.cursor + v.length > ctx.cap) {
+        return false;
+      }
+      if (v.length > 0) {
+        memcpy(ctx.seg + ctx.cursor, v.data, v.length);
+      }
+    }
+    kind = VAR_INLINE;
+    addr = ctx.cursor;
+    ctx.cursor += v.length;
+  }
+
+  if (ctx.table) {
+    VarEntry & e = ctx.table[ctx.ordinal];
+    e.member_index = ctx.ordinal;
+    e.kind = kind;
+    e.addr = addr;
+    e.length = v.length;
+  }
+  ctx.ordinal++;
+  return true;
+}
+
+bool walk_flatten(
+  const MessageMembers * members, const uint8_t * base,
+  FlatCtx & ctx, uint32_t depth)
+{
+  if (depth > kMaxDepth) {
+    return false;
+  }
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const MessageMember & m = members->members_[i];
+
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+      continue;  // fully covered by the fixed image
+    }
+
+    if (is_message_scalar(m)) {
+      // Nested struct bytes are inline in the parent's fixed image; only its
+      // variable members need entries, at accumulated offsets.
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !walk_flatten(sub, base + m.offset_, ctx, depth + 1)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return false;
+      }
+      for (uint64_t k = 0; k < m.array_size_; ++k) {
+        if (!walk_flatten(sub, base + m.offset_ + k * sub->size_of_, ctx, depth + 1)) {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (is_plain_string(m)) {
+      VarView v{};
+      view_string(m, base, &v);
+      if (!emit_leaf(ctx, v)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_primitive_sequence(m)) {
+      VarView v{};
+      view_prim_seq(m, base, &v);
+      if (!emit_leaf(ctx, v)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_sequence(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !m.size_function || !m.get_const_function) {
+        return false;
+      }
+      const void * seqobj = base + m.offset_;
+      const uint64_t elem_count = (uint64_t)m.size_function(seqobj);
+
+      const uint64_t blob = align8(ctx.cursor);
+      if (ctx.seg) {
+        if (blob + 8 > ctx.cap) {
+          return false;
+        }
+        *reinterpret_cast<uint64_t *>(ctx.seg + blob) = elem_count;
+      }
+      uint64_t c2 = blob + 8;
+
+      for (uint64_t k = 0; k < elem_count; ++k) {
+        c2 = align8(c2);
+        if (ctx.seg && c2 + 8 > ctx.cap) {
+          return false;
+        }
+        const void * elem = m.get_const_function(seqobj, (size_t)k);
+        const uint64_t img_off = c2 + 8;
+        // Elements are flattened with force_inline: a VAR_ARENA_REF inside a
+        // blob would escape collect_arena_refs and dangle (see top note).
+        const uint64_t esz = flatten_core(
+          sub, elem,
+          ctx.seg ? ctx.seg + img_off : nullptr,
+          ctx.seg ? (img_off <= ctx.cap ? ctx.cap - img_off : 0) : UINT64_MAX,
+          true, depth + 1);
+        if (esz == 0) {
+          return false;
+        }
+        if (ctx.seg) {
+          *reinterpret_cast<uint64_t *>(ctx.seg + c2) = esz;
+        }
+        c2 = img_off + esz;
+      }
+
+      if (ctx.table) {
+        VarEntry & e = ctx.table[ctx.ordinal];
+        e.member_index = ctx.ordinal;
+        e.kind = VAR_MSGSEQ;
+        e.addr = blob;
+        e.length = c2 - blob;
+      }
+      ctx.ordinal++;
+      ctx.cursor = c2;
+      continue;
+    }
+
+    return false;  // unsupported member kind
+  }
+  return true;
+}
+
+/*
+ * Flatten `ros_message` into `seg` (or measure it when seg == nullptr).
+ * Returns total image bytes, 0 on unsupported member / capacity overflow.
+ * The image is self-similar: msgseq blob elements are produced by recursing
+ * into this same function.
+ */
+uint64_t flatten_core(
+  const MessageMembers * members, const void * ros_message,
+  uint8_t * seg, uint64_t cap, bool force_inline, uint32_t depth)
+{
+  if (!members || !ros_message || depth > kMaxDepth) {
+    return 0;
+  }
+  const int64_t entry_count = count_var_entries(members, depth);
+  if (entry_count < 0) {
     return 0;
   }
 
-  if (is_plain_string(m)) {
-    const auto * s = reinterpret_cast<const std::string *>(base + m.offset_);
-    out->data = reinterpret_cast<const uint8_t *>(s->data());
-    out->length = s->size();
-    // Short strings live in the SSO buffer inside the string object itself
-    // and always take the inline path; only heap buffers that the allocation
-    // hook routed into the arena test true here.
-    out->arena_ref = out->length > 0 && in_node_band(out->data);
-    return 1;
+  const uint64_t fixed_off = table_bytes((uint32_t)entry_count);
+  const uint64_t fixed_bytes = members->size_of_;
+
+  FlatCtx ctx;
+  ctx.seg = seg;
+  ctx.cap = seg ? cap : UINT64_MAX;
+  ctx.table = seg ? reinterpret_cast<VarEntry *>(seg + sizeof(SegHeader)) : nullptr;
+  ctx.ordinal = 0;
+  ctx.cursor = fixed_off + fixed_bytes;
+  ctx.force_inline = force_inline;
+
+  if (seg) {
+    if (ctx.cursor > cap) {
+      return 0;
+    }
+    // Copy the fixed struct verbatim. Primitive members (including those of
+    // nested scalar messages, whose bytes are inline here) are now correct;
+    // pointer fields of variable members hold publisher-side values, which
+    // restore ignores in favor of the var table.
+    memcpy(seg + fixed_off, ros_message, fixed_bytes);
   }
 
-  if (is_primitive_sequence(m)) {
-    const auto * rv = reinterpret_cast<const RawVec *>(base + m.offset_);
-    out->data = static_cast<const uint8_t *>(rv->begin);
-    out->length = (uint64_t)((const uint8_t *)rv->end - (const uint8_t *)rv->begin);
-    out->arena_ref = out->length > 0 && in_node_band(out->data);
-    return 1;
+  const auto * base = static_cast<const uint8_t *>(ros_message);
+  if (!walk_flatten(members, base, ctx, depth)) {
+    return 0;
+  }
+  if ((int64_t)ctx.ordinal != entry_count) {
+    return 0;  // walker/counter drift: refuse rather than corrupt
   }
 
-  // Nested messages, string/wstring sequences, wstring scalars, vector<bool>:
-  // out of the supported set. Fail loudly at publish rather than silently
-  // dropping payload.
-  return -1;
+  if (seg) {
+    auto * hdr = reinterpret_cast<SegHeader *>(seg);
+    hdr->magic = kSegMagic;
+    hdr->var_count = ctx.ordinal;
+    // No loanable image unless rmw_publish stamps one in afterwards.
+    hdr->loan_off = 0;
+    hdr->_pad = 0;
+  }
+  return ctx.cursor;
 }
 
-inline uint64_t table_bytes(uint32_t member_count)
+/* ═══════════════════════════════════════════════════════════════
+ * Loanable object image (see the block comment in rose_introspection.hpp)
+ *
+ * One walker, measure/build unified the same way flatten does: ctx.base ==
+ * nullptr means measure. Writes raw bytes only — no constructor runs here and
+ * the reader must never destroy the result.
+ * ═══════════════════════════════════════════════════════════════ */
+
+// Mutating counterpart of RawVec: the three-pointer std::vector view the
+// flatten path already documents as common to libstdc++ and libc++.
+struct RawVecW {
+  void * begin;
+  void * end;
+  void * cap;
+};
+
+/* libstdc++ std::string is {char* ptr; size_type size; union{size_type cap;
+ * char sso[16];}}. We only ever write it for a long, non-arena string; short
+ * strings are already inside the struct image. libc++ encodes long/short
+ * differently, so loaning is disabled there rather than guessed at. */
+#if defined(__GLIBCXX__)
+constexpr bool kLoanableStringsSupported = true;
+struct RawStrW {
+  char * ptr;
+  uint64_t size;
+  uint64_t cap;
+};
+#else
+constexpr bool kLoanableStringsSupported = false;
+struct RawStrW {
+  char * ptr;
+  uint64_t size;
+  uint64_t cap;
+};
+#endif
+
+// A string whose characters live inside the string object itself (SSO).
+inline bool string_is_sso(const std::string * s)
 {
-  return sizeof(SegHeader) + (uint64_t)member_count * sizeof(VarEntry);
+  const char * d = s->data();
+  const auto * o = reinterpret_cast<const char *>(s);
+  return d >= o && d < o + sizeof(std::string);
+}
+
+/*
+ * Re-point a copied SSO string at its own buffer.
+ *
+ * A short std::string is self-referential: its data pointer targets the local
+ * buffer INSIDE the string object. memcpy'ing the struct image therefore
+ * produces a copy still pointing at the original's buffer — an address that
+ * means nothing in the reading process. The characters did travel with the
+ * image; only the pointer has to be rebased. Missing this reads as "SSO is
+ * already fine" and segfaults the subscriber on the first frame_id or
+ * PointField::name.
+ *
+ * The local-buffer offset is measured from the live source string rather than
+ * hardcoded, so it cannot drift from the standard library in use. The data
+ * pointer sitting at offset 0 is libstdc++'s layout, which is why loaning is
+ * gated on __GLIBCXX__.
+ */
+inline void loan_rebase_sso(uint8_t * dst_str, const std::string * src_str)
+{
+  const auto * src_bytes = reinterpret_cast<const char *>(src_str);
+  const uint64_t sso_off = (uint64_t)(src_str->data() - src_bytes);
+  char * local = reinterpret_cast<char *>(dst_str) + sso_off;
+  memcpy(dst_str, &local, sizeof(char *));   // only the pointer field
+}
+
+inline uint64_t align_up(uint64_t v, uint64_t a)
+{
+  return (v + a - 1) & ~(a - 1);
+}
+
+struct LoanCtx {
+  uint8_t * base;    // region base = absolute arena vaddr, or nullptr (measure)
+  uint64_t cap;
+  uint64_t cursor;   // next free byte in the region
+  bool ok;
+};
+
+// Reserve `n` bytes at `align` in the region; returns the offset, or UINT64_MAX.
+inline uint64_t loan_reserve(LoanCtx & ctx, uint64_t n, uint64_t align)
+{
+  const uint64_t off = align_up(ctx.cursor, align);
+  if (off + n < off) {          // overflow
+    ctx.ok = false;
+    return UINT64_MAX;
+  }
+  if (ctx.base && off + n > ctx.cap) {
+    ctx.ok = false;
+    return UINT64_MAX;
+  }
+  ctx.cursor = off + n;
+  return off;
+}
+
+bool loan_build(
+  const MessageMembers * members, const uint8_t * src, uint64_t dst_off,
+  LoanCtx & ctx, uint32_t depth);
+
+// Copy a non-arena payload into the region and point `dst` at the copy.
+// Returns false on capacity failure.
+bool loan_adopt_payload(
+  LoanCtx & ctx, const uint8_t * payload, uint64_t length, uint64_t align,
+  uint64_t dst_off, bool as_string)
+{
+  const uint64_t extra = as_string ? 1 : 0;   // keep the NUL for c_str()
+  const uint64_t off = loan_reserve(ctx, length + extra, align);
+  if (off == UINT64_MAX) {
+    return false;
+  }
+  if (!ctx.base) {
+    return true;                              // measure mode
+  }
+  memcpy(ctx.base + off, payload, length);
+  if (as_string) {
+    ctx.base[off + length] = '\0';
+  }
+  uint8_t * dst = ctx.base + dst_off;
+  if (as_string) {
+    auto * s = reinterpret_cast<RawStrW *>(dst);
+    s->ptr = reinterpret_cast<char *>(ctx.base + off);
+    s->size = length;
+    s->cap = length;
+  } else {
+    auto * v = reinterpret_cast<RawVecW *>(dst);
+    v->begin = ctx.base + off;
+    v->end = ctx.base + off + length;
+    v->cap = v->end;
+  }
+  return true;
+}
+
+// Point `dst` straight at arena memory the allocation hook already placed
+// there: the zero-copy case, no bytes moved.
+inline void loan_point_at_arena(
+  LoanCtx & ctx, const uint8_t * payload, uint64_t length, uint64_t dst_off,
+  bool as_string)
+{
+  if (!ctx.base) {
+    return;
+  }
+  uint8_t * dst = ctx.base + dst_off;
+  auto * p = const_cast<uint8_t *>(payload);
+  if (as_string) {
+    auto * s = reinterpret_cast<RawStrW *>(dst);
+    s->ptr = reinterpret_cast<char *>(p);
+    s->size = length;
+    s->cap = length;
+  } else {
+    auto * v = reinterpret_cast<RawVecW *>(dst);
+    v->begin = p;
+    v->end = p + length;
+    v->cap = v->end;
+  }
+}
+
+inline void loan_write_empty(LoanCtx & ctx, uint64_t dst_off, uint64_t bytes)
+{
+  if (ctx.base) {
+    memset(ctx.base + dst_off, 0, bytes);   // valid empty vector in both ABIs
+  }
+}
+
+/*
+ * Materialize `src` (a live message) as a loanable image. `dst_off` is where
+ * this message's struct image goes; the struct bytes are copied verbatim and
+ * then every pointer-bearing member is repointed at shared-valid memory.
+ */
+bool loan_build(
+  const MessageMembers * members, const uint8_t * src, uint64_t dst_off,
+  LoanCtx & ctx, uint32_t depth)
+{
+  if (!members || depth > kMaxDepth) {
+    return false;
+  }
+  if (ctx.base) {
+    if (dst_off + members->size_of_ > ctx.cap) {
+      return false;
+    }
+    memcpy(ctx.base + dst_off, src, members->size_of_);
+  }
+
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const MessageMember & m = members->members_[i];
+
+    // Fully contained in the struct image: already copied, nothing points out.
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+      continue;
+    }
+
+    if (is_plain_string(m)) {
+      const auto * s =
+        reinterpret_cast<const std::string *>(src + m.offset_);
+      if (!kLoanableStringsSupported) {
+        return false;                   // unknown string ABI: not loanable
+      }
+      if (string_is_sso(s)) {
+        // Characters travelled inside the image; rebase the self-pointer.
+        if (ctx.base) {
+          loan_rebase_sso(ctx.base + dst_off + m.offset_, s);
+        }
+        continue;
+      }
+      const auto * d = reinterpret_cast<const uint8_t *>(s->data());
+      if (in_node_band(d)) {
+        loan_point_at_arena(ctx, d, s->size(), dst_off + m.offset_, true);
+      } else if (!loan_adopt_payload(
+                   ctx, d, s->size(), 1, dst_off + m.offset_, true)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_primitive_sequence(m)) {
+      const auto * rv = reinterpret_cast<const RawVec *>(src + m.offset_);
+      const auto * b = static_cast<const uint8_t *>(rv->begin);
+      const uint64_t len =
+        (uint64_t)(static_cast<const uint8_t *>(rv->end) - b);
+      if (len == 0) {
+        loan_write_empty(ctx, dst_off + m.offset_, sizeof(RawVecW));
+      } else if (in_node_band(b)) {
+        // THE zero-copy case: Autoware's PointCloud2::data lands here.
+        loan_point_at_arena(ctx, b, len, dst_off + m.offset_, false);
+      } else if (!loan_adopt_payload(
+                   ctx, b, len, 16, dst_off + m.offset_, false)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_scalar(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub ||
+          !loan_build(sub, src + m.offset_, dst_off + m.offset_, ctx, depth + 1))
+      {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return false;
+      }
+      for (uint64_t k = 0; k < m.array_size_; ++k) {
+        const uint64_t d = k * sub->size_of_;
+        if (!loan_build(
+            sub, src + m.offset_ + d, dst_off + m.offset_ + d, ctx, depth + 1))
+        {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (is_message_sequence(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || sub->size_of_ == 0) {
+        return false;
+      }
+      const auto * rv = reinterpret_cast<const RawVec *>(src + m.offset_);
+      const auto * b = static_cast<const uint8_t *>(rv->begin);
+      const uint64_t bytes =
+        (uint64_t)(static_cast<const uint8_t *>(rv->end) - b);
+      if (bytes == 0) {
+        loan_write_empty(ctx, dst_off + m.offset_, sizeof(RawVecW));
+        continue;
+      }
+      if (bytes % sub->size_of_ != 0) {
+        return false;
+      }
+      const uint64_t count = bytes / sub->size_of_;
+      // A real contiguous element array in the region, so the outer vector is
+      // a genuine vector<Element>; each element is then materialized in place.
+      const uint64_t arr = loan_reserve(ctx, bytes, 16);
+      if (arr == UINT64_MAX) {
+        return false;
+      }
+      for (uint64_t k = 0; k < count; ++k) {
+        const uint64_t d = k * sub->size_of_;
+        if (!loan_build(sub, b + d, arr + d, ctx, depth + 1)) {
+          return false;
+        }
+      }
+      if (ctx.base) {
+        auto * v = reinterpret_cast<RawVecW *>(ctx.base + dst_off + m.offset_);
+        v->begin = ctx.base + arr;
+        v->end = ctx.base + arr + bytes;
+        v->cap = v->end;
+      }
+      continue;
+    }
+
+    return false;   // outside the supported set: not loanable
+  }
+  return true;
+}
+
+/*
+ * Restore pass 2 (recursive): placement-new an owned EMPTY object over every
+ * variable member so no publisher-side pointer clobbered in by the fixed-
+ * image copy can survive to a destructor. Message-sequence members are
+ * zeroed: an all-zero three-pointer image is a valid empty std::vector for
+ * any element type (see ABI note), ready for resize_function in pass 3.
+ */
+bool scrub_variable_members(
+  const MessageMembers * members, uint8_t * out, uint32_t depth)
+{
+  if (!members || depth > kMaxDepth) {
+    return false;
+  }
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const MessageMember & m = members->members_[i];
+
+    if (is_plain_string(m)) {
+      new (out + m.offset_) std::string();
+    } else if (is_primitive_sequence(m)) {
+      // Layout-identical for all trivially-copyable element types of the same
+      // size (see ABI note at the top); reconstruct by element size.
+      switch (primitive_elem_size(m.type_id_)) {
+        case 1:  new (out + m.offset_) std::vector<uint8_t>();  break;
+        case 2:  new (out + m.offset_) std::vector<uint16_t>(); break;
+        case 4:  new (out + m.offset_) std::vector<uint32_t>(); break;
+        case 8:  new (out + m.offset_) std::vector<uint64_t>(); break;
+        case 16: new (out + m.offset_) std::vector<long double>(); break;
+        default: return false;
+      }
+    } else if (is_message_scalar(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !scrub_variable_members(sub, out + m.offset_, depth + 1)) {
+        return false;
+      }
+    } else if (is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return false;
+      }
+      for (uint64_t k = 0; k < m.array_size_; ++k) {
+        if (!scrub_variable_members(sub, out + m.offset_ + k * sub->size_of_, depth + 1)) {
+          return false;
+        }
+      }
+    } else if (is_message_sequence(m)) {
+      memset(out + m.offset_, 0, sizeof(RawVec));  // valid empty vector
+    }
+    // Fixed members: the image copy is already correct.
+    // Unsupported members never reach here: flatten refuses the whole type.
+  }
+  return true;
+}
+
+bool restore_core(
+  const MessageMembers * members, const uint8_t * seg_base,
+  void * ros_message_out, EnsureMappedFn ensure_mapped, void * ensure_user,
+  uint32_t depth);
+
+/*
+ * Restore pass 3 (recursive): walk the same DFS as flatten, consuming var
+ * entries in ordinal order and filling the (now valid, owned, empty)
+ * variable members.
+ */
+bool walk_restore(
+  const MessageMembers * members, const uint8_t * seg_base,
+  const VarEntry * table, uint32_t var_count, uint32_t & idx,
+  uint8_t * obj, EnsureMappedFn ensure_mapped, void * ensure_user,
+  uint32_t depth)
+{
+  if (depth > kMaxDepth) {
+    return false;
+  }
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const MessageMember & m = members->members_[i];
+
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+      continue;
+    }
+
+    if (is_message_scalar(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !walk_restore(sub, seg_base, table, var_count, idx,
+                                obj + m.offset_, ensure_mapped, ensure_user,
+                                depth + 1))
+      {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return false;
+      }
+      for (uint64_t k = 0; k < m.array_size_; ++k) {
+        if (!walk_restore(sub, seg_base, table, var_count, idx,
+                          obj + m.offset_ + k * sub->size_of_,
+                          ensure_mapped, ensure_user, depth + 1))
+        {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    // Leaf variable member: consume the next entry, in DFS order.
+    if (idx >= var_count) {
+      return false;
+    }
+    const VarEntry & e = table[idx];
+    if (e.member_index != idx) {
+      return false;  // ordinal drift between builds
+    }
+    idx++;
+
+    if (is_message_sequence(m)) {
+      if (e.kind != VAR_MSGSEQ) {
+        return false;
+      }
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !m.resize_function || !m.get_function) {
+        return false;
+      }
+      const uint64_t blob_end = e.addr + e.length;
+      if (e.length < 8) {
+        return false;
+      }
+      const uint64_t elem_count =
+        *reinterpret_cast<const uint64_t *>(seg_base + e.addr);
+
+      void * seqobj = obj + m.offset_;
+      m.resize_function(seqobj, (size_t)elem_count);  // default-constructs elements
+
+      uint64_t off = e.addr + 8;
+      for (uint64_t k = 0; k < elem_count; ++k) {
+        off = align8(off);
+        if (off + 8 > blob_end) {
+          return false;
+        }
+        const uint64_t esz = *reinterpret_cast<const uint64_t *>(seg_base + off);
+        const uint64_t img = off + 8;
+        if (esz == 0 || img + esz > blob_end) {
+          return false;
+        }
+        void * elem = m.get_function(seqobj, (size_t)k);
+        if (!elem || !restore_core(sub, seg_base + img, elem,
+                                   ensure_mapped, ensure_user, depth + 1))
+        {
+          return false;
+        }
+        off = img + esz;
+      }
+      continue;
+    }
+
+    // string / primitive sequence: resolve payload source.
+    const uint8_t * src = nullptr;
+    if (e.length > 0) {
+      if (e.kind == VAR_INLINE) {
+        src = seg_base + e.addr;
+      } else if (e.kind == VAR_ARENA_REF) {
+        // The referenced bytes live in the source node's arena; make that
+        // band readable in this process before touching it. This copy out of
+        // the arena is the subscriber-side single copy.
+        if (!ensure_mapped || !ensure_mapped(e.addr, e.length, ensure_user)) {
+          return false;
+        }
+        src = reinterpret_cast<const uint8_t *>((uintptr_t)e.addr);
+      } else {
+        return false;
+      }
+    }
+
+    if (is_plain_string(m)) {
+      auto * s = reinterpret_cast<std::string *>(obj + m.offset_);
+      if (src) {
+        s->assign(reinterpret_cast<const char *>(src), e.length);
+      }
+      continue;
+    }
+
+    if (is_primitive_sequence(m)) {
+      const uint64_t esz = primitive_elem_size(m.type_id_);
+      if (esz == 0 || e.length % esz != 0) {
+        return false;
+      }
+      const uint64_t count = e.length / esz;
+      if (src && count > 0) {
+        // resize + memcpy instead of typed assign: inline payloads start at
+        // arbitrary offsets inside the slot, so a typed source pointer could
+        // be misaligned. memcpy carries raw bits with no alignment demand.
+        switch (esz) {
+          case 1: {
+            auto * vec = reinterpret_cast<std::vector<uint8_t> *>(obj + m.offset_);
+            vec->resize(count);
+            memcpy(vec->data(), src, e.length);
+            break;
+          }
+          case 2: {
+            auto * vec = reinterpret_cast<std::vector<uint16_t> *>(obj + m.offset_);
+            vec->resize(count);
+            memcpy(vec->data(), src, e.length);
+            break;
+          }
+          case 4: {
+            auto * vec = reinterpret_cast<std::vector<uint32_t> *>(obj + m.offset_);
+            vec->resize(count);
+            memcpy(vec->data(), src, e.length);
+            break;
+          }
+          case 8: {
+            auto * vec = reinterpret_cast<std::vector<uint64_t> *>(obj + m.offset_);
+            vec->resize(count);
+            memcpy(vec->data(), src, e.length);
+            break;
+          }
+          case 16: {
+            auto * vec =
+              reinterpret_cast<std::vector<long double> *>(obj + m.offset_);
+            vec->resize(count);
+            memcpy(vec->data(), src, e.length);
+            break;
+          }
+          default:
+            return false;
+        }
+      }
+      continue;
+    }
+
+    return false;  // entry for a member kind flatten cannot emit: drift
+  }
+  return true;
+}
+
+/*
+ * Rebuild one owned message from one flattened image (top level or msgseq
+ * element; the format is self-similar).
+ *
+ * The output storage is expected to hold a default-constructed message (rcl
+ * hands us one at top level; resize_function default-constructs sequence
+ * elements). Pass 1 copies the fixed image (primitives become correct;
+ * variable members now hold foreign garbage), pass 2 scrubs every variable
+ * member back to a valid owned empty object, pass 3 fills from the var table.
+ */
+bool restore_core(
+  const MessageMembers * members, const uint8_t * seg_base,
+  void * ros_message_out, EnsureMappedFn ensure_mapped, void * ensure_user,
+  uint32_t depth)
+{
+  if (!members || !seg_base || !ros_message_out || depth > kMaxDepth) {
+    return false;
+  }
+
+  const int64_t entry_count = count_var_entries(members, depth);
+  if (entry_count < 0) {
+    return false;
+  }
+
+  const auto * hdr = reinterpret_cast<const SegHeader *>(seg_base);
+  if (hdr->magic != kSegMagic || (int64_t)hdr->var_count != entry_count) {
+    return false;
+  }
+
+  const uint64_t fixed_off = table_bytes((uint32_t)entry_count);
+  const auto * table =
+    reinterpret_cast<const VarEntry *>(seg_base + sizeof(SegHeader));
+
+  auto * out = static_cast<uint8_t *>(ros_message_out);
+
+  memcpy(out, seg_base + fixed_off, members->size_of_);          // pass 1
+
+  if (!scrub_variable_members(members, out, depth)) {            // pass 2
+    return false;
+  }
+
+  uint32_t idx = 0;                                              // pass 3
+  if (!walk_restore(members, seg_base, table, hdr->var_count, idx,
+                    out, ensure_mapped, ensure_user, depth))
+  {
+    return false;
+  }
+  return idx == hdr->var_count;
 }
 
 }  // namespace
@@ -185,25 +1104,44 @@ inline uint64_t table_bytes(uint32_t member_count)
 uint64_t
 measure_flatten_size(const MessageMembers * members, const void * ros_message)
 {
+  return flatten_core(members, ros_message, nullptr, UINT64_MAX, false, 0);
+}
+
+uint64_t
+measure_loanable_size(const MessageMembers * members, const void * ros_message)
+{
   if (!members || !ros_message) {
     return 0;
   }
-  const auto * base = static_cast<const uint8_t *>(ros_message);
-  const uint32_t n = members->member_count_;
-
-  uint64_t need = table_bytes(n) + members->size_of_;
-
-  for (uint32_t i = 0; i < n; ++i) {
-    VarView v{};
-    int c = classify_member(members->members_[i], base, &v);
-    if (c < 0) {
-      return 0;
-    }
-    if (c > 0 && !v.arena_ref) {
-      need += v.length;
-    }
+  LoanCtx ctx{nullptr, UINT64_MAX, (uint64_t)members->size_of_, true};
+  if (!loan_build(
+      members, static_cast<const uint8_t *>(ros_message), 0, ctx, 0) || !ctx.ok)
+  {
+    return 0;
   }
-  return need;
+  return ctx.cursor;
+}
+
+uint64_t
+build_loanable(
+  const MessageMembers * members,
+  const void * ros_message,
+  uint8_t * img_base,
+  uint64_t capacity)
+{
+  if (!members || !ros_message || !img_base) {
+    return 0;
+  }
+  if (capacity < members->size_of_) {
+    return 0;
+  }
+  LoanCtx ctx{img_base, capacity, (uint64_t)members->size_of_, true};
+  if (!loan_build(
+      members, static_cast<const uint8_t *>(ros_message), 0, ctx, 0) || !ctx.ok)
+  {
+    return 0;
+  }
+  return ctx.cursor;
 }
 
 uint64_t
@@ -213,66 +1151,60 @@ flatten_message(
   uint8_t * seg_base,
   uint64_t seg_capacity)
 {
-  if (!members || !ros_message || !seg_base) {
+  if (!seg_base) {
     return 0;
   }
+  return flatten_core(members, ros_message, seg_base, seg_capacity, false, 0);
+}
 
-  const uint32_t n = members->member_count_;
-  const uint64_t fixed_off = table_bytes(n);
-  const uint64_t fixed_bytes = members->size_of_;
-  uint64_t var_cursor = fixed_off + fixed_bytes;
+void
+set_loanable_offset(uint8_t * seg_base, uint32_t offset)
+{
+  if (seg_base) {
+    reinterpret_cast<SegHeader *>(seg_base)->loan_off = offset;
+  }
+}
 
-  if (var_cursor > seg_capacity) {
+uint32_t
+loanable_offset(const uint8_t * seg_base)
+{
+  if (!seg_base) {
     return 0;
   }
+  const auto * hdr = reinterpret_cast<const SegHeader *>(seg_base);
+  return hdr->magic == kSegMagic ? hdr->loan_off : 0;
+}
 
-  // Copy the fixed struct verbatim. Primitive members are now correct; the
-  // pointer fields of variable members still hold publisher-side values, which
-  // restore ignores in favor of the var table below.
-  memcpy(seg_base + fixed_off, ros_message, fixed_bytes);
-
-  auto * hdr = reinterpret_cast<SegHeader *>(seg_base);
-  auto * table = reinterpret_cast<VarEntry *>(seg_base + sizeof(SegHeader));
-  uint32_t var_count = 0;
-
-  const auto * base = static_cast<const uint8_t *>(ros_message);
-
-  for (uint32_t i = 0; i < n; ++i) {
-    VarView v{};
-    int c = classify_member(members->members_[i], base, &v);
-    if (c < 0) {
-      return 0;
-    }
-    if (c == 0) {
+bool
+map_image_refs(
+  const MessageMembers * members,
+  const uint8_t * seg_base,
+  EnsureMappedFn ensure_mapped,
+  void * ensure_user)
+{
+  if (!members || !seg_base) {
+    return false;
+  }
+  const int64_t entry_count = count_var_entries(members, 0);
+  const auto * hdr = reinterpret_cast<const SegHeader *>(seg_base);
+  if (entry_count < 0 || hdr->magic != kSegMagic ||
+      (int64_t)hdr->var_count != entry_count)
+  {
+    return false;
+  }
+  const auto * table =
+    reinterpret_cast<const VarEntry *>(seg_base + sizeof(SegHeader));
+  for (uint32_t v = 0; v < hdr->var_count; ++v) {
+    if (table[v].kind != VAR_ARENA_REF || table[v].length == 0) {
       continue;
     }
-
-    VarEntry & e = table[var_count++];
-    e.member_index = i;
-    e.length = v.length;
-
-    if (v.arena_ref) {
-      // Zero-copy: the payload was materialized in the node arena by the
-      // allocation hook; record its absolute vaddr, valid in every process
-      // that maps the owning node's band.
-      e.kind = VAR_ARENA_REF;
-      e.addr = (uint64_t)(uintptr_t)v.data;
-    } else {
-      if (var_cursor + v.length > seg_capacity) {
-        return 0;
-      }
-      if (v.length > 0) {
-        memcpy(seg_base + var_cursor, v.data, v.length);
-      }
-      e.kind = VAR_INLINE;
-      e.addr = var_cursor;
-      var_cursor += v.length;
+    if (!ensure_mapped ||
+        !ensure_mapped(table[v].addr, table[v].length, ensure_user))
+    {
+      return false;
     }
   }
-
-  hdr->magic = kSegMagic;
-  hdr->var_count = var_count;
-  return var_cursor;
+  return true;
 }
 
 uint32_t
@@ -285,13 +1217,18 @@ collect_arena_refs(
   if (!members || !seg_base) {
     return UINT32_MAX;
   }
+  const int64_t entry_count = count_var_entries(members, 0);
   const auto * hdr = reinterpret_cast<const SegHeader *>(seg_base);
-  const auto * table =
-    reinterpret_cast<const VarEntry *>(seg_base + sizeof(SegHeader));
-  if (hdr->magic != kSegMagic || hdr->var_count > members->member_count_) {
+  if (entry_count < 0 || hdr->magic != kSegMagic ||
+      (int64_t)hdr->var_count != entry_count)
+  {
     return UINT32_MAX;
   }
+  const auto * table =
+    reinterpret_cast<const VarEntry *>(seg_base + sizeof(SegHeader));
 
+  // Only the top-level table can carry arena refs: msgseq blobs are flattened
+  // with force_inline precisely so that this scan is complete.
   uint32_t total = 0;
   for (uint32_t v = 0; v < hdr->var_count; ++v) {
     if (table[v].kind != VAR_ARENA_REF) {
@@ -314,147 +1251,9 @@ restore_message(
   EnsureMappedFn ensure_mapped,
   void * ensure_user)
 {
-  if (!members || !seg_base || !ros_message_out) {
-    return false;
-  }
   (void)msg_size;
-
-  const uint32_t n = members->member_count_;
-  const uint64_t fixed_off = table_bytes(n);
-  const uint64_t fixed_bytes = members->size_of_;
-
-  const auto * hdr = reinterpret_cast<const SegHeader *>(seg_base);
-  const auto * table =
-    reinterpret_cast<const VarEntry *>(seg_base + sizeof(SegHeader));
-  const uint8_t * fixed = seg_base + fixed_off;
-
-  if (hdr->magic != kSegMagic || hdr->var_count > n) {
-    return false;
-  }
-
-  auto * out = static_cast<uint8_t *>(ros_message_out);
-
-  /*
-   * The output message handed to us by rcl is default-constructed: its string
-   * and vector members are live objects owning their own (empty) storage.
-   * Copying the fixed image over them clobbers those objects' internals with
-   * publisher-side pointer values. So:
-   *
-   *   pass 1  copy the whole fixed image (primitives become correct; variable
-   *           members now hold foreign garbage),
-   *   pass 2  placement-new an owned EMPTY object over EVERY variable member,
-   *           so no foreign pointer can survive to the destructor,
-   *   pass 3  fill from the var table with assign() on the now-valid objects.
-   *
-   * The clobbered bytes in pass 2 are not a valid object, so they must not be
-   * destroyed; placement-new constructs fresh in place. Pass 3 then operates
-   * on valid owned objects only.
-   */
-
-  memcpy(out, fixed, fixed_bytes);
-
-  for (uint32_t i = 0; i < n; ++i) {
-    const MessageMember & m = members->members_[i];
-    if (is_plain_string(m)) {
-      new (out + m.offset_) std::string();
-    } else if (is_primitive_sequence(m)) {
-      // Layout-identical for all trivially-copyable element types of the same
-      // size (see ABI note at the top); reconstruct by element size.
-      switch (primitive_elem_size(m.type_id_)) {
-        case 1:  new (out + m.offset_) std::vector<uint8_t>();  break;
-        case 2:  new (out + m.offset_) std::vector<uint16_t>(); break;
-        case 4:  new (out + m.offset_) std::vector<uint32_t>(); break;
-        case 8:  new (out + m.offset_) std::vector<uint64_t>(); break;
-        case 16: new (out + m.offset_) std::vector<long double>(); break;
-        default: return false;
-      }
-    }
-    // Fixed members: the image copy is already correct.
-    // Unsupported members never reach here: flatten refuses the whole type.
-  }
-
-  for (uint32_t v = 0; v < hdr->var_count; ++v) {
-    const VarEntry & e = table[v];
-    if (e.member_index >= n) {
-      return false;
-    }
-    const MessageMember & m = members->members_[e.member_index];
-
-    const uint8_t * src = nullptr;
-    if (e.length > 0) {
-      if (e.kind == VAR_INLINE) {
-        src = seg_base + e.addr;
-      } else if (e.kind == VAR_ARENA_REF) {
-        // The referenced bytes live in the source node's arena; make that
-        // band readable in this process before touching it. This copy out of
-        // the arena is the subscriber-side single copy.
-        if (!ensure_mapped || !ensure_mapped(e.addr, e.length, ensure_user)) {
-          return false;
-        }
-        src = reinterpret_cast<const uint8_t *>((uintptr_t)e.addr);
-      } else {
-        return false;
-      }
-    }
-
-    if (is_plain_string(m)) {
-      auto * s = reinterpret_cast<std::string *>(out + m.offset_);
-      if (src) {
-        s->assign(reinterpret_cast<const char *>(src), e.length);
-      }
-    } else if (is_primitive_sequence(m)) {
-      const uint64_t esz = primitive_elem_size(m.type_id_);
-      if (esz == 0 || e.length % esz != 0) {
-        return false;
-      }
-      const uint64_t count = e.length / esz;
-      if (src && count > 0) {
-        // resize + memcpy instead of typed assign: inline payloads start at
-        // arbitrary offsets inside the slot, so a typed source pointer could
-        // be misaligned. memcpy carries raw bits with no alignment demand.
-        switch (esz) {
-          case 1: {
-            auto * vec = reinterpret_cast<std::vector<uint8_t> *>(out + m.offset_);
-            vec->resize(count);
-            memcpy(vec->data(), src, e.length);
-            break;
-          }
-          case 2: {
-            auto * vec = reinterpret_cast<std::vector<uint16_t> *>(out + m.offset_);
-            vec->resize(count);
-            memcpy(vec->data(), src, e.length);
-            break;
-          }
-          case 4: {
-            auto * vec = reinterpret_cast<std::vector<uint32_t> *>(out + m.offset_);
-            vec->resize(count);
-            memcpy(vec->data(), src, e.length);
-            break;
-          }
-          case 8: {
-            auto * vec = reinterpret_cast<std::vector<uint64_t> *>(out + m.offset_);
-            vec->resize(count);
-            memcpy(vec->data(), src, e.length);
-            break;
-          }
-          case 16: {
-            auto * vec =
-              reinterpret_cast<std::vector<long double> *>(out + m.offset_);
-            vec->resize(count);
-            memcpy(vec->data(), src, e.length);
-            break;
-          }
-          default:
-            return false;
-        }
-      }
-    } else {
-      // A var entry for a member kind flatten cannot emit: format drift.
-      return false;
-    }
-  }
-
-  return true;
+  return restore_core(
+    members, seg_base, ros_message_out, ensure_mapped, ensure_user, 0);
 }
 
 }  // namespace rose

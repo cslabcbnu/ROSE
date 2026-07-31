@@ -44,7 +44,7 @@ MODULE_DESCRIPTION("ROSE Phase 2: node-owned arenas, zero-copy publish");
 MODULE_VERSION("2.1");
 
 #define DEVICE_NAME   "rose"
-#define MAX_NODES     256
+#define MAX_NODES     ROSE_MAX_NODES          /* 256; sized by the vaddr region */
 #define MAX_TOPICS    ROSE_MAX_GRAPH_TOPICS   /* 1024 */
 
 /* Per-node arena size (stage 1). The size filter (design 5.3) keeps only large
@@ -136,6 +136,15 @@ struct rose_topic {
 
 	struct rose_sub subs[ROSE_MAX_SUBS];
 	int    sub_count;
+
+	/* Publishers are counted per owning fd so the fd-release path can undo
+	 * them exactly like subscriptions. Reported through ROSE_TOPIC_COUNTS. */
+	struct rose_pub {
+		bool   valid;
+		struct file *owner;
+		u32    refs;      /* publishers this fd holds on the topic */
+	} pubs[ROSE_MAX_SUBS];
+	int    pub_count;
 
 	struct mutex lock;
 };
@@ -366,6 +375,7 @@ static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinf
 {
 	struct rose_topic_info info;
 	struct rose_topic *t;
+	int i;
 
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
@@ -386,7 +396,38 @@ static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinf
 		pr_info("ROSE: topic found [id=%d name=%s]\n", t->id, t->name);
 	}
 	info.topic_id = t->id;
+	/* Report the ring size actually in force. On the find path this is the
+	 * first creator's clamped depth, not this caller's request — that is
+	 * what "actual QoS" means, and rmw reports it to rclcpp verbatim.
+	 * Leaving it 0 makes rclcpp reject KEEP_LAST(0) endpoints. */
+	info.ring_depth = t->entry_cap;
 	mutex_unlock(&g_topics_lock);
+
+	/* Register this publisher against its fd (see struct rose_pub). */
+	mutex_lock(&t->lock);
+	{
+		int slot = -1, first_free = -1;
+
+		for (i = 0; i < ROSE_MAX_SUBS; i++) {
+			if (t->pubs[i].valid && t->pubs[i].owner == f) {
+				slot = i;
+				break;
+			}
+			if (!t->pubs[i].valid && first_free < 0)
+				first_free = i;
+		}
+		if (slot < 0 && first_free >= 0) {
+			slot = first_free;
+			t->pubs[slot].valid = true;
+			t->pubs[slot].owner = f;
+			t->pubs[slot].refs  = 0;
+		}
+		if (slot >= 0) {
+			t->pubs[slot].refs++;
+			t->pub_count++;
+		}
+	}
+	mutex_unlock(&t->lock);
 
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
@@ -444,8 +485,9 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 	t->sub_count++;
 	mutex_unlock(&t->lock);
 
-	info.topic_id = t->id;
-	info.sub_id   = sub_slot;
+	info.topic_id   = t->id;
+	info.sub_id     = sub_slot;
+	info.ring_depth = t->entry_cap;   /* see rose_create_topic */
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
 
@@ -989,6 +1031,33 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 }
  
 
+/* TOPIC_COUNTS: cheap per-topic endpoint counts. Called from the publish path
+ * (rclcpp asks every publish), so it touches one topic and copies 16 bytes. */
+static int rose_topic_counts(struct file *f, struct rose_topic_counts __user *uarg)
+{
+	struct rose_topic_counts c;
+	struct rose_topic *t;
+
+	(void)f;
+	if (copy_from_user(&c, uarg, sizeof(c)))
+		return -EFAULT;
+	if (c.topic_id >= MAX_TOPICS)
+		return -EINVAL;
+
+	t = &g_topics[c.topic_id];
+	if (!t->valid)
+		return -ENODEV;
+
+	mutex_lock(&t->lock);
+	c.publisher_count  = (__u32)max(t->pub_count, 0);
+	c.subscriber_count = (__u32)max(t->sub_count, 0);
+	mutex_unlock(&t->lock);
+
+	if (copy_to_user(uarg, &c, sizeof(c)))
+		return -EFAULT;
+	return 0;
+}
+
 /* MAP_NODE: tell userspace where a node's arena will map (its fixed band) and
  * how big it is. Userspace then mmaps /dev/rose with vm_pgoff = node_id. */
 static int rose_map_node(struct file *f, struct rose_p2_map_node __user *uarg)
@@ -1068,6 +1137,17 @@ static void rose_release_owner(struct file *f)
 				t->sub_count--;
 			}
 		}
+		/* and this fd's publishers */
+		for (s = 0; s < ROSE_MAX_SUBS; s++) {
+			if (t->pubs[s].valid && t->pubs[s].owner == f) {
+				t->pub_count -= (int)t->pubs[s].refs;
+				if (t->pub_count < 0)
+					t->pub_count = 0;
+				t->pubs[s].valid = false;
+				t->pubs[s].owner = NULL;
+				t->pubs[s].refs  = 0;
+			}
+		}
 		mutex_unlock(&t->lock);
 	}
 
@@ -1099,6 +1179,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_UNSUBSCRIBE:    return rose_unsubscribe(f, uarg);
 	case ROSE_ALLOC_SLOT_P2:  return rose_alloc_slot(f, uarg);
 	case ROSE_FREE_SLOT:      return rose_free_slot(f, uarg);
+	case ROSE_TOPIC_COUNTS:   return rose_topic_counts(f, uarg);
 	case ROSE_PUBLISH_P2:     return rose_publish(f, uarg);
 	case ROSE_TAKE_P2:        return rose_take(f, uarg);
 	case ROSE_RETURN_SLOT_P2: return rose_return_slot(f, uarg);

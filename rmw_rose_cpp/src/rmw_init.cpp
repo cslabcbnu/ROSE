@@ -10,10 +10,12 @@
 #include "rmw/init.h"
 #include "rmw/init_options.h"
 #include "rmw/rmw.h"
-
+#include "rmw/discovery_options.h"
+#include "rmw_rose_cpp/rose_bridge.hpp"
 #include "rmw_rose_cpp/identifier.hpp"
 #include "rmw_rose_cpp/rose_context.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
+
 
 extern "C"
 {
@@ -97,10 +99,16 @@ rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     return RMW_RET_BAD_ALLOC;
   }
 
-  impl->rose_fd = open("/dev/rose", O_RDWR | O_CLOEXEC);
+    impl->rose_fd = open("/dev/rose", O_RDWR | O_CLOEXEC);
+  if (impl->rose_fd < 0) {
+    delete impl;
+    RMW_SET_ERROR_MSG("failed to open /dev/rose - is rose_core.ko loaded?");
+    return RMW_RET_ERROR;
+  }
 
-  // ── fallback rmw (fastrtps) context, initialized alongside ours ──
+  // ── fallback rmw (fastrtps) context ──
   auto & dlg = rose_delegate();
+
   if (!dlg.load()) {
     close(impl->rose_fd);
     delete impl;
@@ -116,6 +124,22 @@ rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
   if (options->enclave) {
     impl->fts_options.enclave = rcutils_strdup(options->enclave, options->allocator);
   }
+  // Propagate discovery configuration (ROS_AUTOMATIC_DISCOVERY_RANGE /
+  // ROS_STATIC_PEERS) to the delegate. Without this the delegate
+  // participants discover in a different mode than every other process on
+  // the machine and silently match nobody outside this process tree.
+  if (rmw_discovery_options_fini(&impl->fts_options.discovery_options) != RMW_RET_OK ||
+      rmw_discovery_options_copy(
+        &options->discovery_options,
+        &impl->fts_options.allocator,
+        &impl->fts_options.discovery_options) != RMW_RET_OK)
+  {
+    dlg.init_options_fini(&impl->fts_options);
+    close(impl->rose_fd);
+    delete impl;
+    RMW_SET_ERROR_MSG("rose delegate: failed to copy discovery options");
+    return RMW_RET_ERROR;
+  }
   impl->fts_context = rmw_get_zero_initialized_context();
   if (dlg.init(&impl->fts_options, &impl->fts_context) != RMW_RET_OK) {
     dlg.init_options_fini(&impl->fts_options);
@@ -125,13 +149,20 @@ rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     return RMW_RET_ERROR;
   }
 
-  if (impl->rose_fd < 0) {
+  context->impl = reinterpret_cast<rmw_context_impl_t *>(impl);
+
+  impl->bridge_guard = rose_delegate().create_guard_condition(&impl->fts_context);
+  if (!impl->bridge_guard) {
+    rose_delegate().shutdown(&impl->fts_context);
+    rose_delegate().context_fini(&impl->fts_context);
+    rose_delegate().init_options_fini(&impl->fts_options);
+    close(impl->rose_fd);
     delete impl;
-    RMW_SET_ERROR_MSG("failed to open /dev/rose - is rose_core.ko loaded?");
+    context->impl = nullptr;
+    RMW_SET_ERROR_MSG("failed to create bridge guard condition");
     return RMW_RET_ERROR;
   }
 
-  context->impl = reinterpret_cast<rmw_context_impl_t *>(impl);
   return RMW_RET_OK;
 }
 
@@ -145,9 +176,17 @@ rmw_shutdown(rmw_context_t * context)
   }
   auto impl = reinterpret_cast<RoseContextImpl *>(context->impl);
   if (impl) {
-    rose_delegate().shutdown(&impl->fts_context);   // ← 추가: fastrtps도 shutdown
+    // Stop the bridge thread FIRST: once joined, it can no longer touch
+    // bridge_guard, so the destroy below is safe from a UAF.
+    rose_bridge_shutdown();
+
+    if (impl->bridge_guard) {
+      rose_delegate().destroy_guard_condition(impl->bridge_guard);
+      impl->bridge_guard = nullptr;
+    }
+    rose_delegate().shutdown(&impl->fts_context);
     if (impl->rose_fd >= 0) {
-      close(impl->rose_fd);   // fd close triggers kernel-side cleanup
+      close(impl->rose_fd);
       impl->rose_fd = -1;
     }
   }

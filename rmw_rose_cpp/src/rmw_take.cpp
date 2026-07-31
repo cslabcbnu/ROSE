@@ -17,6 +17,11 @@
 #include "rmw_rose_cpp/rose_ioctl.h"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 
+/* Provided by librose_heaphook.so when preloaded; weak so rmw runs without it
+ * (no hook means no arena routing to suspend in the first place). */
+extern "C" void rose_heaphook_route_suspend(void) __attribute__((weak));
+extern "C" void rose_heaphook_route_resume(void) __attribute__((weak));
+
 namespace
 {
 
@@ -118,11 +123,23 @@ rmw_ret_t take_impl(
   // arena-referenced payloads copied out of the source arena (the
   // subscriber-side single copy). Referenced bands are mapped on demand by
   // the callback.
+  // The rebuilt message is application-owned: rclcpp destroys it and it is
+  // never published, so its buffers gain nothing from living at a shared
+  // vaddr. Keep them out of the arena — otherwise every received pointcloud
+  // costs an ALLOC/FREE round trip for a 3 MB buffer nobody shares, and
+  // burns ring space the publisher needs. Reads from the source arena are
+  // unaffected; only this thread's allocations are diverted.
   EnsureState st{info->ctx, info->node_id};
+  if (rose_heaphook_route_suspend) {
+    rose_heaphook_route_suspend();
+  }
   const bool ok = rose::restore_message(
     info->members,
     reinterpret_cast<const uint8_t *>((uintptr_t)tm.vaddr),
     tm.msg_size, ros_message, ensure_ref_mapped, &st);
+  if (rose_heaphook_route_resume) {
+    rose_heaphook_route_resume();
+  }
 
   // Always release the taken slot, success or not; the copy above is the
   // lifetime boundary for this subscriber.
@@ -143,6 +160,131 @@ rmw_ret_t take_impl(
     memcpy(message_info->publisher_gid.data, &info->topic.topic_id, sizeof(int));
   }
 
+  *taken = true;
+  return RMW_RET_OK;
+}
+
+/*
+ * Loaned take: hand the reader a pointer straight into the publisher's arena.
+ *
+ * The publisher appended a loanable object image to the slot — a real C++
+ * object whose containers point at arena addresses, which mean the same thing
+ * in this process because node arenas map at fixed bands. So there is nothing
+ * to rebuild and nothing to copy: 3 MB of PointCloud2 is delivered as one
+ * pointer. rclcpp wraps it in a shared_ptr with a no-op deleter and calls
+ * rmw_return_loaned_message_from_subscription when the callback is done.
+ *
+ * Unlike the owned path, the slot is NOT returned here. It stays pinned until
+ * the loan comes back, which is what stops the publisher's ring from lapping
+ * memory the reader is still looking at.
+ *
+ * If the publisher emitted no loanable image (a type that cannot be
+ * represented as one), fall back to building an owned message and loaning
+ * that. Same cost as the owned path, no data lost — the loan just happens to
+ * be rmw's own memory, which return_loaned then destroys.
+ */
+rmw_ret_t take_loaned_impl(
+  RoseSubscriptionInfo * info, void ** loaned_message, bool * taken,
+  rmw_message_info_t * message_info)
+{
+  *taken = false;
+  *loaned_message = nullptr;
+
+  if (!info || !info->ctx) {
+    RMW_SET_ERROR_MSG("subscription not initialized");
+    return RMW_RET_ERROR;
+  }
+  const int fd = info->ctx->rose_fd;
+
+  uint64_t drain;
+  while (read(info->eventfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+
+  struct rose_p2_take tm;
+  memset(&tm, 0, sizeof(tm));
+  tm.topic_id = (uint32_t)info->topic.topic_id;
+  tm.sub_id   = (uint32_t)info->sub_id;
+
+  if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0 || !tm.taken) {
+    return RMW_RET_OK;   // nothing available
+  }
+
+  auto return_slot = [&]() {
+      struct rose_p2_return rt;
+      memset(&rt, 0, sizeof(rt));
+      rt.src_node_id = tm.src_node_id;
+      rt.slot_id = tm.slot_id;
+      ioctl(fd, ROSE_RETURN_SLOT_P2, &rt);
+    };
+
+  if (!ensure_node_mapped(info->ctx, tm.src_node_id, info->node_id)) {
+    return_slot();
+    RMW_SET_ERROR_MSG("failed to map source node arena");
+    return RMW_RET_ERROR;
+  }
+
+  const auto * seg = reinterpret_cast<const uint8_t *>((uintptr_t)tm.vaddr);
+  EnsureState st{info->ctx, info->node_id};
+  void * result = nullptr;
+  void * owned = nullptr;
+
+  const uint32_t loan_off = rose::loanable_offset(seg);
+  if (loan_off != 0 && loan_off < tm.msg_size) {
+    // Zero-copy path. Every arena band the image points into must be readable
+    // before the reader dereferences it.
+    if (!rose::map_image_refs(info->members, seg, ensure_ref_mapped, &st)) {
+      return_slot();
+      RMW_SET_ERROR_MSG("failed to map a referenced node arena");
+      return RMW_RET_ERROR;
+    }
+    result = const_cast<uint8_t *>(seg) + loan_off;
+  } else {
+    // Fallback: build an owned message and loan it. Keep its buffers out of
+    // the arena for the same reason the owned take path does.
+    if (!info->members->init_function) {
+      return_slot();
+      RMW_SET_ERROR_MSG("type support has no init_function for a loan fallback");
+      return RMW_RET_ERROR;
+    }
+    owned = malloc(info->members->size_of_);
+    if (!owned) {
+      return_slot();
+      return RMW_RET_BAD_ALLOC;
+    }
+    if (rose_heaphook_route_suspend) {
+      rose_heaphook_route_suspend();
+    }
+    info->members->init_function(
+      owned, rosidl_runtime_cpp::MessageInitialization::ALL);
+    const bool ok = rose::restore_message(
+      info->members, seg, tm.msg_size, owned, ensure_ref_mapped, &st);
+    if (rose_heaphook_route_resume) {
+      rose_heaphook_route_resume();
+    }
+    if (!ok) {
+      if (info->members->fini_function) {
+        info->members->fini_function(owned);
+      }
+      free(owned);
+      return_slot();
+      RMW_SET_ERROR_MSG("restore_message failed building a loan fallback");
+      return RMW_RET_ERROR;
+    }
+    result = owned;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(info->loans_mutex);
+    info->loans[result] =
+      RoseSubscriptionInfo::Loan{tm.src_node_id, tm.slot_id, owned};
+  }
+
+  if (message_info) {
+    memset(message_info, 0, sizeof(*message_info));
+    message_info->publisher_gid.implementation_identifier = rose_identifier;
+    memcpy(message_info->publisher_gid.data, &info->topic.topic_id, sizeof(int));
+  }
+
+  *loaned_message = result;
   *taken = true;
   return RMW_RET_OK;
 }
@@ -195,6 +337,90 @@ rmw_take_with_info(
   }
   auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
   return take_impl(info, ros_message, taken, message_info);
+}
+
+rmw_ret_t
+rmw_take_loaned_message(
+  const rmw_subscription_t * subscription,
+  void ** loaned_message,
+  bool * taken,
+  rmw_subscription_allocation_t * allocation)
+{
+  return rmw_take_loaned_message_with_info(
+    subscription, loaned_message, taken, nullptr, allocation);
+}
+
+rmw_ret_t
+rmw_take_loaned_message_with_info(
+  const rmw_subscription_t * subscription,
+  void ** loaned_message,
+  bool * taken,
+  rmw_message_info_t * message_info,
+  rmw_subscription_allocation_t * allocation)
+{
+  (void)allocation;
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().take_loaned_message_with_info(
+      subscription, loaned_message, taken, message_info, allocation);
+  }
+  if (subscription->implementation_identifier != rose_identifier) {
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+  }
+  auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
+  return take_loaned_impl(info, loaned_message, taken, message_info);
+}
+
+rmw_ret_t
+rmw_return_loaned_message_from_subscription(
+  const rmw_subscription_t * subscription,
+  void * loaned_message)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  if (subscription->implementation_identifier == rose_delegate().identifier) {
+    return rose_delegate().return_loaned_message_from_subscription(
+      subscription, loaned_message);
+  }
+  if (subscription->implementation_identifier != rose_identifier) {
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION;
+  }
+  auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
+  if (!info || !info->ctx) {
+    RMW_SET_ERROR_MSG("subscription not initialized");
+    return RMW_RET_ERROR;
+  }
+
+  RoseSubscriptionInfo::Loan loan;
+  {
+    std::lock_guard<std::mutex> lock(info->loans_mutex);
+    auto it = info->loans.find(loaned_message);
+    if (it == info->loans.end()) {
+      RMW_SET_ERROR_MSG("pointer was not loaned by this subscription");
+      return RMW_RET_INVALID_ARGUMENT;
+    }
+    loan = it->second;
+    info->loans.erase(it);
+  }
+
+  // Destroy the fallback copy, if that is what we loaned. The zero-copy image
+  // is raw arena bytes: no constructor ran on it, so none may be undone.
+  if (loan.owned) {
+    if (info->members->fini_function) {
+      info->members->fini_function(loan.owned);
+    }
+    free(loan.owned);
+  }
+
+  // Unpin the slot: the reader is done, so the publisher's ring may reuse it.
+  struct rose_p2_return rt;
+  memset(&rt, 0, sizeof(rt));
+  rt.src_node_id = loan.src_node_id;
+  rt.slot_id = loan.slot_id;
+  ioctl(info->ctx->rose_fd, ROSE_RETURN_SLOT_P2, &rt);
+  return RMW_RET_OK;
 }
 
 }  // extern "C"

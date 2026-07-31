@@ -1,18 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
+//
+// Hybrid wait (bridge architecture). A single fastrtps wait set does all the
+// blocking. ROSE subscription readiness reaches it through per-sub delegate
+// guard conditions driven by the process bridge thread (see rose_bridge.*):
+//
+//   - pull ROSE subs out of the subscriptions array (fastrtps must not see a
+//     RoseSubscriptionInfo where it expects its own sub).
+//   - append each ROSE sub's bridge guard condition to the guard_conditions
+//     array, so the ONE delegate wait blocks on them too.
+//   - after the delegate wait returns, mark a ROSE sub ready iff its eventfd
+//     is readable (non-destructive poll; rmw_take drains it).
+//   - restore both arrays to the caller's original shape/identity.
+//
+// No poll loop, no repeated delegate waits — the wait set is used exactly once
+// per rmw_wait, honoring the fastrtps contract.
+
+#include <poll.h>
 #include <unistd.h>
 
 #include <cstdint>
-#include <new>
 #include <vector>
 
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
-#include "rmw/allocators.h"
 
-#include "rmw_rose_cpp/identifier.hpp"
 #include "rmw_rose_cpp/rose_context.hpp"
+#include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_types.hpp"
 
 extern "C"
@@ -21,44 +34,22 @@ extern "C"
 rmw_wait_set_t *
 rmw_create_wait_set(rmw_context_t * context, size_t max_conditions)
 {
-  (void)max_conditions;
   RMW_CHECK_ARGUMENT_FOR_NULL(context, nullptr);
-
-  auto ws = rmw_wait_set_allocate();
-  if (!ws) {
+  auto ctx = reinterpret_cast<RoseContextImpl *>(context->impl);
+  if (!ctx) {
+    RMW_SET_ERROR_MSG("null context impl");
     return nullptr;
   }
-  auto info = new (std::nothrow) RoseWaitSetInfo();
-  if (!info) {
-    rmw_wait_set_free(ws);
-    return nullptr;
-  }
-  info->ctx = reinterpret_cast<RoseContextImpl *>(context->impl);
-  info->epoll_fd = -1;  // created per-wait; nothing persistent needed
-
-  ws->implementation_identifier = rose_identifier;
-  ws->data = info;
-  return ws;
+  return rose_delegate().create_wait_set(&ctx->fts_context, max_conditions);
 }
 
 rmw_ret_t
 rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(wait_set, RMW_RET_INVALID_ARGUMENT);
-  auto info = static_cast<RoseWaitSetInfo *>(wait_set->data);
-  delete info;
-  rmw_wait_set_free(wait_set);
-  return RMW_RET_OK;
+  return rose_delegate().destroy_wait_set(wait_set);
 }
 
-/*
- * rmw_wait blocks until at least one entity is ready, then nulls out the array
- * entries that are NOT ready (rcl inspects which slots survived). ROSE maps
- * every waitable to an eventfd (subscription wakeup fd, guard condition fd) and
- * polls them with epoll. Subscriptions also need a "data already pending" check
- * so a message committed before the wait is not missed; phase 1 relies on the
- * kernel having signaled the eventfd at COMMIT time, which epoll latches.
- */
 rmw_ret_t
 rmw_wait(
   rmw_subscriptions_t * subscriptions,
@@ -69,102 +60,122 @@ rmw_wait(
   rmw_wait_set_t * wait_set,
   const rmw_time_t * wait_timeout)
 {
-  (void)services;
-  (void)clients;
-  (void)events;
   RMW_CHECK_ARGUMENT_FOR_NULL(wait_set, RMW_RET_INVALID_ARGUMENT);
 
-  int epfd = epoll_create1(EPOLL_CLOEXEC);
-  if (epfd < 0) {
-    RMW_SET_ERROR_MSG("epoll_create1 failed");
-    return RMW_RET_ERROR;
-  }
+  // ── partition subscriptions: pull ROSE subs out by compaction ──
+  struct RoseSlot { size_t orig_idx; RoseSubscriptionInfo * info; };
+  std::vector<RoseSlot> rose_slots;
+  std::vector<size_t> deleg_orig;
+  size_t orig_sub_count = 0;
 
-  // Register subscription eventfds. Encode (kind<<32 | index) in epoll data.
-  auto add_fd = [&](int fd, uint64_t tag) {
-    struct epoll_event ev{};
-    ev.events = EPOLLIN;
-    ev.data.u64 = tag;
-    epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
-  };
-
-  const uint64_t KIND_SUB = 0, KIND_GC = 1;
-
-  if (subscriptions) {
-    for (size_t i = 0; i < subscriptions->subscriber_count; ++i) {
-      auto sub = static_cast<RoseSubscriptionInfo *>(subscriptions->subscribers[i]);
-      if (sub && sub->eventfd >= 0) {
-        add_fd(sub->eventfd, (KIND_SUB << 32) | i);
+  if (subscriptions && subscriptions->subscriber_count) {
+    orig_sub_count = subscriptions->subscriber_count;
+    size_t w = 0;
+    for (size_t i = 0; i < orig_sub_count; ++i) {
+      void * p = subscriptions->subscribers[i];
+      if (p && rose_is_registered_sub(p)) {
+        rose_slots.push_back({i, static_cast<RoseSubscriptionInfo *>(p)});
+      } else {
+        subscriptions->subscribers[w++] = p;
+        deleg_orig.push_back(i);
       }
     }
+    subscriptions->subscriber_count = w;
   }
+
+  // No ROSE subs → pure delegation, arrays untouched.
+  if (rose_slots.empty()) {
+    return rose_delegate().wait(
+      subscriptions, guard_conditions, services, clients, events,
+      wait_set, wait_timeout);
+  }
+
+  // ── swap in an extended guard-condition array: caller's gcs + our bridge
+  // gcs. We do NOT mutate the caller's array; we point the struct at our own
+  // storage for the duration of the delegate wait, then restore. ──
+  void ** saved_gc_arr = nullptr;
+  size_t  saved_gc_count = 0;
+  std::vector<void *> ext_gcs;
+
+  // rmw_guard_conditions_t stores `void ** guard_conditions` + a count. Guard
+  // against a null guard_conditions arg (rclcpp always passes one, but be safe).
+  static rmw_guard_conditions_t local_gcs;
+  rmw_guard_conditions_t * gc_arg = guard_conditions;
+
   if (guard_conditions) {
-    for (size_t i = 0; i < guard_conditions->guard_condition_count; ++i) {
-      auto gc = static_cast<RoseGuardConditionInfo *>(guard_conditions->guard_conditions[i]);
-      if (gc && gc->eventfd >= 0) {
-        add_fd(gc->eventfd, (KIND_GC << 32) | i);
-      }
+    saved_gc_arr = guard_conditions->guard_conditions;
+    saved_gc_count = guard_conditions->guard_condition_count;
+    ext_gcs.reserve(saved_gc_count + rose_slots.size());
+    for (size_t i = 0; i < saved_gc_count; ++i) {
+      ext_gcs.push_back(saved_gc_arr[i]);
     }
+  } else {
+    gc_arg = &local_gcs;
+  }
+  for (auto & rs : rose_slots) {
+    // fastrtps waits on the guard condition's *data* pointer, same convention
+    // as subscribers. bridge_gc is a delegate handle; hand over its data.
+    ext_gcs.push_back(rs.info->bridge_gc->data);
   }
 
-  int timeout_ms = -1;  // block forever
-  if (wait_timeout) {
-    uint64_t ns = (uint64_t)wait_timeout->sec * 1000000000ull + wait_timeout->nsec;
-    timeout_ms = (int)(ns / 1000000ull);
-  }
-
-  std::vector<struct epoll_event> evs(64);
-  int n = epoll_wait(epfd, evs.data(), (int)evs.size(), timeout_ms);
-
-  // Mark readiness.
-  std::vector<bool> sub_ready(subscriptions ? subscriptions->subscriber_count : 0, false);
-  std::vector<bool> gc_ready(guard_conditions ? guard_conditions->guard_condition_count : 0, false);
-
-  for (int e = 0; e < n; ++e) {
-    uint64_t tag = evs[e].data.u64;
-    uint64_t kind = tag >> 32;
-    uint64_t idx = tag & 0xffffffffu;
-    if (kind == KIND_SUB && idx < sub_ready.size()) {
-      sub_ready[idx] = true;
-      // drain guard/eventfd counter is not done for subscriptions: the kernel
-      // take path consumes readiness. A non-blocking eventfd read keeps the
-      // counter from latching stale wakeups across waits.
-    } else if (kind == KIND_GC && idx < gc_ready.size()) {
-      gc_ready[idx] = true;
-      auto gc = static_cast<RoseGuardConditionInfo *>(
-        guard_conditions->guard_conditions[idx]);
-      uint64_t drain;
-      if (gc && gc->eventfd >= 0) {
-        while (read(gc->eventfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
-      }
-    }
-  }
-
-  close(epfd);
-
-  // Null out entries that are not ready.
-  if (subscriptions) {
-    for (size_t i = 0; i < subscriptions->subscriber_count; ++i) {
-      if (!sub_ready[i]) {
-        subscriptions->subscribers[i] = nullptr;
-      }
-    }
-  }
   if (guard_conditions) {
-    for (size_t i = 0; i < guard_conditions->guard_condition_count; ++i) {
-      if (!gc_ready[i]) {
-        guard_conditions->guard_conditions[i] = nullptr;
-      }
+    guard_conditions->guard_conditions = ext_gcs.data();
+    guard_conditions->guard_condition_count = ext_gcs.size();
+  } else {
+    local_gcs.guard_conditions = ext_gcs.data();
+    local_gcs.guard_condition_count = ext_gcs.size();
+  }
+
+  // ── the single delegate wait ──
+  rmw_ret_t dret = rose_delegate().wait(
+    subscriptions, gc_arg, services, clients, events, wait_set, wait_timeout);
+
+  // ── restore guard_conditions to the caller's array/identity ──
+  if (guard_conditions) {
+    // The delegate wait nulled not-ready gcs in ext_gcs[0..saved_gc_count);
+    // propagate that readiness back onto the caller's original array, then
+    // restore the pointer/count.
+    for (size_t i = 0; i < saved_gc_count; ++i) {
+      saved_gc_arr[i] = ext_gcs[i];
+    }
+    guard_conditions->guard_conditions = saved_gc_arr;
+    guard_conditions->guard_condition_count = saved_gc_count;
+  }
+
+  // ── determine ROSE readiness by non-destructive eventfd poll ──
+  bool any_rose = false;
+  std::vector<bool> ready(rose_slots.size(), false);
+  for (size_t k = 0; k < rose_slots.size(); ++k) {
+    struct pollfd pfd{rose_slots[k].info->eventfd, POLLIN, 0};
+    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+      ready[k] = true;
+      any_rose = true;
     }
   }
 
-  if (n == 0) {
-    return RMW_RET_TIMEOUT;
+  // ── restore subscriptions to original shape; set ROSE slots by readiness ──
+  if (subscriptions && orig_sub_count) {
+    std::vector<void *> dres(deleg_orig.size());
+    for (size_t k = 0; k < deleg_orig.size(); ++k) {
+      dres[k] = subscriptions->subscribers[k];
+    }
+    for (size_t i = 0; i < orig_sub_count; ++i) {
+      subscriptions->subscribers[i] = nullptr;
+    }
+    for (size_t k = 0; k < deleg_orig.size(); ++k) {
+      subscriptions->subscribers[deleg_orig[k]] = dres[k];
+    }
+    for (size_t k = 0; k < rose_slots.size(); ++k) {
+      subscriptions->subscribers[rose_slots[k].orig_idx] =
+        ready[k] ? static_cast<void *>(rose_slots[k].info) : nullptr;
+    }
+    subscriptions->subscriber_count = orig_sub_count;
   }
-  if (n < 0) {
-    return RMW_RET_ERROR;
+
+  if (dret != RMW_RET_OK && dret != RMW_RET_TIMEOUT) {
+    return dret;
   }
-  return RMW_RET_OK;
+  return (any_rose || dret == RMW_RET_OK) ? RMW_RET_OK : RMW_RET_TIMEOUT;
 }
 
 }  // extern "C"

@@ -121,6 +121,7 @@ estimate_seg_size(const MessageMembers * members)
 enum : uint32_t {
   VAR_INLINE    = 0,
   VAR_ARENA_REF = 1,
+  VAR_MSGSEQ    = 2,  // a message-sequence member; the blob is in the slot
 };
 
 /*
@@ -176,6 +177,79 @@ bool restore_message(
   const uint8_t * seg_base,
   uint64_t msg_size,
   void * ros_message_out,
+  EnsureMappedFn ensure_mapped,
+  void * ensure_user);
+
+/* ─────────────────────────────────────────────────────────────
+ * Loanable object image (subscriber-side zero-copy)
+ *
+ * The flattened image above is a wire format: the subscriber must rebuild a
+ * C++ object from it, and rebuilding a 3 MB PointCloud2 costs a 3 MB copy.
+ * rmw's loaned-message API exists to avoid exactly that — rclcpp hands the
+ * callback a shared_ptr straight onto middleware memory with a no-op deleter —
+ * but it requires the middleware to expose a GENUINE C++ object, not a wire
+ * image: every std::vector / std::string inside it must already point at
+ * addresses valid in the reading process.
+ *
+ * ROSE can satisfy that because node arenas map at fixed per-node bands, so an
+ * address in an arena means the same thing in every process. The loanable image
+ * is a second, optional region of the same slot holding a struct image whose
+ * container internals point either
+ *
+ *   - into a node arena (the payload the allocation hook already put there —
+ *     this is the 3 MB, and it is never copied), or
+ *   - into the loanable region itself, for payloads that were NOT arena
+ *     resident (small vectors, message-sequence element arrays). The region
+ *     lives in the arena too, so those pointers are equally shared-valid.
+ *
+ * The image is READ-ONLY and never destroyed by the reader: it is raw bytes,
+ * no constructor ran and no destructor may. rclcpp's loaned path honours this
+ * (no-op deleter + explicit return), which is why the loan must be returned
+ * before the publisher's ring can lap the slot.
+ *
+ * Writing container internals directly is the same three-pointer vector view
+ * the flatten path already relies on (see the ABI note in the .cpp). Strings
+ * need it only when longer than the SSO buffer AND not arena-resident; short
+ * strings live inside the struct image and are already valid. Types that would
+ * need an unsupported layout make measure return 0, and the caller then simply
+ * omits the region — take_loaned falls back to an rmw-owned copy, so there is
+ * no correctness cliff, only a lost optimization.
+ * ───────────────────────────────────────────────────────────── */
+
+/*
+ * Bytes needed for the loanable image of `ros_message` (struct image plus
+ * in-region copies of non-arena payloads). Returns 0 if the type cannot be
+ * represented as a loanable object.
+ */
+uint64_t measure_loanable_size(
+  const MessageMembers * members,
+  const void * ros_message);
+
+/*
+ * Build the loanable image at `img_base`, which MUST be an absolute arena
+ * vaddr (pointers written into the image point at it). Returns bytes written,
+ * or 0 on unsupported member / capacity overflow.
+ */
+uint64_t build_loanable(
+  const MessageMembers * members,
+  const void * ros_message,
+  uint8_t * img_base,
+  uint64_t capacity);
+
+/* Record / read where the loanable image sits inside a slot. 0 means the
+ * publisher emitted none and the subscriber must fall back to a copy. */
+void set_loanable_offset(uint8_t * seg_base, uint32_t offset);
+uint32_t loanable_offset(const uint8_t * seg_base);
+
+/*
+ * Make every node arena the flattened image references readable in this
+ * process. The loanable image's outward pointers are exactly these arena
+ * vaddrs plus offsets into the slot itself, so once this succeeds the loanable
+ * object is safe to dereference. Returns false if any band cannot be mapped.
+ */
+bool map_image_refs(
+  const MessageMembers * members,
+  const uint8_t * seg_base,
   EnsureMappedFn ensure_mapped,
   void * ensure_user);
 

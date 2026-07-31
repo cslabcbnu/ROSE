@@ -4,7 +4,7 @@
 #include "rmw_rose_cpp/identifier.hpp"
 
 const char * const rose_identifier = "rmw_rose_cpp";
-const char * const rose_serialization_format = "rose";
+const char * const rose_serialization_format = "cdr";  // delegate (fastrtps) speaks CDR
 
 extern "C"
 {

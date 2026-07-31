@@ -302,8 +302,20 @@ struct rose_graph_topics {
  */
 #define ROSE_SYSTEM_BASE     0x500000000000ULL
 #define ROSE_NODE_STRIDE     0x100000000ULL          /* 4 GB per node */
+#define ROSE_MAX_NODES       256                     /* bands the region covers */
 #define ROSE_NODE_BASE_VADDR(id) \
 	(ROSE_SYSTEM_BASE + (__u64)(id) * ROSE_NODE_STRIDE)
+
+/* The whole reserved region. Part of the contract, not an implementation
+ * detail: the heap hook uses it to decide whether a pointer is kernel-owned
+ * arena memory (and therefore which node owns it) rather than libc's. A
+ * process hosting several nodes — every rclcpp component container does —
+ * holds live pointers in several bands at once, so "is this mine" can never
+ * be a single-band test. */
+#define ROSE_SYSTEM_END \
+	(ROSE_SYSTEM_BASE + (__u64)ROSE_MAX_NODES * ROSE_NODE_STRIDE)
+#define ROSE_NODE_ID_OF_VADDR(p) \
+	((__u32)((((__u64)(p)) - ROSE_SYSTEM_BASE) / ROSE_NODE_STRIDE))
 
 /* Node arena internal layout (VMA-relative offsets). */
 #define ROSE_P2_META_OFF     0x0                      /* [0 .. 4KB) header */
@@ -313,8 +325,21 @@ struct rose_graph_topics {
 
 /* Size threshold (design 5.3): only allocations larger than this are routed to
  * the node arena; smaller ones fall through to libc malloc. Kept here so the
- * kernel and the heap hook agree. */
-#define ROSE_P2_SIZE_THRESHOLD  1024
+ * kernel and the heap hook agree.
+ *
+ * Sized to admit sensor payloads and nothing else. Arena routing is a
+ * process-global gate, so one ROSE publisher in an rclcpp component container
+ * makes EVERY allocation above this line a syscall — including the TF buffers,
+ * diagnostics, executor internals and the DDS receive path of the delegated
+ * topics, none of which the data plane cares about. Measured under Autoware at
+ * 1 KB: 37k ALLOC + 37k FREE ioctls per 20 s costing 199 ms of kernel time,
+ * versus 3.6 ms for the actual pointcloud publish/take work — 98% pure
+ * overhead, and it lands on the very threads being benchmarked. Autoware's
+ * lidar payloads are 118 KB (side) to 3 MB (top), so 64 KB keeps all of them
+ * arena-resident (zero-copy) while dropping ~98% of the ioctl traffic.
+ * Payloads below the line are copied inline into the message master slot,
+ * which for a few KB is far cheaper than a round trip to the kernel. */
+#define ROSE_P2_SIZE_THRESHOLD  (64 * 1024)
 
 /* ── Phase 2 request structs ──
  * All offsets/addresses are within the calling node's arena unless noted.
@@ -400,6 +425,23 @@ struct rose_p2_map_node {
 	__u64 size;          /* out: mappable size */
 };
 
+/* TOPIC_COUNTS: live endpoint counts for ONE topic.
+ *
+ * rmw_publisher_count_matched_subscriptions is not an introspection nicety —
+ * rclcpp calls it on every publish and skips the inter-process publish entirely
+ * when it does not exceed the intra-process subscriber count. A wrong answer
+ * silently drops the topic off the ROSE data plane whenever publisher and
+ * subscriber share a process (every rclcpp component container). So the count
+ * has to be real, and cheap: ROSE_GET_TOPICS copies the whole ~280KB graph
+ * table, which is not something a publish path can afford.
+ */
+struct rose_topic_counts {
+	__u32 topic_id;          /* in  */
+	__u32 publisher_count;   /* out */
+	__u32 subscriber_count;  /* out */
+	__u32 _pad;
+};
+
 /* ── Phase 2 ioctls (disjoint range, 20+) ── */
 #define ROSE_ALLOC_SLOT_P2   _IOWR(ROSE_MAGIC, 20, struct rose_p2_alloc)
 #define ROSE_FREE_SLOT       _IOW (ROSE_MAGIC, 21, struct rose_p2_free)
@@ -407,5 +449,6 @@ struct rose_p2_map_node {
 #define ROSE_TAKE_P2         _IOWR(ROSE_MAGIC, 23, struct rose_p2_take)
 #define ROSE_RETURN_SLOT_P2  _IOW (ROSE_MAGIC, 24, struct rose_p2_return)
 #define ROSE_MAP_NODE        _IOWR(ROSE_MAGIC, 25, struct rose_p2_map_node)
+#define ROSE_TOPIC_COUNTS    _IOWR(ROSE_MAGIC, 26, struct rose_topic_counts)
 
 #endif /* ROSE_IOCTL_H */

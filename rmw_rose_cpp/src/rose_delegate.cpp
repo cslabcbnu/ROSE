@@ -81,6 +81,22 @@ bool RoseDelegate::load()
   ROSE_DLG_LOAD(publisher_count_matched_subscriptions,
                 "rmw_publisher_count_matched_subscriptions");
   ROSE_DLG_LOAD(publisher_get_actual_qos, "rmw_publisher_get_actual_qos");
+  ROSE_DLG_LOAD(publish_serialized_message, "rmw_publish_serialized_message");
+  ROSE_DLG_LOAD(take_serialized_message,    "rmw_take_serialized_message");
+  ROSE_DLG_LOAD(serialize,                  "rmw_serialize");
+  ROSE_DLG_LOAD(deserialize,                "rmw_deserialize");
+  ROSE_DLG_LOAD(take_serialized_message_with_info,
+                "rmw_take_serialized_message_with_info");
+
+  ROSE_DLG_LOAD(borrow_loaned_message, "rmw_borrow_loaned_message");
+  ROSE_DLG_LOAD(return_loaned_message_from_publisher,
+                "rmw_return_loaned_message_from_publisher");
+  ROSE_DLG_LOAD(publish_loaned_message, "rmw_publish_loaned_message");
+  ROSE_DLG_LOAD(take_loaned_message, "rmw_take_loaned_message");
+  ROSE_DLG_LOAD(take_loaned_message_with_info,
+                "rmw_take_loaned_message_with_info");
+  ROSE_DLG_LOAD(return_loaned_message_from_subscription,
+                "rmw_return_loaned_message_from_subscription");
   return true;
 }
 

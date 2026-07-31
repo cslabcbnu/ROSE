@@ -42,6 +42,7 @@ add_library(rmw_rose_cpp SHARED
 								    # everything else (unsupported in phase 1)
 									  src/rmw_stubs.cpp
 									  src/rose_delegate.cpp
+									  src/rose_bridge.cpp
 									  )
 
 target_include_directories(rmw_rose_cpp PUBLIC

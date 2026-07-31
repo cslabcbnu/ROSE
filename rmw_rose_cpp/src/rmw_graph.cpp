@@ -10,6 +10,7 @@
 #include "rmw/error_handling.h"
 #include "rmw/names_and_types.h"
 #include "rmw/rmw.h"
+#include "rmw/get_topic_names_and_types.h"
 
 #include "rmw_rose_cpp/identifier.hpp"
 #include "rmw_rose_cpp/rose_context.hpp"

@@ -14,6 +14,9 @@
 #include "rmw/init.h"
 #include "rmw/event.h"
 
+#include <unordered_set>
+#include <mutex>
+
 // One entry per delegated symbol: member declaration + dlsym loading stay in
 // lockstep via rose_delegate.cpp's ROSE_DLG_LOAD list.
 struct RoseDelegate
@@ -39,6 +42,14 @@ struct RoseDelegate
   decltype(&rmw_create_subscription)  create_subscription = nullptr;
   decltype(&rmw_destroy_subscription) destroy_subscription = nullptr;
   decltype(&rmw_take_with_info)       take_with_info = nullptr;
+  decltype(&rmw_take_serialized_message_with_info)
+    take_serialized_message_with_info = nullptr;
+
+  // serialized pub/sub + (de)serialization — rosbag2 / generic sub 경로
+  decltype(&rmw_publish_serialized_message) publish_serialized_message = nullptr;
+  decltype(&rmw_take_serialized_message)    take_serialized_message = nullptr;
+  decltype(&rmw_serialize)                  serialize = nullptr;
+  decltype(&rmw_deserialize)                deserialize = nullptr;
 
   // guard conditions / wait sets (stage 2: everything waits on fastrtps)
   decltype(&rmw_create_guard_condition)  create_guard_condition = nullptr;
@@ -75,13 +86,42 @@ struct RoseDelegate
     publisher_count_matched_subscriptions = nullptr;
   decltype(&rmw_publisher_get_actual_qos)           publisher_get_actual_qos = nullptr;
 
-  // ...graph/event/serialization entries get appended as stage 2 build
-  // errors reveal what rclcpp actually calls (see build-driven fill-in note)
+// loaned messages — pure delegation (fastrtps SHM loan); ROSE-native
+  // handles keep can_loan=false and never reach these.
+  decltype(&rmw_borrow_loaned_message) borrow_loaned_message = nullptr;
+  decltype(&rmw_return_loaned_message_from_publisher)
+    return_loaned_message_from_publisher = nullptr;
+  decltype(&rmw_publish_loaned_message) publish_loaned_message = nullptr;
+  decltype(&rmw_take_loaned_message) take_loaned_message = nullptr;
+  decltype(&rmw_take_loaned_message_with_info)
+    take_loaned_message_with_info = nullptr;
+  decltype(&rmw_return_loaned_message_from_subscription)
+    return_loaned_message_from_subscription = nullptr;
 
   bool load();          // dlopen + dlsym all of the above; false on any miss
   void unload();
 };
 
 RoseDelegate & rose_delegate();   // process-wide singleton
+
+// Process-wide registry of ROSE-routed subscription info pointers. rmw_wait
+// receives bare data pointers with no identifier; membership here is the only
+// safe way to tell a ROSE sub from a delegate sub WITHOUT dereferencing (a
+// delegate sub's bytes are not a RoseSubscriptionInfo).
+inline std::unordered_set<void *> & rose_sub_registry()
+{
+  static std::unordered_set<void *> s;
+  return s;
+}
+inline std::mutex & rose_sub_registry_mutex()
+{
+  static std::mutex m;
+  return m;
+}
+inline bool rose_is_registered_sub(void * p)
+{
+  std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
+  return rose_sub_registry().count(p) != 0;
+}
 
 #endif  // RMW_ROSE_CPP__ROSE_DELEGATE_HPP_

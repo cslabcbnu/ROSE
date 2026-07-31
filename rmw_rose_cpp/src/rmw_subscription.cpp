@@ -18,6 +18,7 @@
 #include "rmw_rose_cpp/rose_ioctl.h"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_routing.hpp"
+#include "rmw_rose_cpp/rose_bridge.hpp"
 
 /*
  * Messages are read out of the PUBLISHING node's arena, whose identity is only
@@ -44,8 +45,6 @@ rmw_create_subscription(
   RMW_CHECK_ARGUMENT_FOR_NULL(qos_policies, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription_options, nullptr);
 
-  // Routing decision, made once at creation: non-ROSE topics live entirely
-  // on the delegate (handle carries its identifier; all later calls branch).
   if (!rose_routes_topic(topic_name)) {
     auto ni = static_cast<RoseNodeInfo *>(node->data);
     if (!ni || !ni->fts_node) {
@@ -74,7 +73,7 @@ rmw_create_subscription(
   struct rose_topic_info ti;
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
-  ti.type_name[0] = '\0';   // graph/debug only; see rmw_publisher.cpp
+  ti.type_name[0] = '\0';
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
   ti.seg_size = rose::estimate_seg_size(members);
@@ -99,8 +98,16 @@ rmw_create_subscription(
   info->type_supports = type_support;
   info->members = members;
   info->eventfd = efd;
+
+  info->bridge_gc = rose_delegate().create_guard_condition(&ctx->fts_context);
+  if (!info->bridge_gc) {
+    close(efd);
+    RMW_SET_ERROR_MSG("failed to create bridge guard condition");
+    return nullptr;
+  }
   info->topic.topic_id = ti.topic_id;
   info->topic.ring_depth = ti.ring_depth;
+  info->req_depth = ti.qos.depth;   // already clamped to >= 1 above
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
 
@@ -115,10 +122,38 @@ rmw_create_subscription(
   }
   sub->implementation_identifier = rose_identifier;
   sub->data = info;
+
+  {
+    std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
+    rose_sub_registry().insert(info);
+  }
+  {
+    std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
+    rose_sub_registry().insert(info);
+  }
+
+  if (!rose_bridge_register(efd, info->bridge_gc)) {
+    {
+      std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
+      rose_sub_registry().erase(info);
+    }
+    rose_delegate().destroy_guard_condition(info->bridge_gc);
+    close(efd);
+    delete info;
+    rmw_subscription_free(sub);
+    RMW_SET_ERROR_MSG("failed to register sub with bridge");
+    return nullptr;
+  }
+
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   sub->topic_name = rcutils_strdup(topic_name, alloc);
   sub->options = *subscription_options;
-  sub->can_loan_messages = false;
+  /* Loaned take is the zero-copy receive path: rclcpp's executor branches on
+   * this flag and, when set, uses rcl_take_loaned_message + return instead of
+   * rebuilding a message. Nothing above rmw changes — the interface was always
+   * there, ROSE just implements it now. Types the publisher cannot express as a
+   * loanable image still work: take_loaned falls back to an owned copy. */
+  sub->can_loan_messages = true;
   sub->is_cft_enabled = false;
   return sub;
 }
@@ -145,10 +180,23 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
     if (info->ctx) {
       ioctl(info->ctx->rose_fd, ROSE_UNSUBSCRIBE, &ti);
     }
+    // Tear down the bridge registration BEFORE closing the eventfd, so the
+    // bridge thread can never epoll a closed fd.
+    if (info->eventfd >= 0) {
+      rose_bridge_unregister(info->eventfd);
+    }
+    if (info->bridge_gc) {
+      rose_delegate().destroy_guard_condition(info->bridge_gc);
+      info->bridge_gc = nullptr;
+    }
     if (info->eventfd >= 0) {
       close(info->eventfd);
     }
-    delete info;
+    {
+      std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
+      rose_sub_registry().erase(info);
+    }
+    delete info;      // once
   }
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   if (subscription->topic_name) {
@@ -168,7 +216,21 @@ rmw_subscription_count_matched_publishers(
     return rose_delegate().subscription_count_matched_publishers(
       subscription, publisher_count);
   }
-  *publisher_count = 0;
+  // Real count from the kernel (see rmw_publisher.cpp for why constants hurt).
+  auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
+  if (!info || !info->ctx) {
+    RMW_SET_ERROR_MSG("subscription not initialized");
+    return RMW_RET_ERROR;
+  }
+
+  struct rose_topic_counts c;
+  memset(&c, 0, sizeof(c));
+  c.topic_id = (uint32_t)info->topic.topic_id;
+  if (ioctl(info->ctx->rose_fd, ROSE_TOPIC_COUNTS, &c) < 0) {
+    *publisher_count = 1;
+    return RMW_RET_OK;
+  }
+  *publisher_count = (size_t)c.publisher_count;
   return RMW_RET_OK;
 }
 
@@ -184,7 +246,13 @@ rmw_subscription_get_actual_qos(
   auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
   *qos = rmw_qos_profile_default;
   qos->history = RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-  qos->depth = info ? info->topic.ring_depth : 1;
+  // Never report 0 — see rmw_publisher_get_actual_qos for why it is fatal.
+  qos->depth = info ? (info->topic.ring_depth ? info->topic.ring_depth
+                                              : info->req_depth)
+                    : 1;
+  if (qos->depth == 0) {
+    qos->depth = 1;
+  }
   qos->reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
   qos->durability = RMW_QOS_POLICY_DURABILITY_VOLATILE;
   return RMW_RET_OK;
