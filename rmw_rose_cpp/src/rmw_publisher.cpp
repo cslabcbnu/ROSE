@@ -16,6 +16,7 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_routing.hpp"
 
@@ -64,6 +65,14 @@ rmw_create_publisher(
 
   auto node_info = static_cast<RoseNodeInfo *>(node->data);
   auto ctx = node_info->ctx;
+
+  /* First ROSE-native endpoint in this process: map the arena band now. Node
+   * creation no longer does it, because that committed an arena for every rmw
+   * node whether or not it carried a routed topic. */
+  if (!rose_ensure_endpoint_bands_mapped(ctx, (uint32_t)node_info->node_id)) {
+    RMW_SET_ERROR_MSG("failed to map node arena band");
+    return nullptr;
+  }
 
   const rose::MessageMembers * members = rose::get_members(type_support);
   if (!members) {

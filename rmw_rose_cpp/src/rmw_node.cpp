@@ -48,16 +48,17 @@ rmw_create_node(rmw_context_t * context, const char * name, const char * namespa
     return nullptr;
   }
 
-  /* Map this node's arena at its fixed band. Everything downstream — the heap
-   * hook writing message payloads, the publish path flattening the message
-   * master — dereferences band addresses, so the mapping must exist before
-   * either can run. The kernel does not install it from CREATE_NODE; the
-   * explicit MAP_NODE + mmap sequence here does (see rose_node_map.hpp). */
-  if (!rose_map_node_band(ctx->rose_fd, (uint32_t)kinfo.node_id, nullptr, nullptr)) {
-    ioctl(ctx->rose_fd, ROSE_DESTROY_NODE, (unsigned long)kinfo.node_id);
-    RMW_SET_ERROR_MSG("failed to map node arena band");
-    return nullptr;
-  }
+  /* The arena band is deliberately NOT mapped here.
+   *
+   * Mapping is what makes the kernel commit ROSE_ARENA_SIZE, and this function
+   * runs for every rmw node — including the majority that never carry a
+   * ROSE-routed topic. Autoware reached node id 113 in one run, so mapping here
+   * committed ~29 GB, nearly all of it unusable anyway because the heap hook
+   * pins a single arena band per process.
+   *
+   * rose_ensure_band_mapped() does it at the first ROSE-native publisher or
+   * subscription instead, which is the earliest point the band can actually be
+   * dereferenced. */
 
   /* Turn on allocation routing for this process's large mallocs. If the hook is
    * not preloaded, rose_heaphook_attach is null (weak) and we skip it. */

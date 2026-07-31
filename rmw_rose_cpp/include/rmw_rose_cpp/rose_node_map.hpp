@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
+#include "rmw_rose_cpp/rose_context.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
 
 /*
@@ -77,6 +79,74 @@ rose_map_node_band(int fd, uint32_t node_id, uint64_t * base_out, uint64_t * siz
   }
   if (size_out) {
     *size_out = mn.size;
+  }
+  return true;
+}
+
+/*
+ * Map this node's own band, once, on first need.
+ *
+ * Called from the ROSE-native publisher and subscription creation paths rather
+ * than from rmw_create_node: the kernel commits the arena when the band is
+ * mapped, and most rmw nodes never carry a routed topic, so mapping at node
+ * creation committed hundreds of megabytes per node for nothing.
+ *
+ * Idempotent, and reuses the context's mapped_nodes table so it composes with
+ * the lazy mapping the take path already does for *source* bands. Both may run
+ * concurrently on different threads, hence the mutex.
+ */
+inline bool
+rose_ensure_band_mapped(RoseContextImpl * ctx, uint32_t node_id)
+{
+  if (!ctx) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(ctx->mapped_nodes_mutex);
+  if (ctx->mapped_nodes.count(node_id) != 0) {
+    return true;
+  }
+  uint64_t base = 0;
+  uint64_t size = 0;
+  if (!rose_map_node_band(ctx->rose_fd, node_id, &base, &size)) {
+    return false;
+  }
+  ctx->mapped_nodes[node_id] = RoseMappedNode{base, size};
+  return true;
+}
+
+/* The band the heap hook draws payload allocations from, or -1 without the hook.
+ * Weak so rmw links and runs unpreloaded. */
+extern "C" int rose_heaphook_arena_node(void) __attribute__((weak));
+
+/*
+ * Map every band this endpoint will touch.
+ *
+ * Two bands, not one, and they are usually different:
+ *
+ *   - the node's own band, because rmw_take treats its own node id as already
+ *     mapped and would otherwise read a same-process publisher through an
+ *     unmapped band;
+ *   - the heap hook's pinned band, which is where message payloads and the
+ *     publish master slot actually live. The hook pins the FIRST node created in
+ *     the process, while this endpoint may belong to the tenth — a container
+ *     hosts ~10 nodes.
+ *
+ * Mapping only the node's own band builds and starts cleanly and then moves no
+ * data at all, because the hook hands out pointers into a band nobody mapped.
+ * That was invisible until arenas became lazy, since mapping every node at
+ * creation happened to cover both.
+ */
+inline bool
+rose_ensure_endpoint_bands_mapped(RoseContextImpl * ctx, uint32_t own_node_id)
+{
+  if (!rose_ensure_band_mapped(ctx, own_node_id)) {
+    return false;
+  }
+  if (rose_heaphook_arena_node) {
+    const int hooked = rose_heaphook_arena_node();
+    if (hooked >= 0 && (uint32_t)hooked != own_node_id) {
+      return rose_ensure_band_mapped(ctx, (uint32_t)hooked);
+    }
   }
   return true;
 }

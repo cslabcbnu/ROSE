@@ -16,6 +16,7 @@
 #include "rmw_rose_cpp/rose_types.hpp"
 #include "rmw_rose_cpp/rose_introspection.hpp"
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_routing.hpp"
 #include "rmw_rose_cpp/rose_bridge.hpp"
@@ -57,6 +58,16 @@ rmw_create_subscription(
 
   auto node_info = static_cast<RoseNodeInfo *>(node->data);
   auto ctx = node_info->ctx;
+
+  /* Map our own band on the first ROSE-native endpoint (see
+   * rose_ensure_band_mapped). A subscriber mostly reads *other* nodes' bands,
+   * which the take path maps on demand, but rmw_take treats its own node id as
+   * already mapped — so a same-process publisher would otherwise be read
+   * through an unmapped band. */
+  if (!rose_ensure_endpoint_bands_mapped(ctx, (uint32_t)node_info->node_id)) {
+    RMW_SET_ERROR_MSG("failed to map node arena band");
+    return nullptr;
+  }
 
   const rose::MessageMembers * members = rose::get_members(type_support);
   if (!members) {
