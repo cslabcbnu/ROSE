@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -121,6 +122,26 @@ static void *arena_alloc(size_t size)
 
 	/* absolute vaddr = node base + payload offset */
 	return (void *)(uintptr_t)(node_base_vaddr + a.payload_off);
+}
+
+/* How big is this arena allocation? The kernel recorded the size at alloc time
+ * and resolves the pointer through the same page->slot LUT free() uses. Needed
+ * by realloc(), which otherwise cannot know how many bytes to carry over.
+ * Returns 0 if the pointer is not a live arena allocation of ours. */
+static size_t arena_size(void *ptr)
+{
+	struct rose_p2_slot_info si;
+	uint32_t id = ROSE_NODE_ID_OF_VADDR(ptr);
+
+	if (id >= ROSE_MAX_NODES || !node_owned[id])
+		return 0;
+
+	memset(&si, 0, sizeof(si));
+	si.node_id = id;
+	si.payload_off = (uintptr_t)ptr - ROSE_NODE_BASE_VADDR(id);
+	if (ioctl(rose_fd, ROSE_SLOT_INFO, &si) != 0)
+		return 0;
+	return (size_t)si.size;
 }
 
 /* Return a slot to the kernel. We pass the payload offset; the kernel reverse-
@@ -333,19 +354,42 @@ void *realloc(void *ptr, size_t size)
                         return ptr ? NULL : boot_serve(size, 0);
         }
 
-	/* If the old pointer is in the arena, we cannot grow it in place safely in
-	 * stage 1; allocate anew (arena or libc per size), copy, and free the old
-	 * slot. */
+	/* An arena allocation cannot be grown in place — the page bitmap may have
+	 * handed the following pages to someone else — so allocate anew, copy, and
+	 * release the old slot.
+	 *
+	 * The old size comes from the kernel (ROSE_SLOT_INFO). This used to copy
+	 * nothing at all, on the reasoning that arena buffers are never realloc'd in
+	 * practice because std::vector growth allocates fresh. That reasoning may
+	 * hold for the workloads seen so far, but the failure mode if it does not is
+	 * silent data loss — realloc returning a buffer of uninitialized bytes — and
+	 * that is not an acceptable thing to leave in place.
+	 *
+	 * If the size cannot be established, fail the realloc instead of guessing:
+	 * returning NULL without freeing is realloc's defined failure behaviour, so
+	 * the caller's old pointer stays valid and nothing is corrupted. */
 	if (in_arena(ptr)) {
-		void *np = malloc(size);
-		if (np) {
-			/* we don't know the old size here; copy up to `size` is unsafe.
-			 * Stage 1: arena messages are not realloc'd in practice (vector
-			 * growth allocates fresh). Copy `size` bytes conservatively is
-			 * wrong, so copy nothing beyond what's valid: callers that realloc
-			 * arena memory are out of stage-1 scope. */
+		size_t old_size;
+		void *np;
+
+		if (size == 0) {           /* realloc(p, 0) == free(p) */
 			free(ptr);
+			return NULL;
 		}
+
+		in_hook = 1;
+		old_size = arena_size(ptr);
+		in_hook = 0;
+		if (old_size == 0) {
+			errno = ENOMEM;
+			return NULL;       /* old block untouched, per realloc(3) */
+		}
+
+		np = malloc(size);
+		if (!np)
+			return NULL;       /* old block untouched */
+		memcpy(np, ptr, old_size < size ? old_size : size);
+		free(ptr);
 		return np;
 	}
 

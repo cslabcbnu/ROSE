@@ -500,6 +500,23 @@ struct rose_p2_dmabuf {
 	__u32 flags;         /* reserved, must be 0 */
 };
 
+/* SLOT_INFO: resolve a payload address back to its slot and, crucially, its
+ * size. The page->slot LUT already makes the pointer->slot direction O(1); this
+ * exposes the size the allocator recorded, which the userspace heap hook needs
+ * to implement realloc() correctly. Without it the hook cannot know how many
+ * bytes to carry across a resize, and its only honest options are to fail or to
+ * lose data. */
+struct rose_p2_slot_info {
+	__u32 node_id;       /* in:  node owning the arena (owned by this fd) */
+	__u32 slot_id;       /* out */
+	__u64 payload_off;   /* in:  band-relative offset of the allocation */
+	__u64 size;          /* out: bytes the allocation was made with */
+	__u32 state;         /* out: enum rose_p2_state */
+	__u32 _pad;
+};
+
+#define ROSE_SLOT_INFO       _IOWR(ROSE_MAGIC, 29, struct rose_p2_slot_info)
+
 #define ROSE_EXPORT_DMABUF   _IOWR(ROSE_MAGIC, 27, struct rose_p2_dmabuf)
 #define ROSE_IMPORT_DMABUF   _IOWR(ROSE_MAGIC, 28, struct rose_p2_dmabuf)
 

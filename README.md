@@ -29,7 +29,8 @@ working.
 
 ```
 kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Makefile
-                 test_dmabuf.c — standalone dma-buf export/import check
+                 test_dmabuf.c — dma-buf export/import check
+                 test_multirel.c — publisher/topic relationships beyond 1:1
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
 rmw_rose_cpp/    the rmw implementation (a ROS 2 ament_cmake package)
   include/rmw_rose_cpp/rose_ioctl.h  -> symlink to ../../../kernel/rose_ioctl.h
@@ -115,6 +116,7 @@ Module parameters, all with working defaults:
 | `stale_detect` | N | encode a generation in payload addresses so a stale read faults instead of returning another message's bytes. **Experimental** — it also refuses some legitimate reads. |
 | `retain_broken_total` | — | read-only counter: times a publisher overwrote a message it still owed a late joiner. |
 | `retain_evicted_total` | — | read-only counter: retained messages released to stay within `retain_mb`. |
+| `retain_refused_total` | — | read-only counter: retentions declined because a payload is already retained by too many messages. |
 
 Read the counters at `/sys/module/rose_core/parameters/`. There is no other
 statistics interface yet; behaviour is otherwise observed with `dmesg` and with
@@ -156,6 +158,10 @@ ros2 run rose_tl_test tl_talker --depth=5 --count=8 --rewrite &
 # dma-buf export and import, both directions. Uses udmabuf as a foreign
 # exporter, so no hardware is needed.
 cd kernel && gcc -O2 -I. test_dmabuf.c -o test_dmabuf && sudo ./test_dmabuf
+
+# Publisher/topic relationships beyond 1:1 — one publisher on many topics, many
+# publishers on one topic, and a payload shared by messages on two topics.
+gcc -O2 -I. test_multirel.c -o test_multirel && sudo ./test_multirel
 ```
 
 `run_soak_1mb.sh` and `run_stress_poison.sh` exercise sustained publishing under
@@ -170,6 +176,10 @@ python3 scripts/gen_stubs.py /opt/ros/jazzy/include/rmw rmw_rose_cpp/src/rmw_stu
 
 Load-bearing for anyone running this.
 
+- **Subscriber-side zero-copy is not the default.** The owned take path rebuilds
+  the message, which copies the whole payload; only the loaned path hands back a
+  pointer into the arena. That needs `ROS_DISABLE_LOANED_MESSAGES=0`, and see the
+  next point for when it is safe.
 - **Loaned take assumes the subscriber does not retain the message.** rclcpp
   returns the loan when the callback returns, which is why ROS 2 disables loans by
   default. A node that parks the message for later — Autoware's concatenate node

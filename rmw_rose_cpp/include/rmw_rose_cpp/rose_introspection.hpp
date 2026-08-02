@@ -110,11 +110,26 @@ estimate_seg_size(const MessageMembers * members)
  * empty object, then filled from the VarEntry table, so the subscriber-side
  * destructor only ever frees memory it owns.
  *
- * Supported member set: primitive scalars, fixed-size primitive arrays
- * (inline in the struct image), std::string scalars, and vector-backed
- * sequences of non-bool primitives (bounded or unbounded). Anything else
- * (nested messages, string sequences, wstring, vector<bool>) makes
- * measure/flatten return 0 so publish fails loudly instead of corrupting.
+ * Supported member set: primitive scalars, fixed-size primitive arrays (inline
+ * in the struct image), std::string scalars, vector-backed sequences of
+ * non-bool primitives (bounded or unbounded), nested messages, fixed-size
+ * arrays of nested messages, and vector-backed sequences of nested messages
+ * (VAR_MSGSEQ, self-similar blob, nesting up to kMaxDepth).
+ *
+ * Still unsupported, and each for its own reason:
+ *   std::vector<std::string>  no handler matches it — is_plain_string() wants
+ *                             !is_array_ and the sequence handler wants a
+ *                             non-zero primitive element size. Implementable
+ *                             by composing the two existing mechanisms.
+ *   wstring (std::u16string)  no handler matches ROS_TYPE_WSTRING. Same code
+ *                             path as std::string with a 2-byte element.
+ *   std::vector<bool>         the bit-packed specialization: no data(), and an
+ *                             implementation-defined interior. Would need
+ *                             word-level copying and would tie us to another
+ *                             libstdc++ ABI detail.
+ *
+ * Any of them makes measure/flatten return 0, so publish fails loudly instead
+ * of corrupting.
  */
 
 // Kind tags recorded in VarEntry::kind.

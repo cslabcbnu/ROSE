@@ -30,6 +30,7 @@
 /* provided by librose_heaphook.so */
 extern void rose_heaphook_attach(int fd, int node_id);
 extern void rose_heaphook_detach(void);
+extern void rose_heaphook_publish_enable(void);
 
 static int in_band(void *p, int node_id)
 {
@@ -75,7 +76,11 @@ int main(void)
 
 	/* turn the hook on */
 	rose_heaphook_attach(fd, ni.node_id);
-	printf("hook attached\n\n");
+	/* Arena routing is additionally gated on a native publisher existing in
+	 * this process — rmw calls this when one is created. Without it the hook
+	 * is attached but every allocation still goes to libc. */
+	rose_heaphook_publish_enable();
+	printf("hook attached + routing enabled\n\n");
 
 	/* small allocation -> should stay in libc (below threshold) */
 	void *small = malloc(64);
@@ -112,6 +117,48 @@ int main(void)
 	printf("malloc(1MB) #3  -> %p  [%s]\n", r,
 	       in_band(r, ni.node_id) ? "ARENA (ok)" : "libc?!");
 	free(r);
+
+	/* realloc on an arena pointer must preserve the bytes.
+	 *
+	 * This used to allocate a new slot, free the old one, and copy NOTHING —
+	 * a silent loss of the caller's data, on the reasoning that arena buffers
+	 * are never realloc'd in practice. The kernel knows the old size
+	 * (ROSE_SLOT_INFO), so there is no reason to guess. */
+	printf("\n-- realloc on arena memory --\n");
+	{
+		const size_t n0 = 256 * 1024, n1 = 512 * 1024;
+		unsigned char *a = malloc(n0);
+		int ok = 1;
+		size_t i;
+
+		if (!a || !in_band(a, ni.node_id)) {
+			printf("realloc test skipped: %zu B did not land in the arena\n", n0);
+		} else {
+			for (i = 0; i < n0; i++)
+				a[i] = (unsigned char)((i * 31 + 7) & 0xFF);
+
+			unsigned char *b = realloc(a, n1);
+			if (!b) {
+				printf("  [FAIL] realloc returned NULL\n");
+				ok = 0;
+			} else {
+				for (i = 0; i < n0; i++) {
+					if (b[i] != (unsigned char)((i * 31 + 7) & 0xFF)) {
+						printf("  [FAIL] byte %zu lost: got 0x%02X\n",
+						       i, b[i]);
+						ok = 0;
+						break;
+					}
+				}
+				if (ok)
+					printf("  [PASS] all %zu bytes survived the grow to %zu\n",
+					       n0, n1);
+				printf("  new pointer %p [%s]\n", (void *)b,
+				       in_band(b, ni.node_id) ? "ARENA" : "libc");
+				free(b);
+			}
+		}
+	}
 
 	rose_heaphook_detach();
 	printf("\nhook detached. check: sudo dmesg | grep ROSE | tail -20\n");

@@ -111,6 +111,12 @@ MODULE_VERSION("2.1");
 #define ROSE_DMA_IMPORT_OFF    (ROSE_NODE_STRIDE - ROSE_DMA_IMPORT_SIZE)
 #define ROSE_MAX_IMPORTS       16
 
+/* How many published messages may retain the same payload slot at once. Beyond
+ * this the retention is refused rather than mistracked (see
+ * rose_retain_slot_pin); the message still publishes, it just is not held for
+ * late joiners, and retain_refused_total says so. */
+#define ROSE_RETAIN_MAX_MASTERS  8
+
 /* ─────────────────────────────────────────────────────────────
  * Slot lifecycle (design 5.2)
  *   FREE -> BORROWED (alloc) -> COMMITTED (publish) -> ZOMBIE (freed while
@@ -150,12 +156,20 @@ struct rose_slot {
 	 * See rose_page_mkwrite() for why breaking is the honest outcome. */
 	u32   retain_pins;
 	bool  retain_broken;
-	/* Master slot of the snapshot this slot belongs to, valid while pinned. A
-	 * message is a master plus the slots it references, and retention is
+	/* Masters of the snapshots this slot belongs to, valid while pinned.
+	 *
+	 * A message is a master plus the slots it references, and retention is
 	 * all-or-nothing across that set: a rewrite of any one of them destroys the
 	 * snapshot, so the break has to be recorded where the ring entry can see
-	 * it — on the master. */
-	u32   retain_master;
+	 * it — on the master.
+	 *
+	 * A list rather than one master, because the same payload can legitimately
+	 * back several published messages: `pub_a->publish(msg); pub_b->publish(msg)`
+	 * produces two masters referencing one arena buffer. With a single field the
+	 * second pin overwrote the first, so a later rewrite was reported against
+	 * the wrong master and the other snapshot silently kept its pin. */
+	u32   retain_masters[ROSE_RETAIN_MAX_MASTERS];
+	u32   retain_master_cnt;
 
 	/* Outstanding dma-buf exports of this slot. A device may be writing into
 	 * these pages, so reclaim waits for it exactly as it waits for a
@@ -426,6 +440,11 @@ static unsigned int retain_broken_total;
 module_param(retain_broken_total, uint, 0444);
 MODULE_PARM_DESC(retain_broken_total,
 	"times retention was dropped because the publisher rewrote a retained range");
+
+static unsigned int retain_refused_total;
+module_param(retain_refused_total, uint, 0444);
+MODULE_PARM_DESC(retain_refused_total,
+	"retentions refused because a payload is already retained by too many messages");
 
 static unsigned int retain_evicted_total;
 module_param(retain_evicted_total, uint, 0444);
@@ -1206,23 +1225,51 @@ static u32 rose_lut_lookup(struct rose_node *n, u64 payload_off)
 
 static const struct vm_operations_struct rose_vm_ops;
 
-/* Pin one slot against reclaim. Caller holds n->lock. */
-static void rose_retain_slot_pin(struct rose_node *n, u32 sid, u32 master_sid)
+/* Pin one slot against reclaim and record which master's snapshot it belongs to.
+ * Returns false if the slot already serves as many snapshots as it can track —
+ * the caller then abandons retention for this message rather than pinning
+ * memory it cannot correctly invalidate later. Caller holds n->lock. */
+static bool rose_retain_slot_pin(struct rose_node *n, u32 sid, u32 master_sid)
 {
+	struct rose_slot *s;
+	u32 i;
+
 	if (sid >= n->slot_cap)
-		return;
-	n->slots[sid].retain_master = master_sid;
-	if (!n->slots[sid].retain_pins++)
+		return false;
+	s = &n->slots[sid];
+
+	for (i = 0; i < s->retain_master_cnt; i++)
+		if (s->retain_masters[i] == master_sid)
+			goto pin;           /* already tracked for this master */
+
+	if (s->retain_master_cnt >= ROSE_RETAIN_MAX_MASTERS)
+		return false;
+	s->retain_masters[s->retain_master_cnt++] = master_sid;
+
+pin:
+	if (!s->retain_pins++)
 		WRITE_ONCE(n->retain_live, n->retain_live + 1);
+	return true;
 }
 
 /* Release one slot's pin and reclaim it if that was the last hold on it.
  * Caller holds n->lock. */
-static void rose_retain_slot_unpin(struct rose_node *n, u32 sid)
+static void rose_retain_slot_unpin(struct rose_node *n, u32 sid, u32 master_sid)
 {
+	struct rose_slot *s;
+	u32 i;
+
 	if (sid >= n->slot_cap || !n->slots[sid].retain_pins)
 		return;
-	if (!--n->slots[sid].retain_pins && n->retain_live)
+	s = &n->slots[sid];
+
+	for (i = 0; i < s->retain_master_cnt; i++) {
+		if (s->retain_masters[i] != master_sid)
+			continue;
+		s->retain_masters[i] = s->retain_masters[--s->retain_master_cnt];
+		break;
+	}
+	if (!--s->retain_pins && n->retain_live)
 		WRITE_ONCE(n->retain_live, n->retain_live - 1);
 	rose_try_reclaim(n, sid);
 }
@@ -1256,8 +1303,8 @@ static void rose_retain_unpin(struct rose_topic *t, struct rose_pubentry *e)
 		 * pinning only the master would retain a message whose payload had
 		 * already been reclaimed. */
 		for (j = 0; j < ms->ref_cnt; j++)
-			rose_retain_slot_unpin(n, ms->ref_slots[j]);
-		rose_retain_slot_unpin(n, e->slot_id);
+			rose_retain_slot_unpin(n, ms->ref_slots[j], e->slot_id);
+		rose_retain_slot_unpin(n, e->slot_id, e->slot_id);
 	}
 	mutex_unlock(&n->lock);
 }
@@ -1458,6 +1505,7 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	n->slots[sid].ref_cnt     = 0;
 	n->slots[sid].retain_pins = 0;
 	n->slots[sid].retain_broken = false;
+	n->slots[sid].retain_master_cnt = 0;
 	n->slots[sid].dmabuf_pins = 0;
 	n->slots[sid].is_import = false;
 
@@ -1648,24 +1696,44 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	 * withholds the pages from reclaim, which is the whole cost of the
 	 * guarantee when the kernel owns the memory. */
 	if (rose_topic_retains(t)) {
-		rose_retain_slot_pin(n, p.slot_id, p.slot_id);
+		bool pinned_all = rose_retain_slot_pin(n, p.slot_id, p.slot_id);
+
 		retain_r[retain_n].off  = slot->virt_off;
 		retain_r[retain_n].size = slot->size;
 		retain_n++;
 		/* Every slot the message points into is part of the snapshot and
 		 * needs the same pin and the same write protection — the payload a
 		 * late joiner reads lives in those, not in the master. */
-		for (i = 0; i < (int)slot->ref_cnt; i++) {
+		for (i = 0; pinned_all && i < (int)slot->ref_cnt; i++) {
 			struct rose_slot *rs = &n->slots[slot->ref_slots[i]];
 
-			rose_retain_slot_pin(n, slot->ref_slots[i], p.slot_id);
+			if (!rose_retain_slot_pin(n, slot->ref_slots[i], p.slot_id)) {
+				pinned_all = false;
+				break;
+			}
 			retain_r[retain_n].off  = rs->virt_off;
 			retain_r[retain_n].size = rs->size;
 			retain_n++;
 		}
-		e->retained = true;
-		t->retain_count++;
-		t->retain_bytes += p.msg_size;
+
+		if (pinned_all) {
+			e->retained = true;
+			t->retain_count++;
+			t->retain_bytes += p.msg_size;
+		} else {
+			/* All-or-nothing: a half-pinned snapshot would keep memory
+			 * alive that cannot be correctly invalidated later, which is
+			 * worse than not retaining. Undo and publish as volatile. */
+			for (i = 0; i < (int)slot->ref_cnt; i++)
+				rose_retain_slot_unpin(n, slot->ref_slots[i],
+						       p.slot_id);
+			rose_retain_slot_unpin(n, p.slot_id, p.slot_id);
+			retain_n = 0;
+			retain_refused_total++;
+			pr_warn_ratelimited(
+				"ROSE: retention refused, payload retained by too many messages [node=%d slot=%u]\n",
+				n->id, p.slot_id);
+		}
 	}
 
 	t->head++;
@@ -1869,6 +1937,7 @@ static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 		s->owner = NULL;
 		s->ref_cnt = 0;
 		s->retain_broken = false;
+		s->retain_master_cnt = 0;
 	}
 }
 
@@ -1963,6 +2032,7 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 		s->owner = NULL;
 		s->ref_cnt = 0;
 		s->retain_broken = false;
+		s->retain_master_cnt = 0;
 	}
  
 	fr.slot_id = sid;
@@ -2375,6 +2445,7 @@ static int rose_import_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 	n->slots[sid].ref_cnt     = 0;
 	n->slots[sid].retain_pins = 0;
 	n->slots[sid].retain_broken = false;
+	n->slots[sid].retain_master_cnt = 0;
 	n->slots[sid].dmabuf_pins = 0;
 	n->slots[sid].is_import   = true;
 	n->slots[sid].import_idx  = idx;
@@ -2400,6 +2471,44 @@ err:
 		dma_buf_detach(dmabuf, attach);
 	dma_buf_put(dmabuf);
 	return ret;
+}
+
+/* SLOT_INFO: payload address -> {slot_id, size, state}. Read-only lookup so the
+ * heap hook can implement realloc() without guessing how much to copy. */
+static int rose_slot_info(struct file *f, struct rose_p2_slot_info __user *uarg)
+{
+	struct rose_p2_slot_info a;
+	struct rose_node *n;
+	u64 arena_off;
+	u32 sid;
+
+	if (copy_from_user(&a, uarg, sizeof(a)))
+		return -EFAULT;
+
+	n = rose_get_owned_node(f, a.node_id);
+	if (!n)
+		return -ENODEV;
+	if (!n->shm_base || !n->slots)
+		return -ENODEV;
+
+	mutex_lock(&n->lock);
+	if (!rose_virt_to_arena_off(n, a.payload_off, &arena_off)) {
+		mutex_unlock(&n->lock);
+		return -ENOENT;
+	}
+	sid = rose_lut_lookup(n, arena_off);
+	if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
+		mutex_unlock(&n->lock);
+		return -ENOENT;
+	}
+	a.slot_id = sid;
+	a.size    = n->slots[sid].size;
+	a.state   = n->slots[sid].state;
+	mutex_unlock(&n->lock);
+
+	if (copy_to_user(uarg, &a, sizeof(a)))
+		return -EFAULT;
+	return 0;
 }
 
 /* TOPIC_COUNTS: cheap per-topic endpoint counts. Called from the publish path
@@ -2610,12 +2719,28 @@ static vm_fault_t rose_pfn_mkwrite(struct vm_fault *vmf)
 	sid = n->lut[pg];
 	if (sid != ROSE_P2_SLOT_NONE && sid < n->slot_cap &&
 	    n->slots[sid].retain_pins) {
-		u32 m = n->slots[sid].retain_master;
-		struct rose_slot *ms =
-			(m < n->slot_cap) ? &n->slots[m] : &n->slots[sid];
-		u32 j;
+		/* Every snapshot this slot belongs to is destroyed by the write, not
+		 * just one: the same payload can back several published messages.
+		 * Walk a copy of the master list, because unpinning mutates it. */
+		u32 masters[ROSE_RETAIN_MAX_MASTERS];
+		u32 nm = n->slots[sid].retain_master_cnt;
+		u32 k, j;
 
-		if (!ms->retain_broken) {
+		if (nm > ROSE_RETAIN_MAX_MASTERS)
+			nm = ROSE_RETAIN_MAX_MASTERS;
+		memcpy(masters, n->slots[sid].retain_masters,
+		       nm * sizeof(masters[0]));
+
+		for (k = 0; k < nm; k++) {
+			u32 m = masters[k];
+			struct rose_slot *ms;
+
+			if (m >= n->slot_cap)
+				continue;
+			ms = &n->slots[m];
+			if (ms->retain_broken)
+				continue;
+
 			/* Record on the master: that is the slot the topic ring
 			 * entry names, so it is where rose_entry_stale() looks. */
 			WRITE_ONCE(ms->retain_broken, true);
@@ -2625,13 +2750,13 @@ static vm_fault_t rose_pfn_mkwrite(struct vm_fault *vmf)
 				n->id, sid, m, pg, ms->seq,
 				current->comm, task_pid_nr(current));
 
-			/* Drop the whole snapshot's pins in one go, so the
-			 * remaining pages of the same message do not each trap
-			 * again. rose_try_reclaim declines while the publisher
-			 * still owns the slots, which it does — it is mid-write. */
+			/* Drop that snapshot's pins in one go, so the remaining
+			 * pages of the same message do not each trap again.
+			 * rose_try_reclaim declines while the publisher still owns
+			 * the slots, which it does — it is mid-write. */
 			for (j = 0; j < ms->ref_cnt; j++)
-				rose_retain_slot_unpin(n, ms->ref_slots[j]);
-			rose_retain_slot_unpin(n, m);
+				rose_retain_slot_unpin(n, ms->ref_slots[j], m);
+			rose_retain_slot_unpin(n, m, m);
 		}
 	}
 	mutex_unlock(&n->lock);
@@ -2790,6 +2915,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_MAP_NODE:       return rose_map_node(f, uarg);
 	case ROSE_EXPORT_DMABUF:  return rose_export_dmabuf(f, uarg);
 	case ROSE_IMPORT_DMABUF:  return rose_import_dmabuf(f, uarg);
+	case ROSE_SLOT_INFO:      return rose_slot_info(f, uarg);
 	default:
 		break;
 	}
