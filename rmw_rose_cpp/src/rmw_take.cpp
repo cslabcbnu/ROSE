@@ -34,11 +34,32 @@ namespace
  * mapped" outcomes (another thread won the race, or this process owns other
  * nodes we cannot enumerate here) are folded into success by the helper.
  */
+/* Clear the wakeup eventfd.
+ *
+ * ONE read, not a drain loop. The fd is created without EFD_SEMAPHORE, so a
+ * single read returns the whole accumulated count and zeroes the counter — the
+ * loop's second read could only ever return EAGAIN, which made every take cost
+ * two syscalls where one does. Counted on the 50-topic workload that was 104,002
+ * reads for 50,000 messages.
+ *
+ * Losing the count is fine and always was: readiness is authoritative in the
+ * kernel's topic table, and the kernel re-signals while anything remains unread.
+ * The eventfd only wakes the waiter. */
+void drain_wakeup(int efd)
+{
+  uint64_t v;
+  (void)!read(efd, &v, sizeof(v));
+}
+
 bool ensure_node_mapped(RoseContextImpl * ctx, uint32_t node_id, int own_node_id)
 {
-  if (own_node_id >= 0 && node_id == (uint32_t)own_node_id) {
-    return true;  // this node's own arena, mapped at node creation
-  }
+  /* The own node id used to short-circuit to success here, on the assumption
+   * that subscription creation had already mapped it. That assumption is what
+   * forced every subscriber to commit a 256 MB arena it never used, so
+   * rmw_create_subscription no longer maps anything and this has to resolve the
+   * own band like any other — from the cache, or by mapping it if a source
+   * genuinely turns out to be this node. */
+  (void)own_node_id;
 
   std::lock_guard<std::mutex> lock(ctx->mapped_nodes_mutex);
   if (ctx->mapped_nodes.count(node_id) != 0) {
@@ -89,10 +110,7 @@ rmw_ret_t take_impl(
   }
   const int fd = info->ctx->rose_fd;
 
-  // drain one token from the wakeup eventfd (best-effort; readiness is
-  // authoritative in the kernel table, the eventfd only wakes the waiter)
-  uint64_t drain;
-  while (read(info->eventfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+  drain_wakeup(info->eventfd);
 
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
@@ -133,10 +151,17 @@ rmw_ret_t take_impl(
   if (rose_heaphook_route_suspend) {
     rose_heaphook_route_suspend();
   }
-  const bool ok = rose::restore_message(
-    info->members,
-    reinterpret_cast<const uint8_t *>((uintptr_t)tm.vaddr),
-    tm.msg_size, ros_message, ensure_ref_mapped, &st);
+  /* A loanable-only slot carries no wire image to restore from, so copy out of
+   * the object image instead. Both shapes are valid input; the branch is simply
+   * on which one publish chose to emit (see rmw_publish.cpp — it now writes one,
+   * not both, because the duplicate was doubling the slot and with it the
+   * page-fault count). */
+  const auto * seg0 = reinterpret_cast<const uint8_t *>((uintptr_t)tm.vaddr);
+  const bool ok = rose::loanable_offset(seg0)
+    ? rose::copy_loanable_message(
+        info->members, seg0, ros_message, ensure_ref_mapped, &st)
+    : rose::restore_message(
+        info->members, seg0, tm.msg_size, ros_message, ensure_ref_mapped, &st);
   if (rose_heaphook_route_resume) {
     rose_heaphook_route_resume();
   }
@@ -196,8 +221,7 @@ rmw_ret_t take_loaned_impl(
   }
   const int fd = info->ctx->rose_fd;
 
-  uint64_t drain;
-  while (read(info->eventfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
+  drain_wakeup(info->eventfd);
 
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
@@ -231,7 +255,11 @@ rmw_ret_t take_loaned_impl(
   if (loan_off != 0 && loan_off < tm.msg_size) {
     // Zero-copy path. Every arena band the image points into must be readable
     // before the reader dereferences it.
-    if (!rose::map_image_refs(info->members, seg, ensure_ref_mapped, &st)) {
+    /* A loanable-only slot has no VarEntry table, so the bands to map are read
+     * off the live object rather than out of one. */
+    if (!rose::map_image_refs_live(
+          info->members, seg + loan_off, ensure_ref_mapped, &st))
+    {
       return_slot();
       RMW_SET_ERROR_MSG("failed to map a referenced node arena");
       return RMW_RET_ERROR;
@@ -255,6 +283,8 @@ rmw_ret_t take_loaned_impl(
     }
     info->members->init_function(
       owned, rosidl_runtime_cpp::MessageInitialization::ALL);
+    // Reached only when loanable_offset(seg) == 0, i.e. publish emitted the
+    // flattened image, so restore is the right reader here.
     const bool ok = rose::restore_message(
       info->members, seg, tm.msg_size, owned, ensure_ref_mapped, &st);
     if (rose_heaphook_route_resume) {

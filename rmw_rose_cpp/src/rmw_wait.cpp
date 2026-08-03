@@ -9,7 +9,8 @@
 //   - append each ROSE sub's bridge guard condition to the guard_conditions
 //     array, so the ONE delegate wait blocks on them too.
 //   - after the delegate wait returns, mark a ROSE sub ready iff its eventfd
-//     is readable (non-destructive poll; rmw_take drains it).
+//     is readable — ONE poll() over all of them (non-destructive; rmw_take
+//     drains it).
 //   - restore both arrays to the caller's original shape/identity.
 //
 // No poll loop, no repeated delegate waits — the wait set is used exactly once
@@ -143,13 +144,38 @@ rmw_wait(
   }
 
   // ── determine ROSE readiness by non-destructive eventfd poll ──
+  //
+  // ONE poll() over every subscription's eventfd, not one call each. poll takes
+  // an array precisely so a waiter can ask about many descriptors in a single
+  // syscall, and asking one at a time made readiness cost O(subscriptions) in
+  // syscalls per wait.
+  //
+  // That was the dominant cost of ROSE at topic scale, and not the one we had
+  // been looking at. Counted on the 50-topic 1 KB workload, the subscriber made
+  // 2,898,619 syscalls: 2,504,300 of them poll (86 %) against 100,112 data-plane
+  // ioctls (3.5 %). CycloneDDS over iceoryx made 211,786 in total and none of
+  // them poll. Fifty topics meant fifty syscalls per wait, so roughly fifty per
+  // message delivered — batching the data-plane ioctls could never have reached
+  // it, because the data plane was not where the syscalls were.
   bool any_rose = false;
   std::vector<bool> ready(rose_slots.size(), false);
-  for (size_t k = 0; k < rose_slots.size(); ++k) {
-    struct pollfd pfd{rose_slots[k].info->eventfd, POLLIN, 0};
-    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-      ready[k] = true;
-      any_rose = true;
+  if (!rose_slots.empty()) {
+    std::vector<struct pollfd> pfds(rose_slots.size());
+    for (size_t k = 0; k < rose_slots.size(); ++k) {
+      pfds[k].fd = rose_slots[k].info->eventfd;
+      pfds[k].events = POLLIN;
+      pfds[k].revents = 0;
+    }
+    // Timeout 0: this is a readiness check after the delegate wait has already
+    // blocked, so it must not block again. A negative return leaves every entry
+    // not-ready, which is the same conservative outcome the per-fd loop had.
+    if (::poll(pfds.data(), (nfds_t)pfds.size(), 0) > 0) {
+      for (size_t k = 0; k < rose_slots.size(); ++k) {
+        if (pfds[k].revents & POLLIN) {
+          ready[k] = true;
+          any_rose = true;
+        }
+      }
     }
   }
 

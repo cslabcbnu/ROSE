@@ -90,9 +90,30 @@ MODULE_VERSION("2.1");
 #define MAX_NODES     ROSE_MAX_NODES          /* 256; sized by the vaddr region */
 #define MAX_TOPICS    ROSE_MAX_GRAPH_TOPICS   /* 1024 */
 
-/* Per-node arena size (stage 1). The size filter (design 5.3) keeps only large
- * allocations in the arena, so this is generous; well under the 4GB vaddr band. */
-#define ROSE_ARENA_SIZE   (256UL << 20)       /* 256 MB */
+/* Per-node arena size. vmalloc_user() commits the whole thing up front, so this
+ * is the dominant term in ROSE's memory footprint and it is charged per
+ * publishing node whether or not the arena is ever filled.
+ *
+ * It was a hard-coded 256 MB, which the benchmark showed to be the reason ROSE
+ * lost the memory axis by an order of magnitude — for a 1 MB payload at QoS
+ * depth 10 it over-provisions by ~25x. A module parameter makes the capacity /
+ * footprint trade-off measurable instead of baked in. */
+/* Allocator search policy. See rose_alloc_slot for why the default flipped:
+ * next-fit's forward-only hint made every publish touch new arena pages, and the
+ * resulting first-touch faults dominated tail latency for large payloads. Set to
+ * Y to restore the old behaviour (also useful for exposing use-after-reclaim in
+ * stress tests, which is what it was originally for). */
+static bool alloc_nextfit;
+module_param(alloc_nextfit, bool, 0644);
+MODULE_PARM_DESC(alloc_nextfit,
+	"allocate with a forward-only next-fit hint instead of first-fit (N default)");
+
+static unsigned int arena_mb = 256;
+module_param(arena_mb, uint, 0444);
+MODULE_PARM_DESC(arena_mb,
+	"per-node arena size in MB (committed up front; must exceed quarantine_mb)");
+
+#define ROSE_ARENA_SIZE   ((unsigned long)arena_mb << 20)
 
 /* mmap offset convention: userspace mmaps /dev/rose with vm_pgoff = node_id to
  * map that node's arena. (Phase 2 has a single arena kind, so pgoff == node id.) */
@@ -441,6 +462,20 @@ module_param(retain_broken_total, uint, 0444);
 MODULE_PARM_DESC(retain_broken_total,
 	"times retention was dropped because the publisher rewrote a retained range");
 
+/* Total kernel memory committed to node arenas, in KiB. Read-only, and it
+ * exists because the obvious userspace measure does not see it: the arena is a
+ * VM_PFNMAP mapping of vmalloc pages, so its PTEs are special and
+ * /proc/<pid>/smaps does not account them in RSS or PSS at all. A benchmark
+ * that compares backends by PSS alone would therefore score ROSE's arena as
+ * free, which it is not — vmalloc_user() commits the whole arena up front, so
+ * an active node costs ROSE_ARENA_SIZE whether or not it is full.
+ *
+ * Report this alongside participant PSS to get a comparable total. */
+static unsigned long arena_kb_total;
+module_param(arena_kb_total, ulong, 0444);
+MODULE_PARM_DESC(arena_kb_total,
+	"kernel memory committed to node arenas (KiB) — not visible in process PSS");
+
 static unsigned int retain_refused_total;
 module_param(retain_refused_total, uint, 0444);
 MODULE_PARM_DESC(retain_refused_total,
@@ -551,6 +586,8 @@ static void rose_free_node_arena(struct rose_node *n)
 	n->q_bytes = 0;
 	n->retain_live = 0;
 	if (n->shm_base) {
+		arena_kb_total -= min(arena_kb_total,
+				      (unsigned long)(n->shm_size >> 10));
 		vfree(n->shm_base);
 		n->shm_base = NULL;
 	}
@@ -582,6 +619,7 @@ static int rose_init_node_arena(struct rose_node *n)
 
 	n->payload_off  = payload_start;
 	n->payload_size = n->shm_size - payload_start;
+	arena_kb_total += n->shm_size >> 10;
 
 	n->lut       = (u16 *)((u8 *)n->shm_base + ROSE_P2_LUT_OFF);
 	n->lut_pages = n->payload_size >> PAGE_SHIFT;
@@ -1077,6 +1115,8 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
  * ═════════════════════════════════════════════════════════════ */
 
 static void rose_try_reclaim(struct rose_node *n, u32 slot_id);
+/* Defined with FREE_SLOT; publish calls it for ROSE_P2_PUB_RELEASE. */
+static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s);
 
 /* Stamp the page->slot LUT for [payload_off, payload_off+size) with slot_id. */
 static void rose_lut_stamp(struct rose_node *n, u64 payload_off, u64 size,
@@ -1431,14 +1471,33 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 
 	mutex_lock(&n->lock);
 
-	/* Page-bitmap allocation, next-fit: scan forward from alloc_hint,
-	 * wrap once. The forward-moving hint delays reuse of freshly freed
-	 * pages so use-after-reclaim bugs stay visible in stress tests
-	 * instead of being masked by immediate rewrites. */
+	/* Page-bitmap allocation. First-fit by default; next-fit behind
+	 * alloc_nextfit.
+	 *
+	 * Next-fit — scan forward from a hint that only moves forward — was the
+	 * original policy, chosen so freshly freed pages went unreused for a while
+	 * and use-after-reclaim bugs stayed visible instead of being masked by
+	 * immediate rewrites. That reasoning has since been superseded: the
+	 * quarantine (quarantine_mb) makes the grace window explicit, bounded and
+	 * measurable, which is exactly the job the hint was doing by accident.
+	 *
+	 * Keeping it cost real tail latency. Because the hint never looks back, a
+	 * publisher that allocates a fresh slot per message walks the whole arena
+	 * and first-touches every page in it, and those faults land on whichever
+	 * messages happen to hit new pages. Profiled on a 1 MB fixed-size payload:
+	 * 130,556 faults over 400 messages, 112 ms of fault time, and a
+	 * p99-p50 spread of 691 us against 100 us for CycloneDDS over iceoryx.
+	 *
+	 * First-fit reuses the lowest free range, so a steady publisher cycles
+	 * through the same working set — depth x message size — and stops faulting
+	 * once it is mapped. The quarantine still holds freed pages for their
+	 * window, so reuse is not immediate; it is bounded by policy rather than by
+	 * where a cursor happened to stop. */
 	nr  = ALIGN(a.size, PAGE_SIZE) >> PAGE_SHIFT;
 	idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
-					 n->alloc_hint, nr, 0);
-	if (idx >= n->lut_pages && n->alloc_hint)
+					 alloc_nextfit ? n->alloc_hint : 0,
+					 nr, 0);
+	if (idx >= n->lut_pages && alloc_nextfit && n->alloc_hint)
 		idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
 						 0, nr, 0);
 	if (idx >= n->lut_pages && n->q_count) {
@@ -1478,7 +1537,7 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	/* A wrap means these pages are being handed out again, so the address they
 	 * are reached through has to move on. Everything stamped with the previous
 	 * generation becomes detectably stale from here. */
-	if (stale_detect && idx + nr <= n->alloc_hint)
+	if (stale_detect && alloc_nextfit && idx + nr <= n->alloc_hint)
 		n->gen = (n->gen + 1) % n->gen_max;
 
 	bitmap_set(n->pmap, idx, nr);
@@ -1578,6 +1637,8 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 		return -EINVAL;
 	if (p.ref_count > ROSE_P2_MAX_REFS)
 		return -EINVAL;
+	if (p.flags & ~(u32)ROSE_P2_PUB_RELEASE)
+		return -EINVAL;      /* unknown flag: fail rather than ignore */
  
 	n = rose_get_owned_node(f, p.node_id);   /* fr.node_id / p.node_id */
 	if (!n)
@@ -1737,6 +1798,12 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	}
 
 	t->head++;
+
+	/* Fold the FREE_SLOT that always followed a publish into this call. Done
+	 * here, after the entry is committed and the pins are taken, so the
+	 * accounting sees exactly what a separate FREE_SLOT would have seen. */
+	if (p.flags & ROSE_P2_PUB_RELEASE)
+		rose_slot_release_owner(n, slot);
 
 	mutex_unlock(&n->lock);
 
@@ -1976,6 +2043,32 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 	return 0;
 }
 
+/* Drop the publisher's ownership of a slot. Caller holds n->lock.
+ *
+ * Split out so ROSE_PUBLISH_P2 can do this in the same syscall
+ * (ROSE_P2_PUB_RELEASE) instead of the publisher issuing a separate FREE_SLOT
+ * after every publish. Lifetime rules are unchanged: a slot anyone still holds
+ * becomes ZOMBIE and is reclaimed when the last hold goes away. */
+static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s)
+{
+	if (atomic_read(&s->ref_count) > 0 || s->unrecv_subs > 0 ||
+	    s->retain_pins > 0 || s->dmabuf_pins > 0) {
+		/* A retained message outlives the publisher's free(): that is the
+		 * point of TRANSIENT_LOCAL, and the kernel owning the arena is what
+		 * makes it survivable at all. */
+		s->state = ROSE_S_ZOMBIE;   /* defer physical reclaim */
+	} else {
+		rose_lut_clear(n, s->payload_off, s->size);
+		rose_payload_free(n, s);
+		s->state = ROSE_S_FREE;
+		s->topic_id = -1;
+		s->owner = NULL;
+		s->ref_cnt = 0;
+		s->retain_broken = false;
+		s->retain_master_cnt = 0;
+	}
+}
+
 /* FREE_SLOT: hooked free hands back a publisher slot. Userspace passes the
  * payload offset; we reverse-look-up the slot via the page->slot LUT (design
  * 5.7). If still referenced, go ZOMBIE (defer); else free immediately (5.2). */
@@ -2018,22 +2111,7 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 	}
  
 	s = &n->slots[sid];
-	if (atomic_read(&s->ref_count) > 0 || s->unrecv_subs > 0 ||
-	    s->retain_pins > 0 || s->dmabuf_pins > 0) {
-		/* A retained message outlives the publisher's free(): that is the
-		 * point of TRANSIENT_LOCAL, and the kernel owning the arena is what
-		 * makes it survivable at all. */
-		s->state = ROSE_S_ZOMBIE;   /* defer physical reclaim */
-	} else {
-		rose_lut_clear(n, s->payload_off, s->size);
-		rose_payload_free(n, s);
-		s->state = ROSE_S_FREE;
-		s->topic_id = -1;
-		s->owner = NULL;
-		s->ref_cnt = 0;
-		s->retain_broken = false;
-		s->retain_master_cnt = 0;
-	}
+	rose_slot_release_owner(n, s);
  
 	fr.slot_id = sid;
 	mutex_unlock(&n->lock);
@@ -2980,6 +3058,16 @@ static int __init rose_init(void)
 		pr_warn("ROSE: could not set DMA mask (%d); dma-buf import disabled\n",
 			ret);
 		/* Not fatal: everything except IMPORT_DMABUF works without it. */
+	}
+
+	/* A quarantine budget at or above the arena means freed pages are never
+	 * returned and the first wrap deadlocks the allocator against its own
+	 * grace window. Clamp rather than fail: the module is still usable, and
+	 * the log says what was done. */
+	if (quarantine_mb && quarantine_mb >= arena_mb / 2) {
+		pr_warn("ROSE: quarantine_mb=%u too large for arena_mb=%u; clamping to %u\n",
+			quarantine_mb, arena_mb, arena_mb / 4);
+		quarantine_mb = arena_mb / 4;
 	}
 
 	pr_info("ROSE: loaded [/dev/%s] max_nodes=%d max_topics=%d base=0x%llx stride=0x%llx arena=%luMB\n",

@@ -392,11 +392,27 @@ struct rose_p2_free {
  * payload always outlives the message that points at it. */
 #define ROSE_P2_MAX_REFS 8
 
+/* ROSE_P2_PUB_RELEASE: the publisher is done with the master slot the moment it
+ * is registered, so fold the FREE_SLOT that always followed into the publish
+ * itself.
+ *
+ * Measured motivation: a 1 KB message costs 16.9 us of kernel time across ~5.2
+ * ioctls, and the per-call cost does not come from the work inside — halving the
+ * arena (and with it the slot table the allocator scans) left alloc at 3.68 vs
+ * 4.01 us, i.e. unchanged. What is left is syscall round-trip, about 3.3 us a
+ * call, and the only way to spend less of it is to make fewer calls.
+ *
+ * Semantics are exactly ALLOC -> write -> PUBLISH -> FREE, so a slot still held
+ * by a subscriber goes to ZOMBIE rather than being reclaimed; the flag changes
+ * when ownership is dropped, not whether the lifetime rules apply. */
+#define ROSE_P2_PUB_RELEASE  (1u << 0)
+
 struct rose_p2_publish {
 	__u32 slot_id;
 	__u32 topic_id;
 	__u32 node_id;       /* in:  publishing node (must be owned by this fd) */
-	__u32 _pad;
+	__u32 flags;         /* in:  ROSE_P2_PUB_* (was padding, so zero means
+			      *      the previous behaviour) */
 	__u64 msg_size;
 	__u64 ref_vaddrs[ROSE_P2_MAX_REFS];
 	__u32 ref_count;

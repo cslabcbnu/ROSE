@@ -195,6 +195,47 @@ bool restore_message(
   EnsureMappedFn ensure_mapped,
   void * ensure_user);
 
+/*
+ * Collect the node-band pointers a live message image holds, for publish to
+ * lifetime-pin. Returns the TOTAL count (which may exceed `max`, and the caller
+ * must treat that as an error since unreported payloads cannot be pinned), or
+ * UINT32_MAX on a malformed image. The live-image counterpart of
+ * collect_arena_refs.
+ */
+uint32_t collect_image_refs(
+  const MessageMembers * members,
+  const uint8_t * img,
+  uint64_t * out,
+  uint32_t max);
+
+/*
+ * Make every band a live message image points into readable. The live-image
+ * counterpart of map_image_refs.
+ */
+bool map_image_refs_live(
+  const MessageMembers * members,
+  const uint8_t * img,
+  EnsureMappedFn ensure_mapped,
+  void * ensure_user);
+
+/*
+ * Deep-copy a slot's loanable object image into caller-owned storage — the
+ * owned-take path when publish emitted only that image and no flattened one.
+ * Returns false if the slot has no loanable image.
+ */
+bool copy_loanable_message(
+  const MessageMembers * members,
+  const uint8_t * seg_base,
+  void * ros_message_out,
+  EnsureMappedFn ensure_mapped,
+  void * ensure_user);
+
+/*
+ * Write the slot header for a loanable-only slot: magic, no VarEntry table, and
+ * the loanable image's offset. Used when publish skips the flattened image.
+ */
+void write_loanable_only_header(uint8_t * seg_base, uint32_t loan_off);
+
 /* ─────────────────────────────────────────────────────────────
  * Loanable object image (subscriber-side zero-copy)
  *

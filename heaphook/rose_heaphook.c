@@ -48,6 +48,17 @@ static void *(*real_realloc)(void *, size_t) = NULL;
  * C++ thread_local can trigger. */
 static __thread int in_hook __attribute__((tls_model("initial-exec"))) = 0;
 
+/* Allocations at or above this go to the arena.
+ *
+ * Two changes from the original `size <= ROSE_P2_SIZE_THRESHOLD` test. The
+ * comparison is now strict, because at exactly the threshold the payload fell
+ * back to libc and the publish path copied it inline instead — measured as a
+ * non-monotonic dip, 64 KB costing 282 us against 183 us at 256 KB. And the
+ * value is overridable, because where the arena starts paying for itself is a
+ * property of the workload, not a constant: ROSE_SIZE_THRESHOLD in bytes. */
+static size_t size_threshold = ROSE_P2_SIZE_THRESHOLD;
+static int threshold_read;
+
 /* ROSE device fd and this process's node id. Set up by rose_heaphook_attach(),
  * which the rmw layer calls right after ROSE_CREATE_NODE. Until attached,
  * arena_enabled == 0 and everything falls through to libc.
@@ -175,6 +186,16 @@ void rose_heaphook_attach(int fd, int node_id)
 	node_owned[node_id] = 1;
 	ever_attached = 1;
 
+	if (!threshold_read) {
+		const char *env = getenv("ROSE_SIZE_THRESHOLD");
+		threshold_read = 1;
+		if (env) {
+			unsigned long v = strtoul(env, NULL, 0);
+			if (v >= 64)          /* below this the hook thrashes on churn */
+				size_threshold = (size_t)v;
+		}
+	}
+
 	/* Pin the arena to the FIRST node this process creates and keep it there.
 	 * ROSE_PUBLISH_P2 validates that every referenced payload vaddr lies in
 	 * the publishing node's band, so all payloads in a process must come from
@@ -277,7 +298,7 @@ void *malloc(size_t size)
                         return boot_serve(size, 0);
         }
 
-	if (in_hook || route_suspend || !arena_enabled || size <= ROSE_P2_SIZE_THRESHOLD)
+	if (in_hook || route_suspend || !arena_enabled || size < size_threshold)
 		return real_malloc(size);
 
 	in_hook = 1;

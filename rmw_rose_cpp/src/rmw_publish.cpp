@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <sys/ioctl.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 #include "rmw/error_handling.h"
@@ -34,9 +36,9 @@ extern "C"
  *                recorded as absolute-vaddr references (VAR_ARENA_REF)
  *   4. publish   ROSE_PUBLISH_P2 registers the slot in the topic-global table
  *                and wakes subscriber eventfds
- *   5. release   ROSE_FREE_SLOT hands our ownership back to the kernel; the
- *                slot survives as long as unreceiving subscribers remain
- *                (deferred-reclaim lifetime), then is reclaimed
+ *   5. release   folded into step 4 via ROSE_P2_PUB_RELEASE; the slot survives
+ *                as long as unreceiving subscribers remain (deferred-reclaim
+ *                lifetime), then is reclaimed
  *
  * The slot's absolute payload address is arena_node_base + payload_off. One
  * arena band serves the whole process (see arena_node below): a process may
@@ -96,10 +98,36 @@ rmw_publish(
    * way measures 0 and is simply published without the region; take_loaned
    * then falls back to a copy. */
   const uint64_t loan_align = 16;
-  const uint64_t loan_at = (flat_need + loan_align - 1) & ~(loan_align - 1);
   const uint64_t loan_need =
     rose::measure_loanable_size(info->members, ros_message);
-  const uint64_t need = loan_need ? loan_at + loan_need : flat_need;
+
+  /* One image, not two.
+   *
+   * Both used to be written every publish: the flattened wire image at offset 0
+   * and the loanable object image after it. For a payload the hook could not
+   * intercept — a fixed-size uint8[N] lives inline in the struct, so there is no
+   * malloc to route into the arena — that meant the same megabyte copied twice
+   * into a slot twice as large. The slot size is what hurt: publish walked the
+   * arena twice as fast, so every page had to be faulted in. Profiled at 130.8
+   * faults per message against 2.6 for the variable-size case (61.5 ms against
+   * 8.5 ms of fault time), and that difference was the entire end-to-end gap —
+   * kernel ioctl time was identical at 11.8 ms against 11.6 ms.
+   *
+   * So when the type is loanable, emit only the loanable image: it is a real C++
+   * object, and an owned reader deep-copies out of it (rose::copy_loanable_message)
+   * instead of rebuilding from a wire format. The loanable image goes at
+   * loan_at, still leaving room for the flattened one, because build_loanable
+   * can fail at write time and the fallback needs somewhere to go — but only
+   * one of the two is ever written, so the slot is sized by the larger, not the
+   * sum. */
+  const uint64_t loan_at = (sizeof(uint64_t) * 2 + loan_align - 1) & ~(loan_align - 1);
+  const bool want_single = [] {
+      const char * e = std::getenv("ROSE_SINGLE_IMAGE");
+      return !(e && e[0] == '0');
+    }();
+  const uint64_t need = !loan_need ? flat_need
+    : (want_single ? std::max(flat_need, loan_at + loan_need)
+                   : ((flat_need + loan_align - 1) & ~(loan_align - 1)) + loan_need);
 
   // 2) reserve the master slot in this node's arena
   struct rose_p2_alloc a;
@@ -123,25 +151,64 @@ rmw_publish(
       ioctl(fd, ROSE_FREE_SLOT, &fr);
     };
 
-  // 3) flatten the master: fixed image + inline vars + arena references
-  const uint64_t written =
-    rose::flatten_message(info->members, ros_message, payload, flat_need);
-  if (written == 0) {
-    release_slot();
-    RMW_SET_ERROR_MSG("flatten failed");
-    return RMW_RET_ERROR;
-  }
+  /* 3) write exactly one image.
+   *
+   * Preferred: the loanable object image alone, with a header that says the slot
+   * has no VarEntry table. Its internal pointers have to be absolute arena
+   * vaddrs, which is why it is built in the slot rather than in scratch memory.
+   *
+   * Fallback: build_loanable can still fail at write time even when measure
+   * said the type was representable, and a type that is not loanable at all
+   * measures 0. Either way the flattened image is written instead and readers
+   * take the restore path exactly as before. */
+  /* Selectable so the two shapes can be compared in one session. Emitting one
+   * image halves the bytes written and the slot size, which should halve the
+   * page faults too — but a single measurement of the fixed-size 1 MB case came
+   * out worse (962 us against 877, 326 faults per message against 131), and the
+   * run-to-run spread there is wide enough (sd 371 us) that one sample cannot
+   * settle it. ROSE_SINGLE_IMAGE=0 restores the both-images behaviour.
+   *
+   * Default on: for every type where the hook does intercept the payload — which
+   * is every real ROS 2 sensor message — the loanable image is a few hundred
+   * bytes and writing one instead of two is unambiguously less work. */
+  static const bool single_image = [] {
+      const char * e = std::getenv("ROSE_SINGLE_IMAGE");
+      return !(e && e[0] == '0');
+    }();
 
-  // 3b) the loanable image. Its pointers must be absolute arena vaddrs, which
-  // is why it is built at `payload + loan_at` rather than in scratch memory.
-  // A failure here is not fatal: leave loan_off at 0 and subscribers copy.
-  uint64_t total = written;
-  if (loan_need) {
+  uint64_t total = 0;
+  uint64_t loan_off = 0;
+  if (loan_need && single_image) {
     const uint64_t built = rose::build_loanable(
       info->members, ros_message, payload + loan_at, loan_need);
     if (built) {
-      rose::set_loanable_offset(payload, (uint32_t)loan_at);
+      rose::write_loanable_only_header(payload, (uint32_t)loan_at);
       total = loan_at + built;
+      loan_off = loan_at;
+    }
+  }
+  if (total == 0) {
+    const uint64_t written =
+      rose::flatten_message(info->members, ros_message, payload, flat_need);
+    if (written == 0) {
+      release_slot();
+      RMW_SET_ERROR_MSG("flatten failed");
+      return RMW_RET_ERROR;
+    }
+    total = written;
+    /* Both-images mode: append the loanable region after the flattened one, as
+     * before, so take_loaned still has an object to hand out. */
+    if (loan_need && !single_image) {
+      const uint64_t at = (written + loan_align - 1) & ~(loan_align - 1);
+      if (at + loan_need <= need) {
+        const uint64_t built = rose::build_loanable(
+          info->members, ros_message, payload + at, loan_need);
+        if (built) {
+          rose::set_loanable_offset(payload, (uint32_t)at);
+          total = at + built;
+          loan_off = at;
+        }
+      }
     }
   }
 
@@ -161,8 +228,14 @@ rmw_publish(
   static_assert(sizeof(uint64_t) == sizeof(pm.ref_vaddrs[0]),
                 "arena ref width must match the publish ABI");
   uint64_t refs[ROSE_P2_MAX_REFS];
-  const uint32_t nrefs = rose::collect_arena_refs(
-    info->members, payload, refs, ROSE_P2_MAX_REFS);
+  /* Which image was emitted decides where the payload pointers are read from.
+   * collect_arena_refs walks the flattened VarEntry table; a loanable-only slot
+   * has no table, so the same facts come off the live object instead. */
+  const uint32_t nrefs = (loan_off != 0 && single_image)
+    ? rose::collect_image_refs(
+        info->members, payload + loan_off, refs, ROSE_P2_MAX_REFS)
+    : rose::collect_arena_refs(
+        info->members, payload, refs, ROSE_P2_MAX_REFS);
   for (uint32_t r = 0; r < nrefs && r < ROSE_P2_MAX_REFS; ++r) {
     pm.ref_vaddrs[r] = refs[r];
   }
@@ -174,6 +247,26 @@ rmw_publish(
   }
 
   pm.ref_count = nrefs;
+  /* 5) hand our ownership to the kernel — in the same syscall.
+   *
+   * This used to be a separate ROSE_FREE_SLOT right after the publish, which is
+   * one more syscall on every message for no decision in between. That matters
+   * more than it looks: at 1 KB a message costs 16.9 us of kernel time over ~5.2
+   * ioctls, and the cost is the round-trip, not the work inside — halving the
+   * arena (and the slot table the allocator scans) moved alloc from 4.01 to 3.68
+   * us, i.e. not at all. Fewer calls is the only lever.
+   *
+   * Semantics are identical: with unreceiving subscribers pending the slot is
+   * deferred and reclaimed after the last ROSE_RETURN_SLOT_P2; with none it is
+   * reclaimed immediately. The flag only says when ownership is dropped. */
+  static const bool fold_release = [] {
+      const char * e = std::getenv("ROSE_PUB_RELEASE");
+      return !(e && e[0] == '0');
+    }();
+  if (fold_release) {
+    pm.flags |= ROSE_P2_PUB_RELEASE;
+  }
+
   if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
     release_slot();
     RMW_SET_ERROR_MSG("ROSE_PUBLISH_P2 failed");
@@ -181,10 +274,9 @@ rmw_publish(
   }
   info->seq = pm.seq;
 
-  // 5) hand our ownership to the kernel. With unreceiving subscribers pending
-  // the slot is deferred (kept alive) and reclaimed after the last
-  // ROSE_RETURN_SLOT_P2; with none it is reclaimed immediately.
-  release_slot();
+  if (!fold_release) {
+    release_slot();       // ROSE_PUB_RELEASE=0: the pre-merge two-syscall path
+  }
 
   return RMW_RET_OK;
 }

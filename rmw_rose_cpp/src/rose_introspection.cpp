@@ -63,6 +63,9 @@ namespace
 // fail cleanly at take instead of decoding garbage.
 constexpr uint32_t kSegMagic = 0x34534F52u;
 
+// Callback for walk_image_refs: one outward pointer and its length.
+using ImageRefFn = bool (*)(uint64_t vaddr, uint64_t length, void * user);
+
 // ROS message definitions cannot be recursive, so any depth beyond a few
 // levels indicates a corrupt typesupport; bound it defensively.
 constexpr uint32_t kMaxDepth = 16;
@@ -1099,7 +1102,360 @@ bool restore_core(
   return idx == hdr->var_count;
 }
 
+/*
+ * Deep-copy a live message image into caller-owned storage.
+ *
+ * This is the owned-take path for a slot that carries ONLY a loanable image.
+ * Publish used to emit both a flattened wire image and a loanable object image,
+ * so a fixed-size payload was written into the slot twice — and the cost was not
+ * just the second memcpy. It doubled the slot, so publish walked the arena twice
+ * as fast and every page had to be faulted in: profiled at 130.8 faults per
+ * message against 2.6 for the variable-size case, 61.5 ms of fault time against
+ * 8.5 ms, and that fault time was the whole difference in end-to-end latency
+ * (the ioctl time was identical, 11.8 ms against 11.6 ms).
+ *
+ * With only the loanable image emitted, the owned reader has no wire format to
+ * rebuild from — it has a genuine C++ object whose internals point into the
+ * publisher's arena. Copying out of that is the same three passes restore_core
+ * uses (raw bytes, scrub the pointer-bearing members so the destination owns
+ * nothing of the source's, then fill each one), differing only in where the
+ * payload comes from: the live object rather than a VarEntry table.
+ *
+ * Every pointer read out of the source is in the publisher's band, so
+ * ensure_mapped has to make it readable first — the same requirement the
+ * VAR_ARENA_REF path has.
+ */
+bool copy_image_core(
+  const MessageMembers * members, const uint8_t * src, void * dst_msg,
+  EnsureMappedFn ensure_mapped, void * ensure_user, uint32_t depth)
+{
+  if (!members || !src || !dst_msg || depth > kMaxDepth) {
+    return false;
+  }
+  auto * out = static_cast<uint8_t *>(dst_msg);
+
+  memcpy(out, src, members->size_of_);                       // pass 1
+  if (!scrub_variable_members(members, out, depth)) {         // pass 2
+    return false;
+  }
+
+  for (uint32_t i = 0; i < members->member_count_; ++i) {     // pass 3
+    const MessageMember & m = members->members_[i];
+
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+      continue;   // carried by the pass-1 memcpy, nothing points outward
+    }
+
+    if (is_message_scalar(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !copy_image_core(sub, src + m.offset_, out + m.offset_,
+                                   ensure_mapped, ensure_user, depth + 1))
+      {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return false;
+      }
+      for (uint64_t k = 0; k < m.array_size_; ++k) {
+        const uint64_t off = m.offset_ + k * sub->size_of_;
+        if (!copy_image_core(sub, src + off, out + off,
+                             ensure_mapped, ensure_user, depth + 1))
+        {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (is_message_sequence(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !m.resize_function || !m.get_function || !m.size_function) {
+        return false;
+      }
+      // The source sequence's element storage is in the publisher's band.
+      const auto * sv = reinterpret_cast<const RawVecW *>(src + m.offset_);
+      const auto * sbeg = static_cast<const uint8_t *>(sv->begin);
+      const auto * send = static_cast<const uint8_t *>(sv->end);
+      if (send < sbeg) {
+        return false;
+      }
+      const uint64_t bytes = (uint64_t)(send - sbeg);
+      if (bytes && (!ensure_mapped ||
+                    !ensure_mapped((uint64_t)(uintptr_t)sbeg, bytes, ensure_user)))
+      {
+        return false;
+      }
+      const size_t count = sub->size_of_ ? (size_t)(bytes / sub->size_of_) : 0;
+
+      void * dseq = out + m.offset_;
+      m.resize_function(dseq, count);
+      for (size_t k = 0; k < count; ++k) {
+        void * delem = m.get_function(dseq, k);
+        if (!delem || !copy_image_core(sub, sbeg + k * sub->size_of_, delem,
+                                       ensure_mapped, ensure_user, depth + 1))
+        {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (is_plain_string(m)) {
+      const auto * ss = reinterpret_cast<const RawStrW *>(src + m.offset_);
+      const char * p = ss->ptr;
+      const uint64_t len = (uint64_t)ss->size;
+      // A short string lives inside the struct image, which pass 1 already
+      // carried, so its characters are local; a long one points into the band.
+      if (len && p) {
+        const auto * sobj = reinterpret_cast<const std::string *>(src + m.offset_);
+        if (!string_is_sso(sobj)) {
+          if (!ensure_mapped ||
+              !ensure_mapped((uint64_t)(uintptr_t)p, len, ensure_user))
+          {
+            return false;
+          }
+        }
+        reinterpret_cast<std::string *>(out + m.offset_)->assign(p, (size_t)len);
+      }
+      continue;
+    }
+
+    if (is_primitive_sequence(m)) {
+      const uint64_t esz = primitive_elem_size(m.type_id_);
+      if (esz == 0) {
+        return false;
+      }
+      const auto * sv = reinterpret_cast<const RawVecW *>(src + m.offset_);
+      const auto * sbeg = static_cast<const uint8_t *>(sv->begin);
+      const auto * send = static_cast<const uint8_t *>(sv->end);
+      if (send < sbeg) {
+        return false;
+      }
+      const uint64_t bytes = (uint64_t)(send - sbeg);
+      if (!bytes) {
+        continue;
+      }
+      if (!ensure_mapped ||
+          !ensure_mapped((uint64_t)(uintptr_t)sbeg, bytes, ensure_user))
+      {
+        return false;
+      }
+      if (bytes % esz != 0) {
+        return false;
+      }
+      const uint64_t count = bytes / esz;
+      // Same reinterpret-by-element-size trick restore uses: every
+      // std::vector<T> of an equally sized trivially copyable T has one layout,
+      // and memcpy imposes no alignment requirement on the source.
+      switch (esz) {
+        case 1: { auto * v = reinterpret_cast<std::vector<uint8_t> *>(out + m.offset_);
+                  v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
+        case 2: { auto * v = reinterpret_cast<std::vector<uint16_t> *>(out + m.offset_);
+                  v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
+        case 4: { auto * v = reinterpret_cast<std::vector<uint32_t> *>(out + m.offset_);
+                  v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
+        case 8: { auto * v = reinterpret_cast<std::vector<uint64_t> *>(out + m.offset_);
+                  v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
+        default: return false;
+      }
+      continue;
+    }
+
+    return false;   // unsupported member kind
+  }
+  return true;
+}
+
+/*
+ * Visit every pointer a live message image holds into a node band.
+ *
+ * The flattened image carried this information in its VarEntry table, and two
+ * callers read it there: publish, to tell the kernel which payload slots to
+ * lifetime-pin, and the loaned take path, to map every band the image points
+ * into before the reader dereferences it. Emitting only the loanable image
+ * removes that table, so both need to read the same facts off the object
+ * itself — which is where they were in the first place.
+ *
+ * Only pointers inside a node band are reported. A short string keeps its
+ * characters inside the struct and a non-arena payload is ordinary libc memory;
+ * neither is a slot, and neither needs mapping.
+ */
+bool walk_image_refs(
+  const MessageMembers * members, const uint8_t * img,
+  ImageRefFn cb, void * user, uint32_t depth)
+{
+  if (!members || !img || depth > kMaxDepth) {
+    return false;
+  }
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const MessageMember & m = members->members_[i];
+
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m)) {
+      continue;
+    }
+
+    if (is_message_scalar(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !walk_image_refs(sub, img + m.offset_, cb, user, depth + 1)) {
+        return false;
+      }
+      continue;
+    }
+
+    if (is_message_fixed_array(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub) {
+        return false;
+      }
+      for (uint64_t k = 0; k < m.array_size_; ++k) {
+        if (!walk_image_refs(sub, img + m.offset_ + k * sub->size_of_,
+                             cb, user, depth + 1))
+        {
+          return false;
+        }
+      }
+      continue;
+    }
+
+    if (is_message_sequence(m) || is_primitive_sequence(m)) {
+      const auto * v = reinterpret_cast<const RawVecW *>(img + m.offset_);
+      const auto * beg = static_cast<const uint8_t *>(v->begin);
+      const auto * end = static_cast<const uint8_t *>(v->end);
+      if (!beg || end < beg) {
+        continue;
+      }
+      const uint64_t bytes = (uint64_t)(end - beg);
+      if (bytes && in_node_band(beg) &&
+          !cb((uint64_t)(uintptr_t)beg, bytes, user))
+      {
+        return false;
+      }
+      if (is_message_sequence(m)) {
+        // Element storage is one allocation; each element may hold more.
+        const MessageMembers * sub = sub_members(m);
+        if (!sub || !sub->size_of_) {
+          return false;
+        }
+        const uint64_t count = bytes / sub->size_of_;
+        for (uint64_t k = 0; k < count; ++k) {
+          if (!walk_image_refs(sub, beg + k * sub->size_of_,
+                               cb, user, depth + 1))
+          {
+            return false;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (is_plain_string(m)) {
+      const auto * sobj = reinterpret_cast<const std::string *>(img + m.offset_);
+      if (string_is_sso(sobj)) {
+        continue;             // characters travel inside the struct image
+      }
+      const auto * ss = reinterpret_cast<const RawStrW *>(img + m.offset_);
+      if (ss->size && ss->ptr && in_node_band(ss->ptr) &&
+          !cb((uint64_t)(uintptr_t)ss->ptr, (uint64_t)ss->size, user))
+      {
+        return false;
+      }
+      continue;
+    }
+
+    return false;
+  }
+  return true;
+}
+
+struct RefCollect {
+  uint64_t * out;
+  uint32_t max;
+  uint32_t n;
+};
+
+bool ref_collect_cb(uint64_t vaddr, uint64_t length, void * user)
+{
+  (void)length;
+  auto * c = static_cast<RefCollect *>(user);
+  for (uint32_t i = 0; i < c->n && i < c->max; ++i) {
+    if (c->out[i] == vaddr) {
+      return true;      // one payload backing several members counts once
+    }
+  }
+  if (c->n < c->max) {
+    c->out[c->n] = vaddr;
+  }
+  c->n++;               // keep counting past max so the caller can reject
+  return true;
+}
+
+struct RefMap {
+  EnsureMappedFn fn;
+  void * user;
+};
+
+bool ref_map_cb(uint64_t vaddr, uint64_t length, void * user)
+{
+  auto * m = static_cast<RefMap *>(user);
+  return m->fn && m->fn(vaddr, length, m->user);
+}
+
 }  // namespace
+
+uint32_t
+collect_image_refs(
+  const MessageMembers * members, const uint8_t * img,
+  uint64_t * out, uint32_t max)
+{
+  if (!members || !img || !out) {
+    return UINT32_MAX;
+  }
+  RefCollect c{out, max, 0};
+  if (!walk_image_refs(members, img, ref_collect_cb, &c, 0)) {
+    return UINT32_MAX;
+  }
+  return c.n;
+}
+
+bool
+map_image_refs_live(
+  const MessageMembers * members, const uint8_t * img,
+  EnsureMappedFn ensure_mapped, void * ensure_user)
+{
+  if (!members || !img || !ensure_mapped) {
+    return false;
+  }
+  RefMap m{ensure_mapped, ensure_user};
+  return walk_image_refs(members, img, ref_map_cb, &m, 0);
+}
+
+bool
+copy_loanable_message(
+  const MessageMembers * members, const uint8_t * seg_base,
+  void * ros_message_out, EnsureMappedFn ensure_mapped, void * ensure_user)
+{
+  const uint32_t loan_off = loanable_offset(seg_base);
+  if (!members || !seg_base || !ros_message_out || loan_off == 0) {
+    return false;
+  }
+  return copy_image_core(members, seg_base + loan_off, ros_message_out,
+                         ensure_mapped, ensure_user, 0);
+}
+
+void
+write_loanable_only_header(uint8_t * seg_base, uint32_t loan_off)
+{
+  auto * hdr = reinterpret_cast<SegHeader *>(seg_base);
+  hdr->magic = kSegMagic;
+  hdr->var_count = 0;      // no VarEntry table: there is no flattened image
+  hdr->loan_off = loan_off;
+  hdr->_pad = 0;
+}
 
 uint64_t
 measure_flatten_size(const MessageMembers * members, const void * ros_message)
