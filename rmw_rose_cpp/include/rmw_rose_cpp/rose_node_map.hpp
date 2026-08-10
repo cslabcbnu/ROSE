@@ -14,22 +14,14 @@
 #include "rmw_rose_cpp/rose_ioctl.h"
 
 /*
- * Map `node_id`'s arena into this process at its fixed band.
+ * Map `node_id`'s arena into this process at its fixed band. Two steps, because
+ * the kernel does not install the VMA from ioctl context:
  *
- * The canonical two-step sequence (mirrors heaphook/test_heaphook.c, the
- * reference user of the kernel contract):
+ *   1. ROSE_MAP_NODE, which returns the band vaddr and mappable size
+ *   2. mmap(/dev/rose) there with MAP_FIXED_NOREPLACE, offset = node_id * page
  *
- *   1. ROSE_MAP_NODE ioctl — registers the request and returns the band
- *      vaddr and mappable size
- *   2. mmap(/dev/rose) at that vaddr with MAP_FIXED_NOREPLACE, offset
- *      encoding the node id as node_id * PAGE_SIZE
- *
- * The kernel does NOT install the VMA from ioctl context; without step 2 the
- * band stays unmapped and any arena dereference faults.
- *
- * MAP_FIXED_NOREPLACE turns "band already mapped in this process" into
- * EEXIST, which is success for our purposes (another thread, or another node
- * owned by this process, got there first).
+ * EEXIST counts as success: another thread, or another node of this process,
+ * mapped the band first.
  */
 inline bool
 rose_map_node_band(int fd, uint32_t node_id, uint64_t * base_out, uint64_t * size_out)
@@ -86,14 +78,13 @@ rose_map_node_band(int fd, uint32_t node_id, uint64_t * base_out, uint64_t * siz
 /*
  * Map this node's own band, once, on first need.
  *
- * Called from the ROSE-native publisher and subscription creation paths rather
- * than from rmw_create_node: the kernel commits the arena when the band is
- * mapped, and most rmw nodes never carry a routed topic, so mapping at node
- * creation committed hundreds of megabytes per node for nothing.
+ * Called from the ROSE-native publisher path rather than from rmw_create_node,
+ * because mapping the band is what makes the kernel allocate the arena and most
+ * rmw nodes never carry a routed topic.
  *
- * Idempotent, and reuses the context's mapped_nodes table so it composes with
- * the lazy mapping the take path already does for *source* bands. Both may run
- * concurrently on different threads, hence the mutex.
+ * Idempotent, and shares the context's mapped_nodes table with the lazy mapping
+ * the take path does for source bands. Both can run on different threads at
+ * once, hence the mutex.
  */
 inline bool
 rose_ensure_band_mapped(RoseContextImpl * ctx, uint32_t node_id)
@@ -119,22 +110,15 @@ rose_ensure_band_mapped(RoseContextImpl * ctx, uint32_t node_id)
 extern "C" int rose_heaphook_arena_node(void) __attribute__((weak));
 
 /*
- * Map every band this endpoint will touch.
+ * Map every band this endpoint will touch - two of them, usually different:
  *
- * Two bands, not one, and they are usually different:
+ *   - the node's own band;
+ *   - the heap hook's pinned band, where message payloads and the publish master
+ *     slot actually live. The hook pins the FIRST node created in the process,
+ *     while this endpoint may belong to the tenth (a container hosts ~10).
  *
- *   - the node's own band, because rmw_take treats its own node id as already
- *     mapped and would otherwise read a same-process publisher through an
- *     unmapped band;
- *   - the heap hook's pinned band, which is where message payloads and the
- *     publish master slot actually live. The hook pins the FIRST node created in
- *     the process, while this endpoint may belong to the tenth — a container
- *     hosts ~10 nodes.
- *
- * Mapping only the node's own band builds and starts cleanly and then moves no
- * data at all, because the hook hands out pointers into a band nobody mapped.
- * That was invisible until arenas became lazy, since mapping every node at
- * creation happened to cover both.
+ * Mapping only the node's own band starts cleanly and then moves no data at all,
+ * because the hook hands out pointers into a band nobody mapped.
  */
 inline bool
 rose_ensure_endpoint_bands_mapped(RoseContextImpl * ctx, uint32_t own_node_id)

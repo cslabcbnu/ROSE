@@ -18,6 +18,8 @@ heaphook/librose_heaphook.so
 heaphook/test_heaphook
 heaphook/test_multinode
 kernel/test_dmabuf
+kernel/bench_dmabuf
+kernel/rose_dmatest_tool
 
 # source snapshots — git history is the archive
 *.tgz

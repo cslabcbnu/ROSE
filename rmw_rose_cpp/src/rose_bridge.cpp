@@ -2,6 +2,10 @@
 #include "rmw_rose_cpp/rose_bridge.hpp"
 
 #include <sys/epoll.h>
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -27,6 +31,32 @@ struct Bridge
   // after being woken via ctlfd, so no lock is held across epoll_wait.
   std::mutex mtx;
   std::unordered_map<int, rmw_guard_condition_t *> maps;
+
+  /* Stop and join the thread here as well as in rose_bridge_shutdown(), because
+   * destroying a joinable std::thread calls std::terminate - and an application
+   * that exits without completing rclcpp's shutdown path reaches this destructor
+   * with the thread still running. An rmw must not abort a process over that.
+   *
+   * A plain join, not a timed one: after pthread_timedjoin_np succeeds the
+   * std::thread still believes it is joinable and detach() throws ESRCH, which
+   * only changes which exception terminates the process. Blocking is safe
+   * because the loop's only blocking call is epoll_wait(-1) and the kick below
+   * wakes it. */
+  ~Bridge()
+  {
+    if (!thr.joinable()) {
+      return;
+    }
+    stop.store(true, std::memory_order_release);
+    if (ctlfd >= 0) {
+      const uint64_t one = 1;
+      ssize_t n;
+      do {
+        n = ::write(ctlfd, &one, sizeof(one));
+      } while (n < 0 && errno == EINTR);
+    }
+    thr.join();
+  }
 };
 
 Bridge & bridge()

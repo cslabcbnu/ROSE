@@ -87,49 +87,34 @@ estimate_seg_size(const MessageMembers * members)
 }
 
 /*
- * Node-arena data plane: a published message is materialized as one kernel
- * slot (the "message master") holding a self-describing flattened image:
+ * Slot layout. A published message is one kernel slot (the "message master")
+ * carrying either a flattened image or a loanable object image - publish emits
+ * one, not both, and SegHeader says which.
  *
  *   [ SegHeader ]
- *   [ VarEntry * member_count ]   (var_count entries used)
+ *   [ VarEntry * var_count ]      (flattened form only)
  *   [ fixed struct image (members->size_of_) ]
- *   [ inline variable payloads ]
+ *   [ inline variable payloads ]  (flattened form only)
  *
- * Each variable member (string, primitive sequence) gets a VarEntry of one of
- * two kinds:
+ * In the flattened form each variable member gets a VarEntry:
  *
  *   VAR_INLINE     payload copied into this slot; addr = offset from seg_base
- *   VAR_ARENA_REF  payload already lives in a node arena, placed there by the
- *                  allocation hook at message-construction time; addr = its
- *                  absolute vaddr, valid in every process because node arenas
- *                  map at fixed per-node bands. No copy is made: this is the
- *                  publisher-side zero-copy path.
+ *   VAR_ARENA_REF  payload already in a node arena, put there by the allocation
+ *                  hook as the message was built; addr = its absolute vaddr,
+ *                  valid in every process because bands are fixed. No copy.
+ *   VAR_MSGSEQ     a sequence of messages, as a self-similar blob
  *
- * The restore side never trusts pointer fields inside the fixed image. Every
- * pointer-bearing member is first re-constructed (placement-new) as an owned
- * empty object, then filled from the VarEntry table, so the subscriber-side
- * destructor only ever frees memory it owns.
+ * Restore never trusts a pointer field inside the fixed image: every
+ * pointer-bearing member is placement-new'd as an owned empty object and then
+ * filled, so the subscriber's destructor only frees memory it owns.
  *
- * Supported member set: primitive scalars, fixed-size primitive arrays (inline
- * in the struct image), std::string scalars, vector-backed sequences of
- * non-bool primitives (bounded or unbounded), nested messages, fixed-size
- * arrays of nested messages, and vector-backed sequences of nested messages
- * (VAR_MSGSEQ, self-similar blob, nesting up to kMaxDepth).
+ * Supported: primitive scalars, fixed-size primitive arrays, std::string
+ * scalars, vector sequences of non-bool primitives, nested messages, arrays and
+ * sequences of nested messages (up to kMaxDepth).
  *
- * Still unsupported, and each for its own reason:
- *   std::vector<std::string>  no handler matches it — is_plain_string() wants
- *                             !is_array_ and the sequence handler wants a
- *                             non-zero primitive element size. Implementable
- *                             by composing the two existing mechanisms.
- *   wstring (std::u16string)  no handler matches ROS_TYPE_WSTRING. Same code
- *                             path as std::string with a 2-byte element.
- *   std::vector<bool>         the bit-packed specialization: no data(), and an
- *                             implementation-defined interior. Would need
- *                             word-level copying and would tie us to another
- *                             libstdc++ ABI detail.
- *
- * Any of them makes measure/flatten return 0, so publish fails loudly instead
- * of corrupting.
+ * Unsupported - measure/flatten return 0 so publish fails loudly rather than
+ * corrupting: std::vector<std::string>, wstring, std::vector<bool> (bit-packed,
+ * no data(), implementation-defined interior).
  */
 
 // Kind tags recorded in VarEntry::kind.
@@ -209,6 +194,22 @@ uint32_t collect_image_refs(
   uint32_t max);
 
 /*
+ * Every outward storage pointer in a live image, INCLUDING ones outside every
+ * node arena - unlike collect_image_refs, which reports only arena addresses
+ * because those are the ones the kernel must pin.
+ *
+ * publish_loaned needs the wider view: a loaned slot has no VarEntry table, so
+ * the subscriber follows the object's own pointers, and one into the publisher's
+ * heap is exactly the pointer that cannot survive the crossing. Filtering to
+ * arena addresses would hide the case worth refusing.
+ */
+uint32_t collect_image_ptrs(
+  const MessageMembers * members,
+  const uint8_t * img,
+  uint64_t * out,
+  uint32_t max);
+
+/*
  * Make every band a live message image points into readable. The live-image
  * counterpart of map_image_refs.
  */
@@ -239,44 +240,74 @@ void write_loanable_only_header(uint8_t * seg_base, uint32_t loan_off);
 /* ─────────────────────────────────────────────────────────────
  * Loanable object image (subscriber-side zero-copy)
  *
- * The flattened image above is a wire format: the subscriber must rebuild a
- * C++ object from it, and rebuilding a 3 MB PointCloud2 costs a 3 MB copy.
- * rmw's loaned-message API exists to avoid exactly that — rclcpp hands the
- * callback a shared_ptr straight onto middleware memory with a no-op deleter —
- * but it requires the middleware to expose a GENUINE C++ object, not a wire
- * image: every std::vector / std::string inside it must already point at
- * addresses valid in the reading process.
+ * The flattened image is a wire format, so a subscriber has to rebuild a C++
+ * object from it - a 3 MB copy for a PointCloud2. rmw's loaned-message API
+ * avoids that, but it requires the middleware to expose a GENUINE C++ object:
+ * every vector and string inside it must already point at addresses valid in the
+ * reading process.
  *
- * ROSE can satisfy that because node arenas map at fixed per-node bands, so an
- * address in an arena means the same thing in every process. The loanable image
- * is a second, optional region of the same slot holding a struct image whose
- * container internals point either
+ * Node arenas map at fixed per-node bands, so an arena address means the same
+ * thing everywhere, and that is what makes such an image possible. Its container
+ * internals point either into a node arena (the payload the allocation hook put
+ * there - never copied) or into the image region itself, for payloads that were
+ * not arena-resident. The region is in the arena too, so both are shared-valid.
  *
- *   - into a node arena (the payload the allocation hook already put there —
- *     this is the 3 MB, and it is never copied), or
- *   - into the loanable region itself, for payloads that were NOT arena
- *     resident (small vectors, message-sequence element arrays). The region
- *     lives in the arena too, so those pointers are equally shared-valid.
+ * The image is READ-ONLY raw bytes: no constructor ran, so no destructor may
+ * run. rclcpp honours that with a no-op deleter and an explicit return, which is
+ * why a loan must come back before the publisher's ring can lap the slot.
  *
- * The image is READ-ONLY and never destroyed by the reader: it is raw bytes,
- * no constructor ran and no destructor may. rclcpp's loaned path honours this
- * (no-op deleter + explicit return), which is why the loan must be returned
- * before the publisher's ring can lap the slot.
- *
- * Writing container internals directly is the same three-pointer vector view
- * the flatten path already relies on (see the ABI note in the .cpp). Strings
- * need it only when longer than the SSO buffer AND not arena-resident; short
- * strings live inside the struct image and are already valid. Types that would
- * need an unsupported layout make measure return 0, and the caller then simply
- * omits the region — take_loaned falls back to an rmw-owned copy, so there is
- * no correctness cliff, only a lost optimization.
+ * A type that cannot be represented this way makes measure return 0 and the
+ * region is simply omitted; take_loaned then falls back to an rmw-owned copy, so
+ * there is no correctness cliff, only a lost optimisation.
  * ───────────────────────────────────────────────────────────── */
 
 /*
- * Bytes needed for the loanable image of `ros_message` (struct image plus
- * in-region copies of non-arena payloads). Returns 0 if the type cannot be
- * represented as a loanable object.
+ * Can this type be borrowed from the arena and filled IN PLACE, with no carve
+ * window? Only when every payload byte lives inside the struct image, i.e. a
+ * fixed-size array - which is also the shape that most needs a loan, since being
+ * inline there is no malloc for the heap hook to intercept.
+ *
+ * A variable-length member does not qualify here, for ownership rather than
+ * representability: its storage would be a separate allocation, and publish
+ * hands the object to the kernel without destroying it, so nothing would free
+ * it. See loanable_with_carve() for how a window closes that hole.
  */
+bool loanable_in_place(const MessageMembers * members);
+
+/*
+ * Can this type be borrowed and filled in place GIVEN a carve window - that is,
+ * with every allocation made while filling the message served from a reserved
+ * tail of the loaned slot instead of a block beside it?
+ *
+ * The window closes the ownership hole above: the payload is inside the slot, so
+ * the slot's lifetime frees it. Only representability remains, so this admits
+ * everything the reference walker and the copier can follow (nested messages,
+ * strings, primitive and message sequences) and refuses what they cannot
+ * (wstring, vector<bool>). It is what puts sensor_msgs/Image and PointCloud2 on
+ * the loan path.
+ *
+ * Kept separate from loanable_in_place() because it holds only when the heap
+ * hook is preloaded; without it there is no window and the stricter answer is
+ * the correct one.
+ */
+bool loanable_with_carve(const MessageMembers * members);
+
+/*
+ * Byte offset of the payload array inside the message struct, or 0 if the type has
+ * none. Used to page-align the payload within a loaned slot so a device can be
+ * given a dma-buf that covers exactly the payload and nothing else.
+ */
+uint64_t payload_member_offset(const MessageMembers * members);
+
+/*
+ * The largest live primitive-sequence payload in a filled message: returns a pointer to
+ * its first byte and writes its length, or nullptr when the message has none. The
+ * vector-shaped counterpart to payload_member_offset(), and it must be read from the
+ * filled object because an unbounded member has no extent until the application resizes.
+ */
+const uint8_t * live_payload_span(
+  const MessageMembers * members, const uint8_t * img, uint64_t * len_out);
+
 uint64_t measure_loanable_size(
   const MessageMembers * members,
   const void * ros_message);

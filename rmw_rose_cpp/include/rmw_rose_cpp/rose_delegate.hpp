@@ -14,6 +14,7 @@
 #include "rmw/init.h"
 #include "rmw/event.h"
 
+#include <unordered_map>
 #include <unordered_set>
 #include <mutex>
 
@@ -122,6 +123,48 @@ inline bool rose_is_registered_sub(void * p)
 {
   std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
   return rose_sub_registry().count(p) != 0;
+}
+
+// ── guard conditions: delegate handle + a ROSE eventfd beside it ──
+//
+// Guard conditions stay DELEGATE handles, so the fallback wait and every
+// identifier check behave exactly as before. What is added is an eventfd per
+// guard condition, registered here against the handle's `data` pointer (the
+// only thing rmw_wait's array carries). That makes a guard condition pollable,
+// which is what lets rmw_wait block on ROSE's own descriptors instead of
+// bridging every wakeup through a fastrtps wait -- measured at 32-64 us for the
+// bridge-thread hop alone on a 1 KB message.
+//
+// trigger writes BOTH: the eventfd for the direct path and the delegate for the
+// fallback path, because at trigger time it is not known which path the next
+// wait will take.
+inline std::unordered_map<void *, int> & rose_gc_registry()
+{
+  static std::unordered_map<void *, int> m;
+  return m;
+}
+inline std::mutex & rose_gc_registry_mutex()
+{
+  static std::mutex m;
+  return m;
+}
+inline void rose_gc_register(void * data, int efd)
+{
+  std::lock_guard<std::mutex> lk(rose_gc_registry_mutex());
+  rose_gc_registry()[data] = efd;
+}
+// -1 when the handle is not one of ours, which is the signal rmw_wait uses to
+// refuse the direct path rather than silently ignoring a guard condition.
+inline int rose_gc_efd(void * data)
+{
+  std::lock_guard<std::mutex> lk(rose_gc_registry_mutex());
+  auto it = rose_gc_registry().find(data);
+  return it == rose_gc_registry().end() ? -1 : it->second;
+}
+inline void rose_gc_unregister(void * data)
+{
+  std::lock_guard<std::mutex> lk(rose_gc_registry_mutex());
+  rose_gc_registry().erase(data);
 }
 
 #endif  // RMW_ROSE_CPP__ROSE_DELEGATE_HPP_

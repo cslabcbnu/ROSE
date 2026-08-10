@@ -53,12 +53,9 @@ void drain_wakeup(int efd)
 
 bool ensure_node_mapped(RoseContextImpl * ctx, uint32_t node_id, int own_node_id)
 {
-  /* The own node id used to short-circuit to success here, on the assumption
-   * that subscription creation had already mapped it. That assumption is what
-   * forced every subscriber to commit a 256 MB arena it never used, so
-   * rmw_create_subscription no longer maps anything and this has to resolve the
-   * own band like any other — from the cache, or by mapping it if a source
-   * genuinely turns out to be this node. */
+  /* The own band gets no short-circuit: rmw_create_subscription maps nothing, so
+   * this resolves every node the same way - from the cache, or by mapping it if
+   * a source turns out to be this node. */
   (void)own_node_id;
 
   std::lock_guard<std::mutex> lock(ctx->mapped_nodes_mutex);
@@ -192,21 +189,19 @@ rmw_ret_t take_impl(
 /*
  * Loaned take: hand the reader a pointer straight into the publisher's arena.
  *
- * The publisher appended a loanable object image to the slot — a real C++
- * object whose containers point at arena addresses, which mean the same thing
- * in this process because node arenas map at fixed bands. So there is nothing
- * to rebuild and nothing to copy: 3 MB of PointCloud2 is delivered as one
- * pointer. rclcpp wraps it in a shared_ptr with a no-op deleter and calls
- * rmw_return_loaned_message_from_subscription when the callback is done.
+ * The slot carries a loanable object image - a real C++ object whose containers
+ * point at arena addresses, which mean the same thing here because node arenas
+ * map at fixed bands. So there is nothing to rebuild and nothing to copy: 3 MB
+ * of PointCloud2 is delivered as one pointer. rclcpp wraps it in a shared_ptr
+ * with a no-op deleter and returns it when the callback ends.
  *
- * Unlike the owned path, the slot is NOT returned here. It stays pinned until
- * the loan comes back, which is what stops the publisher's ring from lapping
- * memory the reader is still looking at.
+ * Unlike the owned path the slot is NOT returned here; it stays pinned until the
+ * loan comes back, which is what stops the publisher's ring from lapping memory
+ * the reader is still looking at.
  *
- * If the publisher emitted no loanable image (a type that cannot be
- * represented as one), fall back to building an owned message and loaning
- * that. Same cost as the owned path, no data lost — the loan just happens to
- * be rmw's own memory, which return_loaned then destroys.
+ * If the slot has no loanable image, fall back to building an owned message and
+ * loaning that instead - same cost as the owned path, and return_loaned destroys
+ * it since the memory is then rmw's own.
  */
 rmw_ret_t take_loaned_impl(
   RoseSubscriptionInfo * info, void ** loaned_message, bool * taken,
