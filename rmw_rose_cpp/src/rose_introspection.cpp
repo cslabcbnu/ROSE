@@ -4,11 +4,12 @@
 // for the wire layout and the VAR_INLINE / VAR_ARENA_REF / VAR_MSGSEQ
 // contract.
 //
-// v2 image layout (magic "ROS3"): supports nested messages and sequences of
-// messages. Nested scalar messages contribute no entry of their own: their
-// bytes are inline in the parent's fixed image, and their variable members
-// are emitted into the SAME var table in depth-first order. A sequence of
-// messages is one VAR_MSGSEQ entry whose payload is a self-similar blob:
+// v3 image layout (magic "ROS4", kSegMagic below): nested messages and
+// sequences of messages, plus the optional loanable-image region. A nested
+// scalar message contributes no entry of its own - its bytes are inline in the
+// parent's fixed image and its variable members go into the SAME var table in
+// depth-first order. A sequence of messages is one VAR_MSGSEQ entry whose
+// payload is a self-similar blob:
 //
 //   [ u64 element_count ]
 //   repeat element_count times, 8-byte aligned:
@@ -564,12 +565,10 @@ inline bool string_is_sso(const std::string * s)
  * Re-point a copied SSO string at its own buffer.
  *
  * A short std::string is self-referential: its data pointer targets the local
- * buffer INSIDE the string object. memcpy'ing the struct image therefore
- * produces a copy still pointing at the original's buffer — an address that
- * means nothing in the reading process. The characters did travel with the
- * image; only the pointer has to be rebased. Missing this reads as "SSO is
- * already fine" and segfaults the subscriber on the first frame_id or
- * PointField::name.
+ * buffer inside the string object, so memcpy'ing the struct image leaves the
+ * copy pointing at the ORIGINAL's buffer - an address that means nothing in the
+ * reading process. The characters travelled with the image; only the pointer
+ * needs rebasing.
  *
  * The local-buffer offset is measured from the live source string rather than
  * hardcoded, so it cannot drift from the standard library in use. The data
@@ -1103,27 +1102,16 @@ bool restore_core(
 }
 
 /*
- * Deep-copy a live message image into caller-owned storage.
+ * Deep-copy a live message image into caller-owned storage: the owned-take path
+ * for a slot that carries ONLY a loanable image, which has no wire format to
+ * rebuild from - just a C++ object whose internals point into the publisher's
+ * arena.
  *
- * This is the owned-take path for a slot that carries ONLY a loanable image.
- * Publish used to emit both a flattened wire image and a loanable object image,
- * so a fixed-size payload was written into the slot twice — and the cost was not
- * just the second memcpy. It doubled the slot, so publish walked the arena twice
- * as fast and every page had to be faulted in: profiled at 130.8 faults per
- * message against 2.6 for the variable-size case, 61.5 ms of fault time against
- * 8.5 ms, and that fault time was the whole difference in end-to-end latency
- * (the ioctl time was identical, 11.8 ms against 11.6 ms).
- *
- * With only the loanable image emitted, the owned reader has no wire format to
- * rebuild from — it has a genuine C++ object whose internals point into the
- * publisher's arena. Copying out of that is the same three passes restore_core
- * uses (raw bytes, scrub the pointer-bearing members so the destination owns
- * nothing of the source's, then fill each one), differing only in where the
- * payload comes from: the live object rather than a VarEntry table.
- *
- * Every pointer read out of the source is in the publisher's band, so
- * ensure_mapped has to make it readable first — the same requirement the
- * VAR_ARENA_REF path has.
+ * Same three passes as restore_core (raw bytes, scrub the pointer-bearing
+ * members so the destination owns nothing of the source's, then fill each one),
+ * differing only in where the payload comes from. Every pointer read out of the
+ * source is in the publisher's band, so ensure_mapped must make it readable
+ * first, exactly as on the VAR_ARENA_REF path.
  */
 bool copy_image_core(
   const MessageMembers * members, const uint8_t * src, void * dst_msg,
@@ -1272,22 +1260,22 @@ bool copy_image_core(
 }
 
 /*
- * Visit every pointer a live message image holds into a node band.
+ * Visit the outward pointers a live message image holds.
  *
- * The flattened image carried this information in its VarEntry table, and two
- * callers read it there: publish, to tell the kernel which payload slots to
- * lifetime-pin, and the loaned take path, to map every band the image points
- * into before the reader dereferences it. Emitting only the loanable image
- * removes that table, so both need to read the same facts off the object
- * itself — which is where they were in the first place.
+ * A flattened image carries this in its VarEntry table, read by publish (which
+ * slots to lifetime-pin) and by loaned take (which bands to map before the
+ * reader dereferences them). A loanable-only slot has no table, so both read the
+ * same facts off the object.
  *
- * Only pointers inside a node band are reported. A short string keeps its
- * characters inside the struct and a non-arena payload is ordinary libc memory;
- * neither is a slot, and neither needs mapping.
+ * By default only pointers inside a node band are reported: a short string keeps
+ * its characters in the struct and a non-arena payload is ordinary libc memory,
+ * so neither is a slot. With include_foreign, pointers outside every band are
+ * reported too - what publish_loaned needs in order to refuse a payload that
+ * escaped its slot.
  */
 bool walk_image_refs(
   const MessageMembers * members, const uint8_t * img,
-  ImageRefFn cb, void * user, uint32_t depth)
+  ImageRefFn cb, void * user, uint32_t depth, bool include_foreign = false)
 {
   if (!members || !img || depth > kMaxDepth) {
     return false;
@@ -1301,7 +1289,8 @@ bool walk_image_refs(
 
     if (is_message_scalar(m)) {
       const MessageMembers * sub = sub_members(m);
-      if (!sub || !walk_image_refs(sub, img + m.offset_, cb, user, depth + 1)) {
+      if (!sub || !walk_image_refs(sub, img + m.offset_, cb, user, depth + 1,
+                                   include_foreign)) {
         return false;
       }
       continue;
@@ -1314,7 +1303,7 @@ bool walk_image_refs(
       }
       for (uint64_t k = 0; k < m.array_size_; ++k) {
         if (!walk_image_refs(sub, img + m.offset_ + k * sub->size_of_,
-                             cb, user, depth + 1))
+                             cb, user, depth + 1, include_foreign))
         {
           return false;
         }
@@ -1330,7 +1319,7 @@ bool walk_image_refs(
         continue;
       }
       const uint64_t bytes = (uint64_t)(end - beg);
-      if (bytes && in_node_band(beg) &&
+      if (bytes && (include_foreign || in_node_band(beg)) &&
           !cb((uint64_t)(uintptr_t)beg, bytes, user))
       {
         return false;
@@ -1344,7 +1333,7 @@ bool walk_image_refs(
         const uint64_t count = bytes / sub->size_of_;
         for (uint64_t k = 0; k < count; ++k) {
           if (!walk_image_refs(sub, beg + k * sub->size_of_,
-                               cb, user, depth + 1))
+                               cb, user, depth + 1, include_foreign))
           {
             return false;
           }
@@ -1359,7 +1348,7 @@ bool walk_image_refs(
         continue;             // characters travel inside the struct image
       }
       const auto * ss = reinterpret_cast<const RawStrW *>(img + m.offset_);
-      if (ss->size && ss->ptr && in_node_band(ss->ptr) &&
+      if (ss->size && ss->ptr && (include_foreign || in_node_band(ss->ptr)) &&
           !cb((uint64_t)(uintptr_t)ss->ptr, (uint64_t)ss->size, user))
       {
         return false;
@@ -1422,6 +1411,21 @@ collect_image_refs(
   return c.n;
 }
 
+uint32_t
+collect_image_ptrs(
+  const MessageMembers * members, const uint8_t * img,
+  uint64_t * out, uint32_t max)
+{
+  if (!members || !img || !out) {
+    return UINT32_MAX;
+  }
+  RefCollect c{out, max, 0};
+  if (!walk_image_refs(members, img, ref_collect_cb, &c, 0, true)) {
+    return UINT32_MAX;
+  }
+  return c.n;
+}
+
 bool
 map_image_refs_live(
   const MessageMembers * members, const uint8_t * img,
@@ -1455,6 +1459,134 @@ write_loanable_only_header(uint8_t * seg_base, uint32_t loan_off)
   hdr->var_count = 0;      // no VarEntry table: there is no flattened image
   hdr->loan_off = loan_off;
   hdr->_pad = 0;
+}
+
+uint64_t
+payload_member_offset(const MessageMembers * members)
+{
+  if (!members || !members->members_) {
+    return 0;
+  }
+  /* The payload is the fixed-size array member -- the one a device would be told to
+   * fill. Picked by largest array_size_ rather than by position, because a type may
+   * carry small fixed arrays (a covariance matrix, a 4-element quaternion) that are
+   * not the payload. Returns 0 when there is no such member, which callers read as
+   * "nothing to align". */
+  uint64_t best_off = 0, best_len = 0;
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const auto & m = members->members_[i];
+    if (!m.is_array_ || m.array_size_ == 0 || m.is_upper_bound_) {
+      continue;
+    }
+    if (m.array_size_ > best_len) {
+      best_len = m.array_size_;
+      best_off = m.offset_;
+    }
+  }
+  return best_off;
+}
+
+namespace
+{
+/* Every member shape the reference walker and the copier can follow. Anything else --
+ * a wstring, a vector<bool> (whose bits are not addressable bytes) -- has no pointer
+ * the subscriber could be handed, so it cannot travel in a loanable slot. */
+bool carveable_shape(const MessageMembers * members, uint32_t depth)
+{
+  if (!members || !members->members_ || depth > kMaxDepth) {
+    return false;
+  }
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const auto & m = members->members_[i];
+    if (is_primitive_scalar(m) || is_inline_primitive_array(m) ||
+        is_plain_string(m) || is_primitive_sequence(m))
+    {
+      continue;
+    }
+    if (is_message_scalar(m) || is_message_fixed_array(m) || is_message_sequence(m)) {
+      const MessageMembers * sub = sub_members(m);
+      if (!sub || !carveable_shape(sub, depth + 1)) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+}  // namespace
+
+bool
+loanable_with_carve(const MessageMembers * members)
+{
+  return carveable_shape(members, 0);
+}
+
+const uint8_t *
+live_payload_span(const MessageMembers * members, const uint8_t * img, uint64_t * len_out)
+{
+  /* The largest live primitive sequence in the object -- the vector a device would be
+   * told to fill. Chosen by byte length rather than by declaration order for the same
+   * reason payload_member_offset() picks the largest fixed array: a type may carry
+   * small vectors beside the payload (PointCloud2's `fields`, an Image's future
+   * metadata) and the payload is the big one.
+   *
+   * Read from the LIVE object, not the type: an unbounded member has no size until the
+   * application has resized it, so this is only meaningful after the message is filled.
+   * That is the ordering difference from the fixed-array shape, where the window exists
+   * the moment the slot is borrowed. */
+  if (!members || !members->members_ || !len_out) {
+    return nullptr;
+  }
+  const uint8_t * best = nullptr;
+  uint64_t best_len = 0;
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const auto & m = members->members_[i];
+    if (!is_primitive_sequence(m)) {
+      continue;
+    }
+    const auto * v = reinterpret_cast<const RawVecW *>(img + m.offset_);
+    const auto * beg = static_cast<const uint8_t *>(v->begin);
+    const auto * end = static_cast<const uint8_t *>(v->end);
+    if (!beg || end < beg) {
+      continue;
+    }
+    const uint64_t bytes = (uint64_t)(end - beg);
+    if (bytes > best_len) {
+      best_len = bytes;
+      best = beg;
+    }
+  }
+  *len_out = best_len;
+  return best_len ? best : nullptr;
+}
+
+bool
+loanable_in_place(const MessageMembers * members)
+{
+  if (!members || !members->members_) {
+    return false;
+  }
+  for (uint32_t i = 0; i < members->member_count_; ++i) {
+    const auto & m = members->members_[i];
+    // Nested messages would need their own members walked, and a nested type can
+    // itself carry a vector. Out of scope rather than half-supported.
+    if (m.type_id_ == fields::ROS_TYPE_MESSAGE) {
+      return false;
+    }
+    // Strings and wstrings own heap storage exactly as a vector does.
+    if (m.type_id_ == fields::ROS_TYPE_STRING ||
+        m.type_id_ == fields::ROS_TYPE_WSTRING) {
+      return false;
+    }
+    // Sequences: unbounded (array_size_ == 0) or bounded (is_upper_bound_). A
+    // fixed-size array is is_array_ with a real array_size_ and no upper bound --
+    // the one shape a publisher-side loan exists for.
+    if (m.is_array_ && (m.array_size_ == 0 || m.is_upper_bound_)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 uint64_t

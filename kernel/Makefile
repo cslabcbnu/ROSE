@@ -1,12 +1,14 @@
 # ROSE kernel module build
 #
-#   make            # build rose_core.ko against the running kernel
+#   make            # build rose_core.ko (and rose_dmatest.ko) against the running kernel
+#   make dmatest    # the above plus the userspace driver for the IOMMU probe
 #   make clean
 #
 # The header rose_ioctl.h lives in this directory and is the single source of
 # truth for the kernel/userspace contract (rmw_rose_cpp symlinks to it).
 
 obj-m += rose_core.o
+obj-m += rose_dmatest.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
@@ -14,5 +16,15 @@ PWD  := $(shell pwd)
 all:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
+# rose_dmatest answers what vivid cannot: does a device genuinely behind an IOMMU accept
+# the arena's scattered pages as one contiguous buffer? See rose_dmatest.c.
+dmatest: all rose_dmatest_tool
+
+rose_dmatest_tool: rose_dmatest_tool.c rose_dmatest.h rose_ioctl.h
+	$(CC) -O2 -Wall -Wextra -I. $< -o $@
+
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	rm -f rose_dmatest_tool
+
+.PHONY: all dmatest clean

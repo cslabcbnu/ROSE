@@ -59,23 +59,14 @@ rmw_create_subscription(
   auto node_info = static_cast<RoseNodeInfo *>(node->data);
   auto ctx = node_info->ctx;
 
-  /* A subscription deliberately maps NOTHING here.
+  /* A subscription deliberately maps NOTHING here. It reads other nodes' bands,
+   * and the take path maps each source on demand.
    *
-   * It reads other nodes' bands, and the take path maps each source band on
-   * demand. Mapping its own band used to happen at this point, and the cost was
-   * invisible until the benchmark measured memory: MAP_NODE is what triggers
-   * rose_ensure_node_arena(), so every subscriber committed a full
-   * ROSE_ARENA_SIZE arena it then never allocated from — arena routing is gated
-   * on a native *publisher* existing in the process, so a pure subscriber has no
-   * path that draws from its own band at all.
-   *
-   * With one talker and N listeners the arena count was N+1: 2.4 GB at N=8
-   * against 62-114 MB for the DDS backends. Now only publishers commit an arena.
-   *
-   * ensure_node_mapped() no longer assumes the own band is mapped, so the case
-   * this used to cover (a same-process publisher on a different node) is handled
-   * on demand like any other source.
-   */
+   * Mapping the own band here would call MAP_NODE, which triggers
+   * rose_ensure_node_arena() - so every pure subscriber would carry an arena it
+   * can never draw from, since arena routing is gated on a native publisher
+   * existing in the process. With one talker and N listeners that was N+1
+   * arenas. Only publishers get one now. */
 
   const rose::MessageMembers * members = rose::get_members(type_support);
   if (!members) {

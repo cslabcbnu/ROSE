@@ -36,20 +36,7 @@
 extern "C"
 {
 
-rmw_ret_t
-rmw_borrow_loaned_message(
-  const rmw_publisher_t * publisher,
-  const rosidl_message_type_support_t * type_support,
-  void ** ros_message)
-{
-  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
-  if (publisher->implementation_identifier == rose_delegate().identifier) {
-    return rose_delegate().borrow_loaned_message(
-      publisher, type_support, ros_message);
-  }
-  RMW_SET_ERROR_MSG("loaned messages not supported on ROSE-native topics");
-  return RMW_RET_UNSUPPORTED;
-}
+// rmw_borrow_loaned_message: implemented in rmw_publish.cpp (publisher-side loans)
 
 
 rmw_ret_t
@@ -254,20 +241,7 @@ rmw_network_flow_endpoint_array_fini(
   return RMW_RET_UNSUPPORTED;
 }
 
-rmw_ret_t
-rmw_publish_loaned_message(
-  const rmw_publisher_t * publisher,
-  void * ros_message,
-  rmw_publisher_allocation_t * allocation)
-{
-  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
-  if (publisher->implementation_identifier == rose_delegate().identifier) {
-    return rose_delegate().publish_loaned_message(
-      publisher, ros_message, allocation);
-  }
-  RMW_SET_ERROR_MSG("loaned messages not supported on ROSE-native topics");
-  return RMW_RET_UNSUPPORTED;
-}
+// rmw_publish_loaned_message: implemented in rmw_publish.cpp (publisher-side loans)
 
 rmw_ret_t
 rmw_publisher_event_init(
@@ -293,19 +267,7 @@ rmw_publisher_get_network_flow_endpoints(
   return RMW_RET_UNSUPPORTED;
 }
 
-rmw_ret_t
-rmw_return_loaned_message_from_publisher(
-  const rmw_publisher_t * publisher,
-  void * loaned_message)
-{
-  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
-  if (publisher->implementation_identifier == rose_delegate().identifier) {
-    return rose_delegate().return_loaned_message_from_publisher(
-      publisher, loaned_message);
-  }
-  RMW_SET_ERROR_MSG("loaned messages not supported on ROSE-native topics");
-  return RMW_RET_UNSUPPORTED;
-}
+// rmw_return_loaned_message_from_publisher: implemented in rmw_publish.cpp (publisher-side loans)
 
 // rmw_return_loaned_message_from_subscription: implemented in rmw_take.cpp (loaned zero-copy path)
 

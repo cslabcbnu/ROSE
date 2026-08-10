@@ -33,6 +33,11 @@
  * hook is not preloaded (null → skipped, no zero-copy but no crash). */
 extern "C" void rose_heaphook_publish_enable(void) __attribute__((weak));
 extern "C" void rose_heaphook_publish_disable(void) __attribute__((weak));
+/* Presence of the carve window decides whether a heap-owning type can be loaned; see
+ * can_loan_messages below. Weak, so the rmw still links without the hook. */
+extern "C" int rose_heaphook_carve_begin(void *, size_t) __attribute__((weak));
+extern "C" size_t rose_heaphook_carve_used(const void *) __attribute__((weak));
+extern "C" void rose_heaphook_carve_end(void *) __attribute__((weak));
 extern "C"
 {
 
@@ -67,8 +72,8 @@ rmw_create_publisher(
   auto ctx = node_info->ctx;
 
   /* First ROSE-native endpoint in this process: map the arena band now. Node
-   * creation no longer does it, because that committed an arena for every rmw
-   * node whether or not it carried a routed topic. */
+   * creation does not, since that would give an arena to every rmw node whether
+   * or not it carries a routed topic. */
   if (!rose_ensure_endpoint_bands_mapped(ctx, (uint32_t)node_info->node_id)) {
     RMW_SET_ERROR_MSG("failed to map node arena band");
     return nullptr;
@@ -83,10 +88,9 @@ rmw_create_publisher(
   struct rose_topic_info ti;
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
-  // type_name is graph/debug metadata only; introspection field names for the
-  // message type string differ across distributions, so we leave it empty
-  
-  // rather than depend on a specific field. pub/sub does not need it.
+  // type_name is graph/debug metadata only, and the introspection field holding
+  // the type string differs across distributions, so leave it empty rather than
+  // depend on one. pub/sub does not need it.
   ti.type_name[0] = '\0';
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
@@ -151,7 +155,23 @@ rmw_create_publisher(
     rose_heaphook_publish_enable();
   }
 
-  pub->can_loan_messages = false;
+  /* Can this type be loaned? Two ways, both implemented in rmw_publish.cpp:
+   *
+   *   in place  every byte is inside the struct image (a uint8[N] payload).
+   *   by carve  the type owns heap storage - a vector, a string, a nested
+   *             message with either. Needs the heap hook preloaded, because the
+   *             application's allocations have to land in a carve window inside
+   *             the slot and there is no window without it. This is what puts
+   *             sensor_msgs/Image and PointCloud2 on the loan path.
+   *
+   * Either way an init_function is required, so the object can be constructed in
+   * the arena; borrow reports UNSUPPORTED otherwise and rclcpp falls back to an
+   * ordinary publish. */
+  pub->can_loan_messages =
+    info->members && info->members->init_function &&
+    (rose::loanable_in_place(info->members) ||
+     (rose_heaphook_carve_begin && rose_heaphook_carve_used &&
+      rose_heaphook_carve_end && rose::loanable_with_carve(info->members)));
   return pub;
 }
 
