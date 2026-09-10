@@ -19,6 +19,7 @@
 #include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_routing.hpp"
+#include "rmw_rose_cpp/rose_endpoint.hpp"
 
 /*
  * Message payloads live in the publishing NODE's arena, not in a per-topic
@@ -88,19 +89,19 @@ rmw_create_publisher(
   struct rose_topic_info ti;
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
-  // type_name is graph/debug metadata only, and the introspection field holding
-  // the type string differs across distributions, so leave it empty rather than
-  // depend on one. pub/sub does not need it.
-  ti.type_name[0] = '\0';
+  rose::type_name_of(members, ti.type_name, sizeof(ti.type_name));
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
   ti.seg_size = rose::estimate_seg_size(members);
+  // KEEP_LAST depth and durability are honoured; RELIABLE and KEEP_ALL are
+  // downgraded, with a warning (rose_endpoint.hpp).
+  rose::warn_qos_downgrade(*qos_profile, topic_name, "publisher");
   ti.qos.history = ROSE_HISTORY_KEEP_LAST;
   ti.qos.depth = qos_profile->depth ? (uint32_t)qos_profile->depth : 1;
   ti.qos.reliability = ROSE_RELIABILITY_BEST_EFFORT;
-  // Durability is honoured now (kernel item 4): a TRANSIENT_LOCAL publisher
-  // makes the kernel pin its last messages so a late joiner gets them, with no
-  // copy and no history cache. Anything else stays volatile.
+  // A TRANSIENT_LOCAL publisher makes the kernel pin its last messages so a
+  // late joiner gets them, with no copy and no history cache. Anything else
+  // stays volatile.
   ti.qos.durability =
     (qos_profile->durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL)
       ? ROSE_DURABILITY_TRANSIENT_LOCAL

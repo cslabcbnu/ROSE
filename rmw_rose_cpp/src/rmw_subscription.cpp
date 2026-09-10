@@ -19,6 +19,7 @@
 #include "rmw_rose_cpp/rose_node_map.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_routing.hpp"
+#include "rmw_rose_cpp/rose_endpoint.hpp"
 #include "rmw_rose_cpp/rose_bridge.hpp"
 
 /*
@@ -83,10 +84,14 @@ rmw_create_subscription(
   struct rose_topic_info ti;
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
-  ti.type_name[0] = '\0';
+  rose::type_name_of(members, ti.type_name, sizeof(ti.type_name));
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
   ti.seg_size = rose::estimate_seg_size(members);
+  // KEEP_LAST depth and durability are honoured; RELIABLE and KEEP_ALL are
+  // downgraded, with a warning (rose_endpoint.hpp). Reliability itself is not
+  // sent: the kernel ignores it.
+  rose::warn_qos_downgrade(*qos_policies, topic_name, "subscription");
   ti.qos.history = ROSE_HISTORY_KEEP_LAST;
   ti.qos.depth = qos_policies->depth ? (uint32_t)qos_policies->depth : 1;
   // A TRANSIENT_LOCAL reader asks the kernel to start its cursor behind the

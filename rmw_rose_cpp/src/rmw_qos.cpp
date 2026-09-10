@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <cstdio>
+
 #include "rmw/error_handling.h"
 #include "rmw/qos_profiles.h"
 #include "rmw/rmw.h"
@@ -8,10 +10,13 @@ extern "C"
 {
 
 /*
- * Phase 1 supports History (KEEP_LAST) + Depth; other policies are carried but
- * inert (reliability downgraded to best-effort, durability volatile). We report
- * every requested profile as compatible so rcl proceeds; a stricter check can
- * be added when reliable/durable land in phase 2.
+ * Compatibility as ROSE actually behaves, not as DDS would match. The kernel
+ * honours KEEP_LAST depth and durability; reliability is always best-effort.
+ * So no pair of profiles fails to communicate, and the answer is never ERROR.
+ * Two requests are downgraded and reported as WARNING so rcl surfaces them:
+ * a RELIABLE subscription (delivered best-effort), and a TRANSIENT_LOCAL
+ * subscription against a VOLATILE publisher (it receives live messages but no
+ * retained history, because only a TRANSIENT_LOCAL publisher pins any).
  */
 rmw_ret_t
 rmw_qos_profile_check_compatible(
@@ -21,12 +26,28 @@ rmw_qos_profile_check_compatible(
   char * reason,
   size_t reason_size)
 {
-  (void)publisher_profile;
-  (void)subscription_profile;
-  (void)reason;
-  (void)reason_size;
   RMW_CHECK_ARGUMENT_FOR_NULL(compatibility, RMW_RET_INVALID_ARGUMENT);
+  if (reason && reason_size) {
+    reason[0] = '\0';
+  }
   *compatibility = RMW_QOS_COMPATIBILITY_OK;
+
+  const char * why = nullptr;
+  if (subscription_profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE) {
+    why = "subscription asked for RELIABLE; ROSE delivers best-effort";
+  } else if (
+    subscription_profile.durability == RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL &&
+    publisher_profile.durability != RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL)
+  {
+    why = "subscription asked for TRANSIENT_LOCAL history that a VOLATILE "
+      "publisher does not retain";
+  }
+  if (why) {
+    *compatibility = RMW_QOS_COMPATIBILITY_WARNING;
+    if (reason && reason_size) {
+      snprintf(reason, reason_size, "%s", why);
+    }
+  }
   return RMW_RET_OK;
 }
 
