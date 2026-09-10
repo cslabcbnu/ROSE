@@ -1250,6 +1250,8 @@ bool copy_image_core(
                   v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
         case 8: { auto * v = reinterpret_cast<std::vector<uint64_t> *>(out + m.offset_);
                   v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
+        case 16: { auto * v = reinterpret_cast<std::vector<long double> *>(out + m.offset_);
+                  v->resize(count); memcpy(v->data(), sbeg, bytes); break; }
         default: return false;
       }
       continue;
