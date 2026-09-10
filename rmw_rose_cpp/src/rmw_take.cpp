@@ -87,7 +87,7 @@ struct EnsureState
 bool ensure_ref_mapped(uint64_t vaddr, uint64_t length, void * user)
 {
   auto * st = static_cast<EnsureState *>(user);
-  if (vaddr < ROSE_SYSTEM_BASE || vaddr + length > ROSE_TOPIC_BASE) {
+  if (vaddr < ROSE_SYSTEM_BASE || vaddr + length > ROSE_SYSTEM_END) {
     return false;  // not a node-arena address: refuse to touch it
   }
   const uint32_t node_id =
