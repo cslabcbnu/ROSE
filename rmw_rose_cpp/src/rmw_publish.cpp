@@ -786,8 +786,8 @@ int rose_activate_loan(const rmw_publisher_t * publisher, void * ros_message)
  * The returned fd holds a reference on the slot, so the kernel will not reclaim
  * it while the device may still be writing. Returns the fd, or -1 with errno.
  *
- * visibility("default") is required: the library is built with hidden
- * visibility, so without it dlsym cannot find this symbol. */
+ * visibility("default") is explicit so the symbol stays reachable by dlsym
+ * even if the build ever switches to -fvisibility=hidden. */
 extern "C" __attribute__((visibility("default")))
 int rose_export_loaned_dmabuf(const rmw_publisher_t * publisher,
                               void * ros_message)
