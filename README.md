@@ -275,4 +275,81 @@ Load-bearing for anyone running this.
 
 Figures that justify defaults are collected here rather than in code comments.
 
-<!-- filled from the comment audit -->
+All figures below were taken on the development host (Linux 6.8, Autoware
+sensing workloads or the synthetic talker/listener pairs in `test/`) while the
+corresponding default was chosen; they are the origin of the default, not an
+evaluation. Sections refer to the parameter or design choice they justify.
+
+### Kernel defaults
+
+- **`contig_kb` off.** With contiguous backing on, a 1080p camera workload
+  measured a dma p50 of 799 us at `contig_kb=1024` against 175 us off, about
+  4x, because the per-frame ALLOC does high-order allocation. Off, dma latency
+  is flat across frame size.
+- **`quarantine_mb = 1`.** The window delays page reuse, so a fixed-size
+  payload lands on cold pages when it is large: at 64 MB, 36.6 newly faulted
+  pages per publish and p50 360.6 us; at 1 MB, 0.6 pages and 195.6 us. Fully
+  off measured slightly worse (200.8 us) and leaves no margin for a reader
+  descheduled between dropping its barrier and reading.
+- **First-fit allocation (`alloc_nextfit=N`).** Next-fit's forward-only hint
+  first-touches every arena page: 130,556 faults over 400 messages on a 1 MB
+  payload, with a p99-p50 spread of 691 us against 100 us for first-fit.
+- **TAKE re-arms the eventfd only while `retain_count > 0`.** Re-arming on
+  every take costs an extra wakeup and a full executor wait-set pass, measured
+  at 1.3-1.8x p50 on the owned-take path.
+- **`ROSE_P2_SIZE_THRESHOLD = 64 KB`.** Under Autoware with the threshold at
+  1 KB, 37k ALLOC + 37k FREE ioctls per 20 s cost 199 ms of kernel time against
+  3.6 ms for the pointcloud work itself. Lidar payloads run 118 KB to 3 MB, so
+  64 KB keeps all of them arena-resident while dropping about 98% of the ioctl
+  traffic.
+- **`ROSE_P2_PUB_RELEASE` (FREE folded into PUBLISH).** A 1 KB message cost
+  16.9 us of kernel time across about 5.2 ioctls; halving the arena (and the
+  slot table the allocator scans) moved alloc only from 4.01 to 3.68 us, so the
+  cost is the syscall round trip, about 3.3 us a call, and the only lever is
+  fewer calls.
+- **`ROSE_DMABUF_SUBRANGE`.** Exporting a whole slot to a V4L2 device let it
+  overwrite the loanable header and land the payload 32 bytes early: a 1080p
+  capture published 12 frames the subscriber rejected.
+
+### rmw design choices
+
+- **Direct wait path over the bridge.** The bridge hop cost 32-64 us from
+  publish to the bridge thread's wake and 64-128 us from bridge to take, about
+  200 us end to end for a 1 KB message.
+- **An all-ROSE wait set never occurs.** Every rclcpp node carries six parameter
+  services; a typical wait set showed `services=7 deleg_subs=1`, which is why
+  the direct path is chosen by rate, not by composition.
+- **`ROSE_DELEGATE_POLL_MS = 20`.** A first guess of 2 ms raised CPU from 1.6%
+  to 3.7%. Sweeping 2/5/10/20/50 ms gave p50 133/126/112/106/114 us at
+  3.7/2.0/1.5/1.4/1.3% CPU; the bridge path sat at 170 us and 1.6%.
+- **Harvest the delegate only when needed.** Harvesting every round cost
+  1.8% -> 3.4% CPU on a 1 KB stream.
+- **One poll() over all eventfds.** On a 50-topic 1 KB workload the process
+  made 2,898,619 syscalls, 2,504,300 of them poll (86%) against 100,112
+  data-plane ioctls (3.5%); CycloneDDS over iceoryx made 211,786 in total.
+- **drain_wakeup reads once.** A drain loop's second read was always EAGAIN:
+  104,002 reads for 50,000 messages on the same workload.
+- **One image per slot (`ROSE_SINGLE_IMAGE`).** Slot size drives subscriber
+  page faults: 130.8 faults per message against 2.6 for the variable-size case.
+- **Loans for fixed `uint8[N]` shapes.** rmw_publish took 256-512 us for the
+  fixed shape against 32-64 us for the variable one.
+- **Skip init_function on a borrowed buffer.** Zeroing a `uint8[1048576]`
+  message raised CPU from 6.9% to 8.8%.
+- **Lazy band mapping.** One Autoware run reached node id 113; mapping every
+  node's band at creation had committed about 29 GB.
+
+### Heap hook
+
+- **Equality lands in the arena.** With allocations of exactly the threshold
+  going to libc, publish copied the payload inline and showed a dip at exactly
+  64 KB: 282 us against 183 us at 256 KB.
+- **Carve-window registry of 64 entries.** A capture loop holds cameras x
+  driver buffers at once; the sizing case was 16 cameras x 4 buffers.
+
+### dma-buf through a real device
+
+- `vivid` is a platform device with no IOMMU group, so its DMA goes through
+  swiotlb, whose single-mapping limit is 256 KB; a 2 MB segment was rejected
+  outright. vb2 dma-contig wants one chunk for the whole buffer: order 10 for a
+  4 MB frame, order 12 for 15.8 MB, both beyond the buddy allocator. This is
+  why `rose_dmatest` exists.
