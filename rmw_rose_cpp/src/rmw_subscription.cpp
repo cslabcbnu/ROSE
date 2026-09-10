@@ -145,10 +145,6 @@ rmw_create_subscription(
     std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
     rose_sub_registry().insert(info);
   }
-  {
-    std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
-    rose_sub_registry().insert(info);
-  }
 
   if (!rose_bridge_register(efd, info->bridge_gc)) {
     {
