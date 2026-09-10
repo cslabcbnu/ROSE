@@ -41,6 +41,12 @@ bool RoseDelegate::load()
   ROSE_DLG_LOAD(init,              "rmw_init");
   ROSE_DLG_LOAD(shutdown,          "rmw_shutdown");
   ROSE_DLG_LOAD(context_fini,      "rmw_context_fini");
+
+  ROSE_DLG_LOAD(count_publishers,             "rmw_count_publishers");
+  ROSE_DLG_LOAD(count_subscribers,            "rmw_count_subscribers");
+  ROSE_DLG_LOAD(get_topic_names_and_types,    "rmw_get_topic_names_and_types");
+  ROSE_DLG_LOAD(get_node_names,               "rmw_get_node_names");
+  ROSE_DLG_LOAD(get_node_names_with_enclaves, "rmw_get_node_names_with_enclaves");
   ROSE_DLG_LOAD(create_node,       "rmw_create_node");
   ROSE_DLG_LOAD(destroy_node,      "rmw_destroy_node");
   ROSE_DLG_LOAD(create_publisher,  "rmw_create_publisher");

@@ -13,6 +13,7 @@
 #include "rmw/rmw.h"
 #include "rmw/init.h"
 #include "rmw/event.h"
+#include "rmw/get_topic_names_and_types.h"
 
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +36,13 @@ struct RoseDelegate
   // node
   decltype(&rmw_create_node)  create_node = nullptr;
   decltype(&rmw_destroy_node) destroy_node = nullptr;
+
+  // graph: every ROSE node has a delegate twin, and rmw_graph.cpp asks it
+  decltype(&rmw_count_publishers)             count_publishers = nullptr;
+  decltype(&rmw_count_subscribers)            count_subscribers = nullptr;
+  decltype(&rmw_get_topic_names_and_types)    get_topic_names_and_types = nullptr;
+  decltype(&rmw_get_node_names)               get_node_names = nullptr;
+  decltype(&rmw_get_node_names_with_enclaves) get_node_names_with_enclaves = nullptr;
 
   // pub/sub (delegated for non-ROSE-routed topics)
   decltype(&rmw_create_publisher)     create_publisher = nullptr;
