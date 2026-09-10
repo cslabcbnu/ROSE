@@ -543,11 +543,9 @@ void *calloc(size_t nmemb, size_t size)
 		}
 	}
 
-	/* FIXME: malloc() tests `size < size_threshold`, so it honours the
-	 * ROSE_SIZE_THRESHOLD override and puts an allocation of exactly the
-	 * threshold in the arena. This tests the raw constant with `<=` and does
-	 * neither, so calloc and malloc disagree at the boundary. */
-	if (!arena_enabled || total <= ROSE_P2_SIZE_THRESHOLD)
+	/* Same routing rule as malloc(): at or above size_threshold goes to the
+	 * arena, honouring the ROSE_SIZE_THRESHOLD override. */
+	if (!arena_enabled || total < size_threshold)
 		return real_calloc(nmemb, size);
 
 	in_hook = 1;
@@ -626,10 +624,6 @@ void *realloc(void *ptr, size_t size)
 		return np;
 	}
 
-	/* FIXME: both arms are identical - the arena_enabled test is vestigial.
-	 * Correct as it stands (a non-arena pointer belongs to libc either way),
-	 * but the condition says something the code does not do. */
-	if (in_hook || !arena_enabled)
-		return real_realloc(ptr, size);
+	/* A non-arena pointer belongs to libc whatever the hook state. */
 	return real_realloc(ptr, size);
 }
