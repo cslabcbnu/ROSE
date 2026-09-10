@@ -178,13 +178,10 @@ struct rose_arena_expand {
 };
 
 /* ─────────────────────────────────────────────────────────────
- * Graph queries.
- *
- * UNIMPLEMENTED IN THE KERNEL: rose_ioctl() has no case for ROSE_GET_NODES or
- * ROSE_GET_TOPICS, so both fail with -ENOTTY. rmw_graph.cpp calls them anyway,
- * which means rmw_get_node_names() reports an error and the topic-name queries
- * quietly return an empty list. Graph introspection of ROSE endpoints does not
- * work; add the dispatch cases before relying on it.
+ * Graph queries - legacy, UNIMPLEMENTED. rose_ioctl() has no case for
+ * ROSE_GET_NODES or ROSE_GET_TOPICS (they fail with -ENOTTY) and nothing calls
+ * them: the rmw answers graph queries through its delegate (rmw_graph.cpp).
+ * Kept, with their structs, so the numbers are not reused.
  * ───────────────────────────────────────────────────────────── */
 #define ROSE_MAX_GRAPH_NODES   256
 #define ROSE_MAX_GRAPH_TOPICS  1024
@@ -215,8 +212,9 @@ struct rose_graph_topics {
 /* ─────────────────────────────────────────────────────────────
  * ioctl command set
  *
- * Large structs (graph) exceed the 14-bit size field of _IO*, so they pass a
- * userspace pointer (uintptr_t) and the kernel does copy_to_user itself.
+ * The legacy graph structs exceed the 14-bit size field of _IO*, which is why
+ * GET_NODES/GET_TOPICS were declared with a uintptr_t argument (intended
+ * design; never implemented).
  * ───────────────────────────────────────────────────────────── */
 #define ROSE_CREATE_NODE     _IOWR(ROSE_MAGIC, 1,  struct rose_node_info)
 #define ROSE_DESTROY_NODE    _IOW (ROSE_MAGIC, 2,  int)
@@ -390,8 +388,8 @@ struct rose_p2_map_node {
  * when it does not exceed the intra-process subscriber count. A wrong answer
  * silently drops the topic off the ROSE data plane whenever publisher and
  * subscriber share a process (every rclcpp component container). So the count
- * has to be real, and cheap: ROSE_GET_TOPICS copies the whole ~280KB graph
- * table, which is not something a publish path can afford.
+ * has to be real, and cheap: a whole-graph query (the legacy GET_TOPICS would
+ * have copied a ~280KB table) is not something a publish path can afford.
  */
 struct rose_topic_counts {
 	__u32 topic_id;          /* in  */
