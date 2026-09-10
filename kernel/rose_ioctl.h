@@ -19,9 +19,9 @@
  * subscriber of the slot's topic. Read-only calls (TOPIC_COUNTS, MAP_NODE) and
  * the shared topic label (CREATE_TOPIC, SUBSCRIBE) are open to any fd.
  *
- * Two generations live here: the legacy topic-arena calls (ioctls 1-12, mostly
- * unimplemented - see the notes below) and the node-arena data plane (20+),
- * which is the one in use.
+ * Two generations live here. Ioctls 1-5 (node, topic, subscribe) are live;
+ * 6-12 are the legacy topic-arena calls, unimplemented and kept only to reserve
+ * their numbers; 20+ is the node-arena data plane.
  */
 #ifndef ROSE_IOCTL_H
 #define ROSE_IOCTL_H
@@ -32,13 +32,8 @@
 #else
 #  include <sys/ioctl.h>
 #  include <stdint.h>
-/* linux/types.h rather than hand-rolled typedefs: it is a UAPI header, usable
- * from userspace C and C++, and it gives byte-for-byte the same __u32/__u64/__s32
- * the kernel side compiles against. Local typedefs made __u64 an `unsigned long`
- * where the kernel's is `unsigned long long` — the same width on LP64, so the
- * ABI matched, but they collided with any other UAPI header in the same
- * translation unit (linux/udmabuf.h, linux/videodev2.h — exactly the headers a
- * dma-buf user needs). */
+/* UAPI types rather than local typedefs: byte-identical to the kernel side and
+ * free of collisions with other UAPI headers (linux/udmabuf.h, linux/videodev2.h). */
 #  include <linux/types.h>
 #endif
 
@@ -59,15 +54,15 @@
 #  define ROSE_PAGE_SIZE     4096ULL
 #endif
 
-/* ── QoS. History/Depth and Durability are honoured; Reliability is carried but
- * inert. ── */
+/* ── QoS. Depth and Durability are honoured; History and Reliability are
+ * carried but not read by the kernel. ── */
 enum rose_qos_history {
 	ROSE_HISTORY_KEEP_LAST = 0,
 	ROSE_HISTORY_KEEP_ALL  = 1,   /* unsupported; field only */
 };
 enum rose_qos_reliability {
 	ROSE_RELIABILITY_BEST_EFFORT = 0,
-	ROSE_RELIABILITY_RELIABLE    = 1,  /* downgraded to best-effort */
+	ROSE_RELIABILITY_RELIABLE    = 1,  /* not read by the kernel; the rmw downgrades it */
 };
 enum rose_qos_durability {
 	ROSE_DURABILITY_VOLATILE        = 0,
@@ -85,8 +80,8 @@ struct rose_qos {
 	__u32 durability;   /* enum rose_qos_durability */
 };
 
-/* Legacy slot state, unused. The live states are enum rose_p2_state in
- * rose_core.c (FREE / BORROWED / COMMITTED / ZOMBIE). */
+/* Legacy, referenced by nothing; kept alongside the reserved legacy ioctls
+ * 6-12 below. */
 enum rose_slot_state {
 	ROSE_SLOT_FREE     = 0,
 	ROSE_SLOT_BORROWED = 1,
@@ -103,24 +98,25 @@ struct rose_node_info {
 
 /* ─────────────────────────────────────────────────────────────
  * Topic create / subscribe. Used by both create_publisher and
- * create_subscription; a subscriber may create the topic first with only a
- * guess, and the publisher's values are authoritative.
+ * create_subscription. The first caller to name a topic fixes its QoS: the
+ * ring depth is the first creator's (clamped to ROSE_MAX_RING_DEPTH), and a
+ * later TRANSIENT_LOCAL publisher upgrades durability but nothing downgrades
+ * it. The kernel reports the values in force in qos.durability and ring_depth.
  *
  *   fixed_size : message struct size (introspection size_of_)
  *   seg_size   : upper-bound hint for the variable part, derived by the rmw
- *                layer and overridable with ROSE_SEG_SIZE. Slots are sized
- *                per message, so the kernel only records this - but a loan
- *                reserves its carve window from it, so a topic carrying
- *                camera frames must raise it.
+ *                layer and overridable with ROSE_SEG_SIZE; a loan reserves
+ *                its carve window from it.
+ * Neither is read by the kernel; both are rmw-internal hints carried here.
  * ───────────────────────────────────────────────────────────── */
 struct rose_topic_info {
 	char  topic_name[ROSE_TOPIC_NAME_MAX];
 	char  type_name[ROSE_MAX_TYPE_NAME];  /* introspection type name (graph/debug) */
 	int   node_id;
 
-	/* publisher-provided (fix arena layout on first create) */
-	__u64 fixed_size;   /* message struct size (slot fixed stride basis) */
-	__u64 seg_size;     /* per-slot arena segment (variable-part upper bound) */
+	/* rmw-internal hints, not read by the kernel */
+	__u64 fixed_size;   /* message struct size */
+	__u64 seg_size;     /* variable-part upper bound (loan carve window) */
 	struct rose_qos qos;
 
 	/* subscriber-provided */
@@ -140,41 +136,33 @@ struct rose_topic_info {
 };
 
 /* ─────────────────────────────────────────────────────────────
- * Legacy topic-arena data plane: ALLOC/COMMIT, TAKE/RETURN, ARENA_EXPAND.
- *
- * UNIMPLEMENTED. rose_ioctl() dispatches none of these and nothing calls them;
- * they return -ENOTTY. Superseded by the node-arena calls in the 20+ range
- * below. Kept so the numbers are not reused.
+ * Legacy topic-arena data plane (ioctls 6-10). Unimplemented: rose_ioctl()
+ * dispatches none of them and nothing calls them (-ENOTTY). Kept, with these
+ * structs, only so the numbers are not reused.
  * ───────────────────────────────────────────────────────────── */
 struct rose_publish_msg {
 	int   topic_id;
-
-	/* kernel-returned (ALLOC) */
-	__u32 slot_idx;     /* reserved slot */
-	__u32 seq;          /* sequence number */
-	__u64 seg_off;      /* slot's arena segment start (VMA-relative) */
-	__u64 seg_size;     /* segment size (write upper bound) */
-
-	/* userspace-provided (COMMIT) */
-	__u64 msg_off;      /* message start offset (VMA-relative; usually seg_off) */
-	__u64 msg_size;     /* total bytes written (fixed + variable) */
+	__u32 slot_idx;
+	__u32 seq;
+	__u64 seg_off;
+	__u64 seg_size;
+	__u64 msg_off;
+	__u64 msg_size;
 };
 
 struct rose_take_msg {
 	int   topic_id;
 	int   sub_id;
-
-	/* kernel-returned */
 	__u32 slot_idx;
 	__u32 seq;
-	__u64 msg_off;      /* message start offset (VMA-relative) */
-	__u64 msg_size;     /* message size */
+	__u64 msg_off;
+	__u64 msg_size;
 };
 
 struct rose_arena_expand {
 	int   topic_id;
-	__u64 need_off;      /* VMA-relative; pages must exist up to here */
-	__u64 committed_off; /* kernel-returned: populated up to this offset */
+	__u64 need_off;
+	__u64 committed_off;
 };
 
 /* ─────────────────────────────────────────────────────────────
@@ -267,21 +255,19 @@ struct rose_graph_topics {
 /* Node arena internal layout (VMA-relative offsets). */
 #define ROSE_P2_META_OFF     0x0                      /* [0 .. 4KB) header */
 #define ROSE_P2_META_SIZE    0x1000
-#define ROSE_P2_LUT_OFF      ROSE_P2_META_SIZE        /* page->slot LUT (5.7) */
+#define ROSE_P2_LUT_OFF      ROSE_P2_META_SIZE        /* page->slot LUT */
 #define ROSE_P2_SLOT_NONE    0xFFFF                   /* LUT empty marker */
 
 /* Allocations of at least this size are routed to the node arena; smaller ones
  * go to libc. Defined here so the kernel and the heap hook agree.
  *
- * Sized to admit sensor payloads and nothing else. Arena routing is a
+ * Sized to admit sensor payloads and nothing else: arena routing is a
  * process-global gate, so one ROSE publisher in a component container turns
- * EVERY allocation above the line into a syscall - TF buffers, diagnostics,
- * executor internals, the DDS receive path of delegated topics. Measured under
- * Autoware at 1 KB: 37k ALLOC + 37k FREE ioctls per 20 s for 199 ms of kernel
- * time, against 3.6 ms for the actual pointcloud work. Lidar payloads run 118 KB
- * to 3 MB, so 64 KB keeps all of them arena-resident while dropping ~98% of the
- * ioctl traffic. Smaller payloads are copied inline into the master slot, which
- * beats a round trip to the kernel. */
+ * EVERY allocation above the line into an ALLOC/FREE ioctl pair (TF buffers,
+ * diagnostics, executor internals, the DDS receive path of delegated topics),
+ * while 64 KB still keeps lidar and camera payloads arena-resident. Smaller
+ * payloads are copied inline into the master slot, which beats a round trip to
+ * the kernel. */
 #define ROSE_P2_SIZE_THRESHOLD  (64 * 1024)
 
 /* ── Request structs. Offsets are within the calling node's arena unless noted. */
@@ -324,14 +310,10 @@ struct rose_p2_free {
 #define ROSE_P2_MAX_REFS 8
 
 /* ROSE_P2_PUB_RELEASE: the publisher is done with the master slot the moment it
- * is registered, so fold the FREE_SLOT that always followed into the publish
- * itself.
+ * is registered, so the FREE_SLOT that would follow is folded into the publish.
  *
- * Measured motivation: a 1 KB message costs 16.9 us of kernel time across ~5.2
- * ioctls, and the per-call cost does not come from the work inside — halving the
- * arena (and with it the slot table the allocator scans) left alloc at 3.68 vs
- * 4.01 us, i.e. unchanged. What is left is syscall round-trip, about 3.3 us a
- * call, and the only way to spend less of it is to make fewer calls.
+ * Motivation: per-message kernel time is dominated by syscall round trips, not
+ * by the work inside them, so the only way to spend less is to make fewer calls.
  *
  * Semantics are exactly ALLOC -> write -> PUBLISH -> FREE, so a slot still held
  * by a subscriber goes to ZOMBIE rather than being reclaimed; the flag changes
@@ -342,17 +324,16 @@ struct rose_p2_publish {
 	__u32 slot_id;
 	__u32 topic_id;
 	__u32 node_id;       /* in:  publishing node (must be owned by this fd) */
-	__u32 flags;         /* in:  ROSE_P2_PUB_* (was padding, so zero means
-			      *      the previous behaviour) */
+	__u32 flags;         /* in:  ROSE_P2_PUB_*; 0 = plain publish */
 	__u64 msg_size;
 	__u64 ref_vaddrs[ROSE_P2_MAX_REFS];
 	__u32 ref_count;
-	__u32 seq;
+	__u32 seq;           /* out: assigned sequence */
 };
 
 /* TAKE_P2: subscriber pulls the next entry for a topic from the topic-global
  * table. The kernel returns which node/slot holds it and its absolute vaddr;
- * userspace lazily maps that node's arena (design 5.5) then reads directly. */
+ * userspace lazily maps that node's arena then reads directly. */
 struct rose_p2_take {
 	__u32 topic_id;      /* in:  topic to read */
 	__u32 sub_id;        /* in:  this fd's subscription id (from SUBSCRIBE) */
@@ -371,9 +352,10 @@ struct rose_p2_return {
 	__u32 slot_id;       /* in: slot to release */
 };
 
-/* MAP_NODE: subscriber asks to map another node's arena into its own address
- * space at that node's fixed band (design 5.5 lazy mapping). After this, the
- * subscriber mmaps /dev/rose with offset encoding the target node id. */
+/* MAP_NODE: ask where a node's arena maps (its fixed band) and how big the
+ * mapping is. Any node, the caller's own included; no ownership check. The
+ * caller then mmaps /dev/rose with the offset encoding that node id (lazy
+ * mapping on first contact). */
 struct rose_p2_map_node {
 	__u32 node_id;       /* in:  node whose arena to map */
 	__u32 _pad;
@@ -398,7 +380,7 @@ struct rose_topic_counts {
 	__u32 _pad;
 };
 
-/* ── Phase 2 ioctls (disjoint range, 20+) ── */
+/* ── Node-arena ioctls (disjoint range, 20+) ── */
 #define ROSE_ALLOC_SLOT_P2   _IOWR(ROSE_MAGIC, 20, struct rose_p2_alloc)
 #define ROSE_FREE_SLOT       _IOW (ROSE_MAGIC, 21, struct rose_p2_free)
 #define ROSE_PUBLISH_P2      _IOWR(ROSE_MAGIC, 22, struct rose_p2_publish)
@@ -408,8 +390,7 @@ struct rose_topic_counts {
 #define ROSE_TOPIC_COUNTS    _IOWR(ROSE_MAGIC, 26, struct rose_topic_counts)
 
 /* ─────────────────────────────────────────────────────────────
- * dma-buf: move device buffers and topic memory into each other with no copy
- * (design item 5)
+ * dma-buf: move device buffers and topic memory into each other with no copy.
  *
  * EXPORT wraps an already-allocated arena slot in a dma-buf and returns its fd.
  * Hand that fd to a device — a V4L2 capture node in V4L2_MEMORY_DMABUF mode, a
@@ -440,9 +421,8 @@ struct rose_topic_counts {
  * Exporting the whole slot is right for a raw buffer, and wrong for a slot holding
  * a ROS message: the message struct puts its scalar fields (and ROSE's own loanable
  * header) before the payload array, so a device told to fill the slot from offset 0
- * overwrites the header and lands the payload 32 bytes early. Measured exactly that
- * way -- a 1080p capture published 12 frames the subscriber rejected, because the
- * loanable header had been overwritten with pixel data.
+ * overwrites the header and misplaces the payload, and the subscriber rejects
+ * every frame.
  *
  * With this flag, payload_off and size are INPUTS: payload_off is a slot-relative
  * offset and size a length, both of which must be page-aligned (a dma-buf is made of
@@ -460,10 +440,13 @@ struct rose_p2_dmabuf {
 			      *   import: out (same as export out) */
 	__u64 size;          /* export: out, page-aligned slot size, or IN
 			      *   (page-aligned length) with ROSE_DMABUF_SUBRANGE;
-			      * import: in, bytes to take from the dma-buf */
+			      * import: in, bytes to take from the dma-buf, 0 = the
+			      *   whole dma-buf; capped at the band's import window
+			      *   (ROSE_DMA_IMPORT_SIZE in rose_core.c, 512 MB) */
 	__s32 fd;            /* export: out, the new dma-buf fd;
 			      * import: in, an existing dma-buf fd */
-	__u32 flags;         /* ROSE_DMABUF_* ; 0 = whole slot */
+	__u32 flags;         /* export: ROSE_DMABUF_*, 0 = whole slot;
+			      * import: must be 0 */
 };
 
 /* SLOT_INFO: resolve a payload address back to its slot and, crucially, its
