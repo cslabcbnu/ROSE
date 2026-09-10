@@ -115,11 +115,13 @@ rmw_ret_t take_impl(
   tm.sub_id   = (uint32_t)info->sub_id;
 
   if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
-    // -EAGAIN: nothing available; not an error for take
-    return RMW_RET_OK;
+    // "Nothing new" is rc 0 with taken == 0. A negative rc is a real failure:
+    // bad topic or sub id, a subscription this fd does not own, EFAULT.
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
+    return RMW_RET_ERROR;
   }
   if (!tm.taken) {
-    return RMW_RET_OK;
+    return RMW_RET_OK;   // nothing available
   }
 
   // The message master lives in the source node's arena; map it on first
@@ -223,7 +225,11 @@ rmw_ret_t take_loaned_impl(
   tm.topic_id = (uint32_t)info->topic.topic_id;
   tm.sub_id   = (uint32_t)info->sub_id;
 
-  if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0 || !tm.taken) {
+  if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
+    return RMW_RET_ERROR;
+  }
+  if (!tm.taken) {
     return RMW_RET_OK;   // nothing available
   }
 
