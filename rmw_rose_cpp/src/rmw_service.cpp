@@ -7,10 +7,6 @@
 // implementation_identifier, and every call below forwards unconditionally.
 // The only translation needed is node handles — callers pass our rose node,
 // the delegate needs its twin (RoseNodeInfo::fts_node).
-//
-// This replaces the phase-1 fake-handle stub (services existed but never
-// fired); with real transport, get_type_description / parameters / lifecycle
-// all work through the delegate.
 
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"

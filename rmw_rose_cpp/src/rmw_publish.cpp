@@ -25,13 +25,43 @@
 extern "C" int rose_heaphook_arena_node(void) __attribute__((weak));
 /* Loan carve window: makes an unbounded payload land INSIDE the loaned slot instead of in
  * a separate arena block. Weak, so the rmw still works without the hook -- in which case
- * an unbounded type simply cannot be loaned, which is the pre-existing behaviour. */
+ * an unbounded type simply cannot be loaned. */
 extern "C" int rose_heaphook_carve_begin(void *, size_t) __attribute__((weak));
 extern "C" size_t rose_heaphook_carve_used(const void *) __attribute__((weak));
 extern "C" void rose_heaphook_carve_end(void *) __attribute__((weak));
 extern "C" int rose_heaphook_carve_activate(const void *) __attribute__((weak));
 extern "C" void rose_heaphook_route_suspend(void) __attribute__((weak));
 extern "C" void rose_heaphook_route_resume(void) __attribute__((weak));
+
+namespace
+{
+
+/* The band a publisher must allocate from. ROSE_PUBLISH_P2 refuses a reference
+ * that points outside the publishing node's band, and with the hook preloaded the
+ * band is process-wide and generally belongs to some other node of this process
+ * (containers host many nodes) -- so follow the hook when it is there. Without
+ * the hook there are no arena references and the publisher's own node is the
+ * right choice. Shared by rmw_publish and rmw_borrow_loaned_message. */
+int loan_arena_node(RosePublisherInfo * info)
+{
+  int n = info->node_id;
+  if (rose_heaphook_arena_node) {
+    const int hooked = rose_heaphook_arena_node();
+    if (hooked >= 0) { n = hooked; }
+  }
+  return n;
+}
+
+/* ROSE_SINGLE_IMAGE (A/B switch, default 1): publish writes ONE image per slot,
+ * the loanable object image when the type allows it and the flattened image
+ * otherwise. 0 writes both (flattened first, loanable appended), so the two
+ * slot shapes can be compared in one session. */
+const bool single_image = [] {
+    const char * e = std::getenv("ROSE_SINGLE_IMAGE");
+    return !(e && e[0] == '0');
+  }();
+
+}  // namespace
 
 extern "C"
 {
@@ -56,7 +86,7 @@ extern "C"
  *                lifetime), then is reclaimed
  *
  * The slot's absolute payload address is arena_node_base + payload_off. One
- * arena band serves the whole process (see arena_node below): a process may
+ * arena band serves the whole process (see loan_arena_node above): a process may
  * host many rmw nodes, but a published message and every payload it references
  * must sit in a single band for the kernel to pin them.
  */
@@ -81,19 +111,9 @@ rmw_publish(
   }
   const int fd = info->ctx->rose_fd;
 
-  /* The master slot must live in the same band as the payloads it references:
-   * ROSE_PUBLISH_P2 rejects a reference pointing outside the publishing node's
-   * band. With the hook preloaded that band is process-wide and generally
-   * belongs to some other node of this process (containers host many nodes),
-   * so follow the hook rather than this publisher's own node. Without the hook
-   * there are no arena references and our own node is the right choice. */
-  int arena_node = info->node_id;
-  if (rose_heaphook_arena_node) {
-    const int hooked = rose_heaphook_arena_node();
-    if (hooked >= 0) {
-      arena_node = hooked;
-    }
-  }
+  /* The master slot must live in the same band as the payloads it references
+   * (see loan_arena_node). */
+  const int arena_node = loan_arena_node(info);
 
   // 1) exact size of the master slot
   const uint64_t flat_need =
@@ -101,7 +121,7 @@ rmw_publish(
   if (flat_need == 0) {
     RMW_SET_ERROR_MSG(
       "message type contains members outside the supported set "
-      "(nested message / string sequence / wstring / bool sequence)");
+      "(string sequence / wstring / bool sequence)");
     return RMW_RET_ERROR;
   }
 
@@ -120,20 +140,15 @@ rmw_publish(
    * object image is emitted: it is a real C++ object, and an owned reader
    * deep-copies out of it rather than rebuilding from a wire format.
    *
-   * Writing both doubled the slot for a payload the hook cannot intercept (a
-   * fixed uint8[N] is inline in the struct), and the slot size is what hurt -
-   * 130.8 faults per message against 2.6 for the variable-size case, which was
-   * the entire end-to-end gap. Room for the flattened image is still reserved,
-   * because build_loanable can fail at write time, so the slot is sized by the
-   * larger of the two rather than their sum. */
+   * Writing both would double the slot for a payload the hook cannot intercept
+   * (a fixed uint8[N] is inline in the struct), and slot size is what drives the
+   * subscriber's page-fault count. Room for the flattened image is still
+   * reserved, because build_loanable can fail at write time, so the slot is
+   * sized by the larger of the two rather than their sum. */
   const uint64_t loan_at = (sizeof(uint64_t) * 2 + loan_align - 1) & ~(loan_align - 1);
-  const bool want_single = [] {
-      const char * e = std::getenv("ROSE_SINGLE_IMAGE");
-      return !(e && e[0] == '0');
-    }();
   const uint64_t need = !loan_need ? flat_need
-    : (want_single ? std::max(flat_need, loan_at + loan_need)
-                   : ((flat_need + loan_align - 1) & ~(loan_align - 1)) + loan_need);
+    : (single_image ? std::max(flat_need, loan_at + loan_need)
+                    : ((flat_need + loan_align - 1) & ~(loan_align - 1)) + loan_need);
 
   // 2) reserve the master slot in this node's arena
   struct rose_p2_alloc a;
@@ -166,15 +181,9 @@ rmw_publish(
    * Fallback: build_loanable can still fail at write time even when measure
    * said the type was representable, and a type that is not loanable at all
    * measures 0. Either way the flattened image is written instead and readers
-   * take the restore path exactly as before. */
-  /* ROSE_SINGLE_IMAGE=0 restores the both-images behaviour, so the two shapes
-   * can be compared in one session. On by default: wherever the hook intercepts
-   * the payload the loanable image is a few hundred bytes, and writing one
-   * instead of two is strictly less work. */
-  static const bool single_image = [] {
-      const char * e = std::getenv("ROSE_SINGLE_IMAGE");
-      return !(e && e[0] == '0');
-    }();
+   * take the restore path.
+   *
+   * ROSE_SINGLE_IMAGE=0 (see single_image above) writes both images instead. */
 
   uint64_t total = 0;
   uint64_t loan_off = 0;
@@ -196,8 +205,8 @@ rmw_publish(
       return RMW_RET_ERROR;
     }
     total = written;
-    /* Both-images mode: append the loanable region after the flattened one, as
-     * before, so take_loaned still has an object to hand out. */
+    /* Both-images mode: append the loanable region after the flattened one, so
+     * take_loaned still has an object to hand out. */
     if (loan_need && !single_image) {
       const uint64_t at = (written + loan_align - 1) & ~(loan_align - 1);
       if (at + loan_need <= need) {
@@ -248,10 +257,12 @@ rmw_publish(
 
   pm.ref_count = nrefs;
   /* 5) drop our ownership in the same syscall rather than issuing a separate
-   * ROSE_FREE_SLOT. At small sizes the cost of a message is round trips, not
-   * work: ~5.2 ioctls and 16.9 us of kernel time at 1 KB, and halving the arena
-   * moved alloc only 4.01 -> 3.68 us. Semantics are unchanged - the flag only
-   * says when ownership is dropped; pending subscribers still defer reclaim. */
+   * ROSE_FREE_SLOT: at small message sizes the cost of a publish is syscall
+   * round trips, not work. Semantics are the same either way - the flag only
+   * says when ownership is dropped; pending subscribers still defer reclaim.
+   *
+   * ROSE_PUB_RELEASE (A/B switch, default 1): 0 issues the separate FREE_SLOT
+   * ioctl after PUBLISH instead, so the two-syscall shape stays measurable. */
   static const bool fold_release = [] {
       const char * e = std::getenv("ROSE_PUB_RELEASE");
       return !(e && e[0] == '0');
@@ -268,7 +279,7 @@ rmw_publish(
   info->seq = pm.seq;
 
   if (!fold_release) {
-    release_slot();       // ROSE_PUB_RELEASE=0: the pre-merge two-syscall path
+    release_slot();       // ROSE_PUB_RELEASE=0: separate FREE_SLOT syscall
   }
 
   return RMW_RET_OK;
@@ -306,10 +317,9 @@ rmw_publish_serialized_message(
  *
  * The non-loaned path is implicit zero-copy instead: the hook intercepts the
  * payload malloc and publish only references it. That covers a uint8[] but not a
- * uint8[N], which is inline in the struct with no malloc to intercept - measured
- * at 256-512 us of rmw_publish for the fixed shape against 32-64 us for the
- * variable one. Loans remove the difference, because the struct image itself is
- * arena-resident.
+ * uint8[N], which is inline in the struct with no malloc to intercept, so the
+ * fixed shape pays a full payload copy per publish. Loans remove the difference,
+ * because the struct image itself is arena-resident.
  */
 namespace
 {
@@ -358,20 +368,6 @@ public:
 private:
   std::lock_guard<std::mutex> lk_;
 };
-
-/* The band a publisher must allocate from. ROSE_PUBLISH_P2 refuses a reference
- * that points outside the publishing node's band, and with the hook preloaded the
- * band is process-wide and may belong to another node of this process -- so
- * follow the hook when it is there. Same rule as rmw_publish. */
-int loan_arena_node(RosePublisherInfo * info)
-{
-  int n = info->node_id;
-  if (rose_heaphook_arena_node) {
-    const int hooked = rose_heaphook_arena_node();
-    if (hooked >= 0) { n = hooked; }
-  }
-  return n;
-}
 
 /* All three carve symbols or none: they are one mechanism, and a partial resolution
  * would open a window nobody could measure or close. */
@@ -425,14 +421,9 @@ rmw_borrow_loaned_message(
     RMW_SET_ERROR_MSG("type support has no init_function; cannot construct in the arena");
     return RMW_RET_UNSUPPORTED;
   }
-  /* Two ways a type can be loanable, and they need different slots.
-   *
-   * Self-contained: every byte is inside the struct image (a uint8[N] payload). The
-   * slot holds the object and nothing else, which is what borrow did before carve
-   * existed and still does.
-   *
-   * Carveable: the type owns heap storage -- a vector, a string, a nested message that
-   * has one. Loanable only with a window reserved for it, so require the hook. */
+  /* Self-contained (in place) or carveable (needs the hook's carve window): see
+   * loanable_in_place / loanable_with_carve in rose_introspection.hpp. The two
+   * need different slots. */
   const bool self_contained = rose::loanable_in_place(info->members);
   const bool needs_carve =
     !self_contained && carve_supported() && rose::loanable_with_carve(info->members);
@@ -545,10 +536,10 @@ rmw_borrow_loaned_message(
   /* SKIP, not ALL: placement-new runs either way, so vectors and strings are
    * still constructed by their own default constructors; SKIP only drops the
    * value-initialisation of POD members. The caller borrowed this buffer in
-   * order to fill it, and with ALL a uint8[1048576] is zeroed here and then
-   * overwritten - two megabyte writes where the loan exists to have one.
-   * Measured as a CPU rise (6.9% -> 8.8%) invisible in latency, because the
-   * zeroing happens before the publish timestamp is taken. */
+   * order to fill it, and with ALL a large payload array is zeroed here and then
+   * overwritten - two full writes where the loan exists to have one. The cost
+   * shows up as publisher CPU, not latency, because the zeroing happens before
+   * the publish timestamp is taken. */
   info->members->init_function(obj, rosidl_runtime_cpp::MessageInitialization::SKIP);
   rose::write_loanable_only_header(payload, (uint32_t)loan_at);
 
@@ -661,8 +652,8 @@ rmw_publish_loaned_message(
   pm.slot_id = loan.slot_id;
   pm.topic_id = (uint32_t)info->topic.topic_id;
   /* The image the subscriber may read runs to the end of the carved payload, not to the
-   * end of the struct: take_loaned bounds-checks the loan offset against this, and
-   * restore paths read it as the extent of the slot's live bytes. */
+   * end of the struct. take_loaned bounds-checks the loan offset against this value;
+   * restore_message ignores it. */
   pm.msg_size = std::max<uint64_t>(
     loan.loan_at + info->members->size_of_, loan.carve_at + carve_used);
   pm.node_id = (uint32_t)loan.arena_node;

@@ -1,34 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Hybrid wait (bridge architecture). A single fastrtps wait set does all the
-// blocking. ROSE subscription readiness reaches it through per-sub delegate
-// guard conditions driven by the process bridge thread (see rose_bridge.*):
+// Hybrid wait. Two paths; the wait set handle itself is always the delegate's.
+//
+// DEFAULT: the direct path. The executor blocks in one ppoll() over the ROSE
+// subscription eventfds plus the guard-condition eventfds (every guard
+// condition carries one; see rmw_guard_condition.cpp), so the kernel wakes the
+// executor thread itself with no intermediate thread. Delegate entities in the
+// same wait set (parameter services, /parameter_events, non-routed topics) are
+// harvested with a zero-timeout delegate wait at a bounded interval; the split
+// is by rate, as explained at the code. Taken whenever every guard condition
+// in the set is pollable and ROSE_DIRECT_WAIT is not 0.
+//
+// FALLBACK: the bridge (rose_bridge.*). A single fastrtps wait set does all the
+// blocking, and ROSE subscription readiness reaches it through per-sub
+// delegate guard conditions triggered by the bridge thread:
 //
 //   - pull ROSE subs out of the subscriptions array (fastrtps must not see a
 //     RoseSubscriptionInfo where it expects its own sub).
 //   - append each ROSE sub's bridge guard condition to the guard_conditions
 //     array, so the ONE delegate wait blocks on them too.
 //   - after the delegate wait returns, mark a ROSE sub ready iff its eventfd
-//     is readable — ONE poll() over all of them (non-destructive; rmw_take
-//     drains it).
+//     is readable -- ONE poll() over all of them (non-destructive; rmw_take
+//     clears it).
 //   - restore both arrays to the caller's original shape/identity.
 //
-// No poll loop, no repeated delegate waits — the wait set is used exactly once
-// per rmw_wait, honoring the fastrtps contract.
+// The wait set is entered exactly once per rmw_wait, as the fastrtps contract
+// requires. The fallback costs an extra scheduler dispatch per wakeup (kernel
+// -> bridge thread -> guard condition -> executor), which is why it is not the
+// default; it is selected by a guard condition without an eventfd, or by
+// ROSE_DIRECT_WAIT=0.
 //
-// DIRECT PATH. The bridge above costs a whole extra scheduler dispatch: the
-// kernel wakes the bridge thread, the bridge triggers a guard condition, and only
-// then does the executor thread wake. Measured on a 1 KB message, publish ->
-// bridge-thread wake was 32-64 us and bridge -> take another 64-128 us against
-// ~200 us end to end, so the wakeup chain -- not the arena -- was ROSE's latency.
-//
-// When NOTHING in the wait set needs fastrtps -- no delegate subscriptions, no
-// services, clients or events, and every guard condition is one of ours (so it
-// has an eventfd; see rmw_guard_condition.cpp) -- rmw_wait instead blocks in one
-// ppoll() over the ROSE subscription eventfds plus the guard-condition eventfds.
-// The kernel then wakes the executor thread itself and the bridge is not in the
-// path at all. Anything else falls back to the bridge architecture unchanged,
-// which is what services and any second rmw's endpoints still need.
+// With no ROSE subscriptions in the set, both paths collapse to a plain
+// delegate wait.
 
 #include <errno.h>
 #include <stdio.h>
@@ -111,54 +114,50 @@ rmw_wait(
 
   // ── direct path: the executor blocks on ROSE descriptors itself ──
   //
-  // The first version of this required the wait set to be entirely ROSE. That
-  // condition is never true in a real ROS 2 node: rclcpp gives every node its six
-  // parameter services plus /parameter_events, so a benchmark listener already
-  // reports services=7 deleg_subs=1. The direct path was unreachable code.
-  //
-  // So the split is by RATE, not by presence. The ROSE subscriptions carry data
-  // and are latency-critical; the delegate entities here are parameter services
-  // and their event topic, which fire at configuration time. The executor blocks
-  // directly on the ROSE eventfds and guard-condition eventfds, and delegate
-  // readiness is harvested with a zero-timeout delegate wait each round --
-  // wakeups on the hot path cost one scheduler dispatch instead of two, and the
-  // cold path pays a bounded delay instead.
+  // A wait set is practically never entirely ROSE: rclcpp gives every node its
+  // parameter services plus /parameter_events, so delegate entities are always
+  // present. The split is therefore by RATE, not by presence. The ROSE
+  // subscriptions carry data and are latency-critical; the delegate entities
+  // are parameter services and their event topic, which fire at configuration
+  // time. The executor blocks directly on the ROSE eventfds and guard-condition
+  // eventfds, and delegate readiness is harvested with a zero-timeout delegate
+  // wait at a bounded interval -- wakeups on the hot path cost one scheduler
+  // dispatch instead of two, and the cold path pays a bounded delay instead.
   //
   // That delay is the honest cost of this design: a delegate entity becoming
   // ready while we sit in ppoll is not noticed until the poll returns, so the
-  // timeout is capped at ROSE_DELEGATE_POLL_MS (default 20 ms) whenever delegate
-  // entities are present. Parameter traffic tolerates 20 ms; a service CLIENT
-  // waiting on a response does pay it, which is why it is a named, tunable bound
-  // rather than a hidden one. With no delegate entities the cap is not applied at
-  // all and the caller's timeout is used unchanged.
+  // timeout is capped at ROSE_DELEGATE_POLL_MS whenever delegate entities are
+  // present. Parameter traffic tolerates it; a service CLIENT waiting on a
+  // response does pay it, which is why it is a named, tunable bound rather than
+  // a hidden one. With no delegate entities the cap is not applied at all and
+  // the caller's timeout is used unchanged.
   const bool have_delegate_entities =
     !deleg_orig.empty() ||
     (services && services->service_count) ||
     (clients && clients->client_count) ||
     (events && events->event_count);
 
-  // Same-session A/B switch. Comparing latency across rebuilds/sessions has
-  // produced wrong conclusions in this work more than once, so the old bridge
-  // path stays reachable at runtime: ROSE_DIRECT_WAIT=0 selects it.
+  // ROSE_DIRECT_WAIT (A/B switch, default 1): 0 disables the direct path so the
+  // bridge fallback below is taken for every wait. Kept so the two paths can be
+  // compared in one session, on one build, under one load.
   static const bool direct_enabled = []() {
       const char * e = ::getenv("ROSE_DIRECT_WAIT");
       return !e || e[0] != '0';
     }();
 
+  // ROSE_DELEGATE_POLL_MS (tuning switch, default 20): how often the direct path
+  // harvests delegate readiness, and hence the worst-case delay a delegate
+  // entity sees. A short interval puts a delegate wait call on the data path
+  // for no latency gain; a long one only defers delegate work. Clamped to >= 1.
   static const long delegate_poll_ns = []() {
       const char * e = ::getenv("ROSE_DELEGATE_POLL_MS");
-      // 20 ms, measured rather than guessed. The first guess of 2 ms cost
-      // 1.6% -> 3.7% CPU for no latency benefit; swept over 2/5/10/20/50 ms on a
-      // 1 KB stream the result was p50 133/126/112/106/114 us at 3.7/2.0/1.5/1.4/
-      // 1.3% CPU, so 20 ms beats the bridge path on BOTH axes (170 us at 1.6%).
-      // Larger intervals do not help latency further and only defer delegate work.
       long ms = e ? ::strtol(e, nullptr, 10) : 20;
       if (ms < 1) {ms = 1;}
       return ms * 1000000L;
     }();
 
-  // One-shot diagnostic: say WHY the direct path was refused. Enabled by
-  // ROSE_WAIT_DEBUG so it costs nothing in a measured run.
+  // ROSE_WAIT_DEBUG (diagnostic, off by default): print the wait set's
+  // composition once, so it is visible WHY the direct path was refused.
   static const bool wait_dbg = ::getenv("ROSE_WAIT_DEBUG") != nullptr;
   if (wait_dbg) {
     static bool told = false;
@@ -254,7 +253,7 @@ rmw_wait(
 
       bool any_ready = false;
 
-      // Subscriptions: readiness only, never drained here -- rmw_take drains the
+      // Subscriptions: readiness only, never drained here -- rmw_take clears the
       // eventfd, exactly as on the bridge path.
       if (subscriptions && orig_sub_count) {
         for (size_t i = 0; i < orig_sub_count; ++i) {
@@ -297,11 +296,10 @@ rmw_wait(
       // and the caller's guard-condition array must NOT be handed over -- it was
       // just resolved by the ppoll, and letting fastrtps null entries in it would
       // discard that result.
-      // Harvest the delegate only when it can matter, not on every wakeup. Doing
-      // it every round put a full fastrtps wait call on the data path and cost
-      // 1.8% -> 3.4% CPU on a 1 KB stream -- which would have traded away the one
-      // axis ROSE leads on. A round that delivered ROSE data does not need it: the
-      // next idle round, or the interval below, picks the delegate up.
+      // Harvest the delegate only when it can matter, not on every wakeup: doing
+      // it every round puts a full fastrtps wait call on the data path and costs
+      // CPU for no latency gain. A round that delivered ROSE data does not need
+      // it: the next idle round, or the interval below, picks the delegate up.
       static thread_local struct timespec last_harvest = {0, 0};
       bool harvest = false;
       if (have_delegate_entities) {
@@ -403,16 +401,8 @@ rmw_wait(
   //
   // ONE poll() over every subscription's eventfd, not one call each. poll takes
   // an array precisely so a waiter can ask about many descriptors in a single
-  // syscall, and asking one at a time made readiness cost O(subscriptions) in
-  // syscalls per wait.
-  //
-  // That was the dominant cost of ROSE at topic scale, and not the one we had
-  // been looking at. Counted on the 50-topic 1 KB workload, the subscriber made
-  // 2,898,619 syscalls: 2,504,300 of them poll (86 %) against 100,112 data-plane
-  // ioctls (3.5 %). CycloneDDS over iceoryx made 211,786 in total and none of
-  // them poll. Fifty topics meant fifty syscalls per wait, so roughly fifty per
-  // message delivered — batching the data-plane ioctls could never have reached
-  // it, because the data plane was not where the syscalls were.
+  // syscall; asking one at a time makes readiness cost O(subscriptions) in
+  // syscalls per wait, which at topic scale dominates the data-plane ioctls.
   bool any_rose = false;
   std::vector<bool> ready(rose_slots.size(), false);
   if (!rose_slots.empty()) {

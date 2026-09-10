@@ -23,12 +23,13 @@
 
 /*
  * Message payloads live in the publishing NODE's arena, not in a per-topic
- * VMA, so creating a publisher does not map anything: ROSE_CREATE_TOPIC only
- * registers the topic with the kernel and returns the topic id used by the
- * publish path. The node's own arena was installed by the kernel at
- * ROSE_CREATE_NODE.
+ * VMA. ROSE_CREATE_TOPIC only registers the topic with the kernel and returns
+ * the topic id used by the publish path. The mapping work happens here too,
+ * because a ROSE-native publisher is the first point at which a band can be
+ * dereferenced: rose_ensure_endpoint_bands_mapped() maps the node's own band
+ * and the heap hook's pinned band (rose_node_map.hpp), which is also what makes
+ * the kernel commit the arena.
  */
-
 
 /* Publisher-presence gate on the heap hook. Weak: rmw links and runs when the
  * hook is not preloaded (null → skipped, no zero-copy but no crash). */
@@ -160,15 +161,8 @@ rmw_create_publisher(
     rose_heaphook_publish_enable();
   }
 
-  /* Can this type be loaned? Two ways, both implemented in rmw_publish.cpp:
-   *
-   *   in place  every byte is inside the struct image (a uint8[N] payload).
-   *   by carve  the type owns heap storage - a vector, a string, a nested
-   *             message with either. Needs the heap hook preloaded, because the
-   *             application's allocations have to land in a carve window inside
-   *             the slot and there is no window without it. This is what puts
-   *             sensor_msgs/Image and PointCloud2 on the loan path.
-   *
+  /* Can this type be loaned? In place, or by carve with the heap hook preloaded
+   * (see loanable_in_place / loanable_with_carve in rose_introspection.hpp).
    * Either way an init_function is required, so the object can be constructed in
    * the arena; borrow reports UNSUPPORTED otherwise and rclcpp falls back to an
    * ordinary publish. */

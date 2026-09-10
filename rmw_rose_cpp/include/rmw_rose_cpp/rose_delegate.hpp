@@ -2,11 +2,13 @@
 //
 // Delegate table for the fallback rmw (rmw_fastrtps_cpp).
 //
-// ROSE handles the large-message pub/sub data plane; everything else
-// (services, graph, events, small topics) is delegated to a real DDS rmw
-// loaded via dlopen(RTLD_LOCAL) so its rmw_* symbols never collide with
-// ours. Routing key: every rmw handle carries the implementation_identifier
-// of the backend that created it, so dispatchers branch on that pointer.
+// ROSE owns the pub/sub data plane for the topics listed in ROSE_TOPICS,
+// including loaned messages on those topics. Everything else -- services,
+// graph queries, every other topic, and the fallback wait path -- goes to a
+// real DDS rmw loaded via dlopen(RTLD_LOCAL) so its rmw_* symbols never
+// collide with ours. Routing key: every rmw handle carries the
+// implementation_identifier of the backend that created it, so dispatchers
+// branch on that pointer.
 #ifndef RMW_ROSE_CPP__ROSE_DELEGATE_HPP_
 #define RMW_ROSE_CPP__ROSE_DELEGATE_HPP_
 
@@ -54,13 +56,15 @@ struct RoseDelegate
   decltype(&rmw_take_serialized_message_with_info)
     take_serialized_message_with_info = nullptr;
 
-  // serialized pub/sub + (de)serialization — rosbag2 / generic sub 경로
+  // serialized pub/sub + (de)serialization: the rosbag2 / generic-subscription path
   decltype(&rmw_publish_serialized_message) publish_serialized_message = nullptr;
   decltype(&rmw_take_serialized_message)    take_serialized_message = nullptr;
   decltype(&rmw_serialize)                  serialize = nullptr;
   decltype(&rmw_deserialize)                deserialize = nullptr;
 
-  // guard conditions / wait sets (stage 2: everything waits on fastrtps)
+  // guard conditions / wait sets: the handles are the delegate's. The default
+  // wait path polls them through their ROSE eventfds; the fallback path waits
+  // on them here (rmw_wait.cpp).
   decltype(&rmw_create_guard_condition)  create_guard_condition = nullptr;
   decltype(&rmw_destroy_guard_condition) destroy_guard_condition = nullptr;
   decltype(&rmw_trigger_guard_condition) trigger_guard_condition = nullptr;
@@ -95,8 +99,8 @@ struct RoseDelegate
     publisher_count_matched_subscriptions = nullptr;
   decltype(&rmw_publisher_get_actual_qos)           publisher_get_actual_qos = nullptr;
 
-// loaned messages — pure delegation (fastrtps SHM loan); ROSE-native
-  // handles keep can_loan=false and never reach these.
+  // loaned messages: reached only for delegate handles. ROSE-native handles
+  // implement loans themselves (rmw_publish.cpp / rmw_take.cpp).
   decltype(&rmw_borrow_loaned_message) borrow_loaned_message = nullptr;
   decltype(&rmw_return_loaned_message_from_publisher)
     return_loaned_message_from_publisher = nullptr;
@@ -135,17 +139,9 @@ inline bool rose_is_registered_sub(void * p)
 
 // ── guard conditions: delegate handle + a ROSE eventfd beside it ──
 //
-// Guard conditions stay DELEGATE handles, so the fallback wait and every
-// identifier check behave exactly as before. What is added is an eventfd per
-// guard condition, registered here against the handle's `data` pointer (the
-// only thing rmw_wait's array carries). That makes a guard condition pollable,
-// which is what lets rmw_wait block on ROSE's own descriptors instead of
-// bridging every wakeup through a fastrtps wait -- measured at 32-64 us for the
-// bridge-thread hop alone on a 1 KB message.
-//
-// trigger writes BOTH: the eventfd for the direct path and the delegate for the
-// fallback path, because at trigger time it is not known which path the next
-// wait will take.
+// One eventfd per guard condition, keyed by the handle's `data` pointer (the
+// only thing rmw_wait's array carries). Why a guard condition needs one, and
+// what trigger does with it, is explained in rmw_guard_condition.cpp.
 inline std::unordered_map<void *, int> & rose_gc_registry()
 {
   static std::unordered_map<void *, int> m;

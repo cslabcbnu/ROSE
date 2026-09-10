@@ -67,9 +67,17 @@ get_members(const rosidl_message_type_support_t * type_supports)
 }
 
 /*
- * Estimate the per-slot variable-part upper bound (seg_size hint) for a type.
- * Passed to the kernel at topic creation as sizing metadata. ROSE_SEG_SIZE
- * (bytes) overrides for all topics.
+ * Per-slot size budget for a type: the fixed struct image plus headroom for its
+ * variable members. Default: size_of_ + 64 KiB. Two consumers:
+ *
+ *   - passed to the kernel at topic creation as seg_size (sizing metadata);
+ *   - rmw_borrow_loaned_message sizes the carve window from it (seg_size minus
+ *     the fixed image), so it bounds how much payload a loaned message may
+ *     allocate in place.
+ *
+ * ROSE_SEG_SIZE (bytes) is an override that replaces the whole budget for every
+ * topic in the process. A topic whose loaned payload exceeds the default (a
+ * camera frame) must set it; publish_loaned refuses the message otherwise.
  */
 inline uint64_t
 estimate_seg_size(const MessageMembers * members)

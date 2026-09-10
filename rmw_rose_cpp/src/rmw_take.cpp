@@ -25,6 +25,22 @@ extern "C" void rose_heaphook_route_resume(void) __attribute__((weak));
 namespace
 {
 
+/* Clear the wakeup eventfd.
+ *
+ * ONE read, not a drain loop. The fd is created without EFD_SEMAPHORE, so a
+ * single read returns the whole accumulated count and zeroes the counter; a
+ * second read could only return EAGAIN and would cost every take a syscall
+ * for nothing.
+ *
+ * Losing the count is fine: readiness is authoritative in the kernel's topic
+ * table, and the kernel re-signals while anything remains unread. The eventfd
+ * only wakes the waiter. */
+void drain_wakeup(int efd)
+{
+  uint64_t v;
+  (void)!read(efd, &v, sizeof(v));
+}
+
 /*
  * Make `node_id`'s arena readable in this process (lazy mapping) via the
  * canonical MAP_NODE + mmap sequence in rose_node_map.hpp.
@@ -33,31 +49,12 @@ namespace
  * per address space and every subscription in the process shares it. "Already
  * mapped" outcomes (another thread won the race, or this process owns other
  * nodes we cannot enumerate here) are folded into success by the helper.
+ *
+ * The subscriber's own band gets no short-circuit: rmw_create_subscription maps
+ * nothing, so every source node, this one included, resolves the same way.
  */
-/* Clear the wakeup eventfd.
- *
- * ONE read, not a drain loop. The fd is created without EFD_SEMAPHORE, so a
- * single read returns the whole accumulated count and zeroes the counter — the
- * loop's second read could only ever return EAGAIN, which made every take cost
- * two syscalls where one does. Counted on the 50-topic workload that was 104,002
- * reads for 50,000 messages.
- *
- * Losing the count is fine and always was: readiness is authoritative in the
- * kernel's topic table, and the kernel re-signals while anything remains unread.
- * The eventfd only wakes the waiter. */
-void drain_wakeup(int efd)
+bool ensure_node_mapped(RoseContextImpl * ctx, uint32_t node_id)
 {
-  uint64_t v;
-  (void)!read(efd, &v, sizeof(v));
-}
-
-bool ensure_node_mapped(RoseContextImpl * ctx, uint32_t node_id, int own_node_id)
-{
-  /* The own band gets no short-circuit: rmw_create_subscription maps nothing, so
-   * this resolves every node the same way - from the cache, or by mapping it if
-   * a source turns out to be this node. */
-  (void)own_node_id;
-
   std::lock_guard<std::mutex> lock(ctx->mapped_nodes_mutex);
   if (ctx->mapped_nodes.count(node_id) != 0) {
     return true;
@@ -77,7 +74,6 @@ bool ensure_node_mapped(RoseContextImpl * ctx, uint32_t node_id, int own_node_id
 struct EnsureState
 {
   RoseContextImpl * ctx;
-  int own_node_id;
 };
 
 // Callback for VAR_ARENA_REF entries: derive the owning node from the fixed
@@ -92,7 +88,7 @@ bool ensure_ref_mapped(uint64_t vaddr, uint64_t length, void * user)
   }
   const uint32_t node_id =
     (uint32_t)((vaddr - ROSE_SYSTEM_BASE) / ROSE_NODE_STRIDE);
-  return ensure_node_mapped(st->ctx, node_id, st->own_node_id);
+  return ensure_node_mapped(st->ctx, node_id);
 }
 
 rmw_ret_t take_impl(
@@ -126,7 +122,7 @@ rmw_ret_t take_impl(
 
   // The message master lives in the source node's arena; map it on first
   // contact with that node.
-  if (!ensure_node_mapped(info->ctx, tm.src_node_id, info->node_id)) {
+  if (!ensure_node_mapped(info->ctx, tm.src_node_id)) {
     struct rose_p2_return rt;
     memset(&rt, 0, sizeof(rt));
     rt.src_node_id = tm.src_node_id;
@@ -146,15 +142,15 @@ rmw_ret_t take_impl(
   // costs an ALLOC/FREE round trip for a 3 MB buffer nobody shares, and
   // burns ring space the publisher needs. Reads from the source arena are
   // unaffected; only this thread's allocations are diverted.
-  EnsureState st{info->ctx, info->node_id};
+  EnsureState st{info->ctx};
   if (rose_heaphook_route_suspend) {
     rose_heaphook_route_suspend();
   }
   /* A loanable-only slot carries no wire image to restore from, so copy out of
    * the object image instead. Both shapes are valid input; the branch is simply
-   * on which one publish chose to emit (see rmw_publish.cpp — it now writes one,
-   * not both, because the duplicate was doubling the slot and with it the
-   * page-fault count). */
+   * on which one publish chose to emit (rmw_publish.cpp writes one image, not
+   * both, because a duplicate would double the slot and with it the page-fault
+   * count). */
   const auto * seg0 = reinterpret_cast<const uint8_t *>((uintptr_t)tm.vaddr);
   const bool ok = rose::loanable_offset(seg0)
     ? rose::copy_loanable_message(
@@ -243,14 +239,14 @@ rmw_ret_t take_loaned_impl(
       ioctl(fd, ROSE_RETURN_SLOT_P2, &rt);
     };
 
-  if (!ensure_node_mapped(info->ctx, tm.src_node_id, info->node_id)) {
+  if (!ensure_node_mapped(info->ctx, tm.src_node_id)) {
     return_slot();
     RMW_SET_ERROR_MSG("failed to map source node arena");
     return RMW_RET_ERROR;
   }
 
   const auto * seg = reinterpret_cast<const uint8_t *>((uintptr_t)tm.vaddr);
-  EnsureState st{info->ctx, info->node_id};
+  EnsureState st{info->ctx};
   void * result = nullptr;
   void * owned = nullptr;
 
@@ -286,8 +282,10 @@ rmw_ret_t take_loaned_impl(
     }
     info->members->init_function(
       owned, rosidl_runtime_cpp::MessageInitialization::ALL);
-    // Reached only when loanable_offset(seg) == 0, i.e. publish emitted the
-    // flattened image, so restore is the right reader here.
+    // Reached when the slot has no loanable image (publish emitted the
+    // flattened one, so restore is the right reader) or when the recorded
+    // offset lies at or past msg_size; a corrupt offset fails inside restore
+    // instead of being dereferenced.
     const bool ok = rose::restore_message(
       info->members, seg, tm.msg_size, owned, ensure_ref_mapped, &st);
     if (rose_heaphook_route_resume) {

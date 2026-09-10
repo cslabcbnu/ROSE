@@ -7,8 +7,9 @@
 // this, and every entry point checks it.
 extern const char * const rose_identifier;
 
-// Serialization format token. ROSE never serializes, but rcl requires a
-// non-null format string, so we advertise our own.
+// Serialization format token. ROSE-native topics never serialize; rmw_serialize
+// and friends are forwarded to the delegate, so the token advertised is the
+// delegate's ("cdr").
 extern const char * const rose_serialization_format;
 
 #endif  // RMW_ROSE_CPP__IDENTIFIER_HPP_

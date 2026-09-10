@@ -199,8 +199,8 @@ rmw_context_fini(rmw_context_t * context)
   RMW_CHECK_ARGUMENT_FOR_NULL(context, RMW_RET_INVALID_ARGUMENT);
   auto impl = reinterpret_cast<RoseContextImpl *>(context->impl);
   if (impl) {
-    rose_delegate().context_fini(&impl->fts_context);       // ← 추가
-    rose_delegate().init_options_fini(&impl->fts_options);  // ← 추가
+    rose_delegate().context_fini(&impl->fts_context);
+    rose_delegate().init_options_fini(&impl->fts_options);
   }
   delete impl;
   *context = rmw_get_zero_initialized_context();
