@@ -10,6 +10,13 @@
 obj-m += rose_core.o
 obj-m += rose_dmatest.o
 
+# make POISON=1 fills every freed payload page with 0x5A so a stale reader fails
+# deterministically instead of passing by luck (run_stress_poison.sh). Debug
+# only: it adds a memset per freed page to every measurement.
+ifeq ($(POISON),1)
+ccflags-y += -DROSE_DEBUG_POISON
+endif
+
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 
