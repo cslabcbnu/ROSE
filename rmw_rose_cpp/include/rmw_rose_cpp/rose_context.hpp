@@ -2,14 +2,10 @@
 #ifndef RMW_ROSE_CPP__ROSE_CONTEXT_HPP_
 #define RMW_ROSE_CPP__ROSE_CONTEXT_HPP_
 
-
-#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
-#include <thread>
-#include <atomic>
+
 #include "rmw/init.h"
 #include "rmw/init_options.h"
 
@@ -27,7 +23,6 @@ struct RoseMappedNode {
 // the context is what ties process death to kernel-side cleanup.
 struct RoseContextImpl {
   int rose_fd = -1;            // open("/dev/rose")
-  std::atomic<uint64_t> gid_seq{1};  // local id source for gids
 
   // Node arenas mapped into this process, keyed by node id. Process-wide (not
   // per-subscription): a node band can only be mapped once per address space,
@@ -36,8 +31,6 @@ struct RoseContextImpl {
   // map the same node.
   std::unordered_map<uint32_t, RoseMappedNode> mapped_nodes;
   std::mutex mapped_nodes_mutex;
-  std::unordered_set<void *> rose_subs;   // registered RoseSubscriptionInfo*
-  std::mutex rose_subs_mutex;
   rmw_init_options_t fts_options;   // fallback rmw's own options/context
   rmw_context_t      fts_context;
   rmw_guard_condition_t * bridge_guard = nullptr;
