@@ -19,13 +19,9 @@ OK_PAT='\[OK\]'
 FAIL_PAT='FAIL|MISMATCH|CORRUPT'
 ### ──────────────────────────────────────────────────────────────
 
-# refuse to run a non-poison module — the test loses its teeth
-if ! grep -Rqs "ROSE_DEBUG_POISON" "$KDIR/Makefile"; then
-    echo "ERROR: ROSE_DEBUG_POISON not in $KDIR/Makefile — add:"
-    echo "       ccflags-y += -DROSE_DEBUG_POISON"
-    echo "then rebuild the module."
-    exit 1
-fi
+# The test loses its teeth on a non-poison module, so build one here.
+echo "building rose_core.ko with POISON=1"
+make -C "$KDIR" POISON=1 >/dev/null
 
 if [ -z "$HEAPHOOK" ]; then
     HEAPHOOK=$(find "$WS/install" /root/hayong/ROSE -name 'librose_heaphook.so' 2>/dev/null | head -1)
