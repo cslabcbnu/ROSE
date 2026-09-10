@@ -108,13 +108,14 @@ inline uint64_t align8(uint64_t v)
   return (v + 7u) & ~(uint64_t)7u;
 }
 
-// True if `p` falls inside the node-arena vaddr band. Node arenas occupy
-// [ROSE_SYSTEM_BASE, ROSE_TOPIC_BASE); anything the allocation hook routed
-// into a node arena tests true here, everything on the libc heap tests false.
+// True if `p` falls inside the node-arena region [ROSE_SYSTEM_BASE,
+// ROSE_SYSTEM_END): anything the allocation hook routed into a node arena
+// tests true here, everything on the libc heap tests false. Same bound the
+// heap hook uses, so the two never disagree about whose pointer it is.
 inline bool in_node_band(const void * p)
 {
   uint64_t v = (uint64_t)(uintptr_t)p;
-  return v >= ROSE_SYSTEM_BASE && v < ROSE_TOPIC_BASE;
+  return v >= ROSE_SYSTEM_BASE && v < ROSE_SYSTEM_END;
 }
 
 // Element size for primitive types usable in a generic sequence; 0 for

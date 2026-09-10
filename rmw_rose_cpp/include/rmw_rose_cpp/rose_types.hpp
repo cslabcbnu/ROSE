@@ -12,9 +12,7 @@
 #include "rmw_rose_cpp/rose_context.hpp"
 
 // Implementation data hung off rmw handles (publisher->data, subscription->data,
-// node->data, guard_condition->data). These mirror the kernel-returned topic
-// layout so the data-plane calls can compute arena addresses without another
-// ioctl on the hot path.
+// node->data).
 
 struct RoseNodeInfo {
   RoseContextImpl * ctx = nullptr;
@@ -23,7 +21,9 @@ struct RoseNodeInfo {
   rmw_node_t * fts_node = nullptr;  // back-pointer for rmw_destroy_node
 };
 
-// Common view of a mapped topic VMA, shared by publisher and subscription.
+// What CREATE_TOPIC / SUBSCRIBE returned for this endpoint's topic, shared by
+// publisher and subscription. Payloads live in node arenas, so there is no
+// per-topic mapping here.
 struct RoseTopicMap {
   int      topic_id = -1;
   uint32_t ring_depth = 0;
@@ -33,10 +33,6 @@ struct RoseTopicMap {
   uint32_t durability = 0;      // enum rose_qos_durability
   uint64_t fixed_size = 0;
   uint64_t seg_size = 0;
-  uint64_t shm_size = 0;
-  uint8_t * base = nullptr;    // mapped at ROSE_TOPIC_BASE_ADDR(topic_id)
-  uint64_t desc_off = 0;
-  uint64_t arena_off = 0;
 };
 
 struct RosePublisherInfo {

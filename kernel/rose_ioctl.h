@@ -53,25 +53,11 @@
 #define ROSE_MAX_SUBS        32     /* max subscribers per topic */
 #define ROSE_MAX_RING_DEPTH  1024   /* upper bound on QoS depth (ring slots) */
 
-/*
- * ── Legacy topic-VMA layout — SUPERSEDED, kept only for the address bound ──
- *
- * Arenas were once per TOPIC, each its own VMA at ROSE_TOPIC_BASE + id*STRIDE.
- * They are per NODE now (see the node band further down), and nothing maps a
- * topic band any more. ROSE_TOPIC_BASE survives as the upper bound of the node
- * band region: an address below it and at or above ROSE_SYSTEM_BASE is arena
- * memory. ROSE_TOPIC_BASE_ADDR and ROSE_MMAP_OFFSET have no callers.
- */
-#define ROSE_TOPIC_BASE      0x550000000000ULL  /* high fixed band, avoids heap/stack */
-#define ROSE_TOPIC_STRIDE    0x40000000ULL      /* 1 GiB VA reservation per topic */
-
-#define ROSE_TOPIC_BASE_ADDR(id) \
-	(ROSE_TOPIC_BASE + (__u64)(id) * ROSE_TOPIC_STRIDE)
-
+/* mmap offsets encode a node id in page units: mmap(/dev/rose, off =
+ * node_id * ROSE_PAGE_SIZE) maps that node's band (see rose_node_map.hpp). */
 #ifndef ROSE_PAGE_SIZE
 #  define ROSE_PAGE_SIZE     4096ULL
 #endif
-#define ROSE_MMAP_OFFSET(topic_id) ((__u64)(topic_id) * ROSE_PAGE_SIZE)
 
 /* ── QoS. History/Depth and Durability are honoured; Reliability is carried but
  * inert. ── */
@@ -144,10 +130,13 @@ struct rose_topic_info {
 	int   topic_id;
 	int   sub_id;       /* on subscribe */
 	__u32 ring_depth;   /* actual slot count (= clamped qos.depth) */
-	__u64 shm_size;     /* VMA size to map */
-	__u64 base_vaddr;   /* fixed address to map (= ROSE_TOPIC_BASE_ADDR(id)) */
-	__u64 desc_off;     /* offset of slot descriptor array within the VMA */
-	__u64 arena_off;    /* offset of the arena within the VMA */
+	/* Legacy per-topic VMA fields. The kernel never writes them and the rmw
+	 * never reads them; kept so the struct size, and with it the ioctl
+	 * numbers, stay unchanged. */
+	__u64 shm_size;
+	__u64 base_vaddr;
+	__u64 desc_off;
+	__u64 arena_off;
 };
 
 /* ─────────────────────────────────────────────────────────────
