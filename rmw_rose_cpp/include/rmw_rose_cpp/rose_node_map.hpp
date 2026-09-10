@@ -115,7 +115,7 @@ extern "C" int rose_heaphook_arena_node(void) __attribute__((weak));
  *   - the node's own band;
  *   - the heap hook's pinned band, where message payloads and the publish master
  *     slot actually live. The hook pins the FIRST node created in the process,
- *     while this endpoint may belong to the tenth (a container hosts ~10).
+ *     while this endpoint may belong to any later node of that process.
  *
  * Mapping only the node's own band starts cleanly and then moves no data at all,
  * because the hook hands out pointers into a band nobody mapped.

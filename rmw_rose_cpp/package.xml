@@ -4,8 +4,8 @@
   <name>rmw_rose_cpp</name>
   <version>2.0.0</version>
   <description>
-    ROSE: a kernel-owned Topic Runtime rmw implementation for ROS 2.
-    Replaces the DDS data plane with a kernel shared-memory IPC (rose_core.ko).
+    Hybrid rmw: kernel-owned data plane for topics listed in ROSE_TOPICS,
+    rmw_fastrtps_cpp for everything else.
   </description>
   <maintainer email="rose@example.com">ROSE</maintainer>
   <license>Apache-2.0</license>

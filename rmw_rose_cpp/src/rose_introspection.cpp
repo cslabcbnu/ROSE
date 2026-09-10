@@ -1,10 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Flatten/restore for the node-arena data plane. See rose_introspection.hpp
-// for the wire layout and the VAR_INLINE / VAR_ARENA_REF / VAR_MSGSEQ
-// contract.
+// Message image code for the node-arena data plane. See rose_introspection.hpp
+// for the slot layout and the VAR_INLINE / VAR_ARENA_REF / VAR_MSGSEQ contract.
 //
-// v3 image layout (magic "ROS4", kSegMagic below): nested messages and
+// Sections, in file order:
+//
+//   1. member-shape predicates and raw container views (RawVec, RawVecW, RawStrW)
+//   2. flattened image: measure + flatten, one shared walker
+//   3. loanable object image: measure + build, one shared walker; raw bytes
+//      whose containers point into a node arena or into the image itself
+//   4. restore: rebuild an owned message from a flattened image in three
+//      passes (fixed-image copy, scrub of pointer-bearing members, fill)
+//   5. copy_image_core: the owned-take path for a slot carrying only a
+//      loanable image (same three passes, payload read off the live object)
+//   6. walk_image_refs: the outward pointers of a live image, for publish to
+//      pin (collect_image_refs / collect_image_ptrs) and for a reader to map
+//      before dereferencing (map_image_refs_live)
+//   7. loanability predicates and payload location: loanable_in_place,
+//      loanable_with_carve, payload_member_offset, live_payload_span
+//   8. the public entry points declared in the header
+//
+// Slot image layout (magic "ROS4", kSegMagic below): nested messages and
 // sequences of messages, plus the optional loanable-image region. A nested
 // scalar message contributes no entry of its own - its bytes are inline in the
 // parent's fixed image and its variable members go into the SAME var table in
@@ -59,9 +75,8 @@ namespace rose
 namespace
 {
 
-// "ROS4" little-endian: v3 layout (adds the optional loanable-image region).
-// Bumped on every layout change so a publisher and subscriber built across it
-// fail cleanly at take instead of decoding garbage.
+// "ROS4" little-endian. Bumped on every layout change so a publisher and
+// subscriber built across it fail cleanly at take instead of decoding garbage.
 constexpr uint32_t kSegMagic = 0x34534F52u;
 
 // Callback for walk_image_refs: one outward pointer and its length.
@@ -540,19 +555,14 @@ struct RawVecW {
  * differently, so loaning is disabled there rather than guessed at. */
 #if defined(__GLIBCXX__)
 constexpr bool kLoanableStringsSupported = true;
-struct RawStrW {
-  char * ptr;
-  uint64_t size;
-  uint64_t cap;
-};
 #else
 constexpr bool kLoanableStringsSupported = false;
+#endif
 struct RawStrW {
   char * ptr;
   uint64_t size;
   uint64_t cap;
 };
-#endif
 
 // A string whose characters live inside the string object itself (SSO).
 inline bool string_is_sso(const std::string * s)
@@ -738,7 +748,7 @@ bool loan_build(
       if (len == 0) {
         loan_write_empty(ctx, dst_off + m.offset_, sizeof(RawVecW));
       } else if (in_node_band(b)) {
-        // THE zero-copy case: Autoware's PointCloud2::data lands here.
+        // The zero-copy case (e.g. PointCloud2::data).
         loan_point_at_arena(ctx, b, len, dst_off + m.offset_, false);
       } else if (!loan_adopt_payload(
                    ctx, b, len, 16, dst_off + m.offset_, false)) {

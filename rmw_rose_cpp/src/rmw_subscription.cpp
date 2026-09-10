@@ -66,8 +66,8 @@ rmw_create_subscription(
    * Mapping the own band here would call MAP_NODE, which triggers
    * rose_ensure_node_arena() - so every pure subscriber would carry an arena it
    * can never draw from, since arena routing is gated on a native publisher
-   * existing in the process. With one talker and N listeners that was N+1
-   * arenas. Only publishers get one now. */
+   * existing in the process. Only publishers map their own band
+   * (rmw_create_publisher). */
 
   const rose::MessageMembers * members = rose::get_members(type_support);
   if (!members) {
@@ -169,9 +169,8 @@ rmw_create_subscription(
   sub->options = *subscription_options;
   /* Loaned take is the zero-copy receive path: rclcpp's executor branches on
    * this flag and, when set, uses rcl_take_loaned_message + return instead of
-   * rebuilding a message. Nothing above rmw changes — the interface was always
-   * there, ROSE just implements it now. Types the publisher cannot express as a
-   * loanable image still work: take_loaned falls back to an owned copy. */
+   * rebuilding a message (rmw_take.cpp). Types the publisher cannot express as
+   * a loanable image still work: take_loaned falls back to an owned copy. */
   sub->can_loan_messages = true;
   sub->is_cft_enabled = false;
   return sub;
@@ -215,7 +214,7 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
       std::lock_guard<std::mutex> lk(rose_sub_registry_mutex());
       rose_sub_registry().erase(info);
     }
-    delete info;      // once
+    delete info;
   }
   rcutils_allocator_t alloc = rcutils_get_default_allocator();
   if (subscription->topic_name) {

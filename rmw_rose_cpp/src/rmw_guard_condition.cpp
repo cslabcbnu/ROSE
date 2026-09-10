@@ -2,23 +2,24 @@
 //
 // Guard conditions: delegate handle, plus a ROSE eventfd beside it.
 //
-// The handle itself is still the delegate's, so identifier checks and the
-// fallback wait path behave exactly as they did under pure delegation. What is
-// added is an eventfd per guard condition, registered against the handle's
-// `data` pointer — the only thing rmw_wait's array carries.
+// The handle itself is the delegate's, so identifier checks pass everywhere and
+// the fallback wait path (the bridge, rose_bridge.*) can wait on it unchanged.
+// Beside it sits an eventfd per guard condition, registered against the
+// handle's `data` pointer -- the only thing rmw_wait's array carries.
 //
-// The reason is the wait path. ROSE bridges subscription wakeups into a fastrtps
-// wait: the kernel signals a subscription eventfd, a bridge thread wakes on
-// epoll and triggers a delegate guard condition, and only then does the executor
-// thread leave the fastrtps wait — two scheduler dispatches instead of one.
-// Measured on a 1 KB message, publish -> bridge-thread wake was 32-64 us and
-// bridge -> take another 64-128 us, against ~200 us end to end.
+// The eventfd is what makes the default wait path possible. Without it a guard
+// condition can only be waited on through fastrtps, and every ROSE subscription
+// wakeup would have to be bridged into that wait: the kernel signals the
+// subscription eventfd, a bridge thread wakes on epoll and triggers a delegate
+// guard condition, and only then does the executor thread leave the fastrtps
+// wait -- two scheduler dispatches instead of one. With a pollable guard
+// condition rmw_wait blocks directly on the subscription eventfds plus the
+// guard-condition eventfds, and the bridge is not in the path.
 //
-// A guard condition that can be polled removes the need for that bridge on the
-// common path: rmw_wait can block directly on the subscription eventfds plus the
-// guard-condition eventfds. A rose-local eventfd alone could never wake a
-// fastrtps wait, which is why the delegate handle is kept rather than replaced —
-// the fallback path still needs it.
+// The delegate handle is kept rather than replaced because a ROSE-local eventfd
+// alone can never wake a fastrtps wait, and the fallback path needs exactly
+// that. A guard condition whose eventfd creation failed is simply not
+// registered; rmw_wait then refuses the direct path for any set containing it.
 //
 // trigger writes both. At trigger time it is not known whether the next wait
 // will take the direct path or the fallback, so both must be armed.
@@ -61,7 +62,7 @@ rmw_create_guard_condition(rmw_context_t * context)
   if (efd < 0) {
     // Not fatal. Without an eventfd this guard condition is simply not
     // registered, and rmw_wait refuses the direct path whenever it sees an
-    // unregistered guard condition — behaviour falls back to what it was.
+    // unregistered guard condition -- every wait on it takes the bridge.
     return gc;
   }
   rose_gc_register(gc->data, efd);

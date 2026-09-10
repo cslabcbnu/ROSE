@@ -2,7 +2,7 @@
 //
 // Topic routing policy for the hybrid rmw.
 //
-// Stage 2 default: nothing routes to ROSE (pure delegation). Topics are
+// Default: nothing routes to ROSE (pure delegation). Topics are
 // opted into the ROSE data plane via ROSE_TOPICS, a colon-separated list of
 // fully qualified topic names, e.g.  ROSE_TOPICS=/blob:/points_raw
 // Everything else — including all ROS-internal topics (rosout,
@@ -10,6 +10,7 @@
 #ifndef RMW_ROSE_CPP__ROSE_ROUTING_HPP_
 #define RMW_ROSE_CPP__ROSE_ROUTING_HPP_
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -31,11 +32,12 @@ inline bool rose_routes_topic(const char * topic_name)
     p = sep ? sep + 1 : p + len;
   }
 
-  if (const char * dbg = std::getenv("ROSE_ROUTE_DEBUG")) {
-  (void)dbg;
-  fprintf(stderr, "[rose-route] MISS topic='%s' env='%s'\n",
-          topic_name, env ? env : "(null)");
-}
+  // ROSE_ROUTE_DEBUG (diagnostic, off by default): report every topic that is
+  // NOT routed to ROSE.
+  if (std::getenv("ROSE_ROUTE_DEBUG")) {
+    fprintf(stderr, "[rose-route] MISS topic='%s' env='%s'\n",
+            topic_name, env ? env : "(null)");
+  }
   return false;
 }
 

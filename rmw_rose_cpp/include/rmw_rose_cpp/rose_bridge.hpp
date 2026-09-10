@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// eventfd -> delegate-guard-condition bridge.
+// eventfd -> delegate-guard-condition bridge: the FALLBACK wait path.
 //
-// The final hybrid wait runs a SINGLE fastrtps wait set. ROSE subscription
-// readiness (a kernel eventfd) is injected into that wait via a per-sub
+// By default rmw_wait blocks in ppoll() on ROSE's own descriptors and never
+// touches this file (see rmw_wait.cpp). The bridge is used when a wait set
+// holds something only the delegate can wait on -- a guard condition without
+// a ROSE eventfd -- or when ROSE_DIRECT_WAIT=0 selects it for A/B comparison.
+//
+// On that path a SINGLE fastrtps wait set does all the blocking. ROSE
+// subscription readiness (a kernel eventfd) is injected into it via a per-sub
 // delegate guard condition: one process-wide bridge thread epolls every ROSE
 // eventfd (edge-triggered) and, on wakeup, triggers the matching guard
-// condition — which is what fastrtps is actually waiting on. This removes the
-// poll-loop that re-entered the delegate wait repeatedly (a fastrtps wait-set
-// contract violation that corrupted the subscriber/guard arrays over
-// successive calls).
+// condition -- which is what fastrtps is actually waiting on. The wait set is
+// entered exactly once per rmw_wait, as the fastrtps contract requires.
 //
 // Trigger discipline (must hold to avoid busy-loop / lost wakeups):
 //   - the bridge NEVER read()s the eventfd; it only triggers the gc.
 //   - EPOLLET: publish takes the eventfd count 0->1, the bridge wakes once.
-//   - rmw_take drains the eventfd (read loop); that resets the count so the
-//     next publish is again a rising edge.
+//   - rmw_take clears the eventfd with one read (rmw_take.cpp drain_wakeup);
+//     that resets the count so the next publish is again a rising edge.
 //   - rmw_wait, before returning, polls each eventfd non-destructively as a
 //     safety net for any edge the bridge coalesced.
 #ifndef RMW_ROSE_CPP__ROSE_BRIDGE_HPP_

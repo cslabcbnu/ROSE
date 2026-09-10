@@ -18,7 +18,9 @@ struct RoseNodeInfo {
   RoseContextImpl * ctx = nullptr;
   int node_id = -1;
   rmw_guard_condition_t * graph_guard_condition = nullptr;
-  rmw_node_t * fts_node = nullptr;  // back-pointer for rmw_destroy_node
+  // Twin node on the delegate: every delegated call made on behalf of this
+  // node (services, graph, non-routed endpoints, destroy) goes through it.
+  rmw_node_t * fts_node = nullptr;
 };
 
 // What CREATE_TOPIC / SUBSCRIBE returned for this endpoint's topic, shared by
@@ -69,16 +71,6 @@ struct RoseSubscriptionInfo {
   };
   std::mutex loans_mutex;
   std::unordered_map<void *, Loan> loans;
-};
-
-struct RoseGuardConditionInfo {
-  RoseContextImpl * ctx = nullptr;
-  int eventfd = -1;            // trigger writes here; rmw_wait polls it
-};
-
-struct RoseWaitSetInfo {
-  RoseContextImpl * ctx = nullptr;
-  int epoll_fd = -1;
 };
 
 #endif  // RMW_ROSE_CPP__ROSE_TYPES_HPP_
