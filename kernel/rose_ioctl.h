@@ -13,7 +13,11 @@
  *
  * The fd is the cleanup and security boundary, but one fd may own several nodes
  * and subscriptions, so data-plane structs carry explicit node_id/sub_id and the
- * kernel validates those against the fd rather than inferring identity from it.
+ * kernel validates those against the fd rather than inferring identity from it:
+ * DESTROY_NODE, ALLOC/FREE/PUBLISH, EXPORT/IMPORT_DMABUF and SLOT_INFO require
+ * the node's owner; TAKE and UNSUBSCRIBE the subscription's owner; RETURN_SLOT a
+ * subscriber of the slot's topic. Read-only calls (TOPIC_COUNTS, MAP_NODE) and
+ * the shared topic label (CREATE_TOPIC, SUBSCRIBE) are open to any fd.
  *
  * Two generations live here: the legacy topic-arena calls (ioctls 1-12, mostly
  * unimplemented - see the notes below) and the node-arena data plane (20+),

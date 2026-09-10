@@ -889,18 +889,26 @@ static int rose_create_node(struct file *f, struct rose_node_info __user *uinfo)
 	return 0;
 }
 
-static int rose_destroy_node(int node_id)
+/* Only the fd that created the node may destroy it: the node's arena is what
+ * every reader of its messages maps, so an unrelated fd tearing it down would
+ * pull pages out from under them. */
+static int rose_destroy_node(struct file *f, int node_id)
 {
 	struct rose_node *n;
+	int ret = 0;
 
 	if (node_id < 0 || node_id >= MAX_NODES)
 		return -EINVAL;
 	mutex_lock(&g_nodes_lock);
 	n = &g_nodes[node_id];
-	if (n->valid)
+	if (!n->valid)
+		ret = -ENODEV;
+	else if (n->owner != f)
+		ret = -EPERM;
+	else
 		rose_free_node_arena(n);
 	mutex_unlock(&g_nodes_lock);
-	return 0;
+	return ret;
 }
 
 /* Allocate a node's arena if it has none yet. Idempotent; call before touching
@@ -1147,16 +1155,24 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 {
 	struct rose_topic_info info;
 	struct rose_topic *t;
+	int ret = 0;
 
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
 	if (info.topic_id < 0 || info.topic_id >= MAX_TOPICS)
 		return -EINVAL;
 
+	if (info.sub_id < 0 || info.sub_id >= ROSE_MAX_SUBS)
+		return -EINVAL;
+
 	t = &g_topics[info.topic_id];
 	mutex_lock(&t->lock);
-	if (info.sub_id >= 0 && info.sub_id < ROSE_MAX_SUBS &&
-	    t->subs[info.sub_id].valid) {
+	if (!t->subs[info.sub_id].valid) {
+		ret = -ENODEV;
+	} else if (t->subs[info.sub_id].owner != f) {
+		/* Same rule as TAKE: a subscription belongs to the fd that made it. */
+		ret = -EPERM;
+	} else {
 		if (t->subs[info.sub_id].efd)
 			eventfd_ctx_put(t->subs[info.sub_id].efd);
 		t->subs[info.sub_id].valid = false;
@@ -1164,7 +1180,7 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 		t->sub_count--;
 	}
 	mutex_unlock(&t->lock);
-	return 0;
+	return ret;
 }
 
 /* ═════════════════════════════════════════════════════════════
@@ -2021,6 +2037,9 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 {
 	struct rose_p2_return r;
 	struct rose_node *sn;
+	struct rose_topic *t;
+	int tid;
+	u32 j;
 
 	if (copy_from_user(&r, uarg, sizeof(r)))
 		return -EFAULT;
@@ -2030,10 +2049,27 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 	if (!sn->valid || r.slot_id >= sn->slot_cap)
 		return -EINVAL;
 
+	/* A slot may be returned only by a subscriber of its topic. TAKE hands
+	 * slots to subscriptions, so this is the fd check TAKE already makes,
+	 * applied from the slot's side. Topic lock before node lock, and never
+	 * both at once. */
+	mutex_lock(&sn->lock);
+	tid = sn->slots[r.slot_id].topic_id;
+	mutex_unlock(&sn->lock);
+	if (tid < 0 || tid >= MAX_TOPICS)
+		return -EINVAL;
+	t = &g_topics[tid];
+	mutex_lock(&t->lock);
+	for (j = 0; j < ROSE_MAX_SUBS; j++)
+		if (t->subs[j].valid && t->subs[j].owner == f)
+			break;
+	mutex_unlock(&t->lock);
+	if (j == ROSE_MAX_SUBS)
+		return -EPERM;
+
 	mutex_lock(&sn->lock);
 	{
 		struct rose_slot *ms = &sn->slots[r.slot_id];
-		u32 j;
 
 		for (j = 0; j < ms->ref_cnt; j++) {
 			u32 rid = ms->ref_slots[j];
@@ -3148,7 +3184,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case ROSE_CREATE_NODE:    return rose_create_node(f, uarg);
-	case ROSE_DESTROY_NODE:   return rose_destroy_node((int)arg);
+	case ROSE_DESTROY_NODE:   return rose_destroy_node(f, (int)arg);
 	case ROSE_CREATE_TOPIC:   return rose_create_topic(f, uarg);
 	case ROSE_SUBSCRIBE:      return rose_subscribe(f, uarg);
 	case ROSE_UNSUBSCRIBE:    return rose_unsubscribe(f, uarg);
