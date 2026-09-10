@@ -2,7 +2,7 @@
 /*
  * bench_dmabuf.c — what does dma-buf import actually save?
  *
- * Design item 5 was implemented and gated (test_dmabuf.c) but never measured.
+ * Measures the dma-buf import path that test_dmabuf.c gates.
  * It is the one capability that follows from being IN the kernel rather than in a
  * library over shared memory: a userspace transport maps a publisher's heap, so it
  * does not own the pages and cannot lend them to a device or accept a device's
@@ -242,10 +242,7 @@ int main(int argc, char **argv)
 			printf("  %-7s e2e  p50=%7.1f us  p99=%7.1f us  (n=%u)\n",
 			       path_name[pi], lat[got / 2] / 1000.0,
 			       lat[(got * 99) / 100] / 1000.0, got);
-			fflush(stdout);   /* _exit() does NOT flush stdio -- the child's
-					   * report was being written into a buffer and
-					   * then discarded, which is why every e2e line
-					   * was missing while pub lines printed fine. */
+			fflush(stdout);   /* _exit() does not flush stdio */
 			_exit(0);
 		}
 
@@ -257,7 +254,6 @@ int main(int argc, char **argv)
 		for (unsigned f = 0; f < frames; f++) {
 			uint64_t t0, t1;
 			uint32_t slot_id;
-			uint64_t off;
 
 			device_capture(&dev, (uint8_t)(f & 0xFF));
 			t0 = now_ns();                      /* frame ready */
@@ -272,7 +268,6 @@ int main(int argc, char **argv)
 				}
 				memcpy(pub.base + slot.payload_off, dev.map, size);
 				slot_id = slot.slot_id;
-				off = slot.payload_off;
 			} else {
 				if (pi == P_IMPORT || !imported_once) {
 					memset(&im, 0, sizeof(im));
@@ -285,9 +280,7 @@ int main(int argc, char **argv)
 					imported_once = 1;
 				}
 				slot_id = im.slot_id;
-				off = im.payload_off;
 			}
-			(void)off;
 			{
 				struct rose_p2_publish pm;
 				memset(&pm, 0, sizeof(pm));

@@ -5,16 +5,17 @@
  * Everything else in the tree exercises one publisher on one topic. Real graphs
  * are not shaped like that: a node publishes several topics, several nodes
  * publish one topic, and the same payload buffer can back messages on more than
- * one topic. Those paths were only ever reasoned about, never run — this runs
- * them, at the ioctl level so no ROS 2 processes are needed.
+ * one topic. This runs those paths at the ioctl level, so no ROS 2 processes
+ * are needed.
  *
  * Cases:
  *   A  one publisher -> many topics
  *   B  many publishers (separate fds/nodes) -> one topic, one subscriber
  *   C  one payload referenced by two published messages on two topics
- *   D  case C with TRANSIENT_LOCAL on both topics — the case that used to
- *      mistrack, because a slot could only remember one retaining master
- *   E  the master-list overflow guard: retention is refused, not mistracked
+ *   D  case C with TRANSIENT_LOCAL on both topics — a payload must track every
+ *      retaining master, so one write to it breaks BOTH snapshots
+ *   E  the master-list overflow guard: a retention the payload cannot track is
+ *      refused (retain_refused_total rises) rather than recorded incompletely
  *
  * Build: gcc -O2 -I. test_multirel.c -o test_multirel
  * Run:   sudo insmod ./rose_core.ko ; sudo ./test_multirel
@@ -390,6 +391,9 @@ int main(void)
 	printf("\nE. more retaining messages than a payload can track\n");
 	{
 		unsigned refused_before = read_counter("retain_refused_total");
+		/* 8 is ROSE_RETAIN_MAX_MASTERS, the per-payload master list length.
+		 * It is kernel-internal (rose_core.c), not in rose_ioctl.h, so it is
+		 * repeated here; two topics past it must be refused. */
 		const int NT = 8 + 2;
 		struct rose_p2_alloc data;
 		uint64_t ref;

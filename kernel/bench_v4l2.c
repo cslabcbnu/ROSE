@@ -279,10 +279,7 @@ int main(int argc, char **argv)
 				}
 			}
 			stats(mode_name[mi], "e2e", lat, got);
-			fflush(stdout);   /* _exit() does NOT flush stdio -- the child's
-					   * report was being written into a buffer and
-					   * then discarded, which is why every e2e line
-					   * was missing while pub lines printed fine. */
+			fflush(stdout);   /* _exit() does not flush stdio */
 			_exit(0);
 		}
 		{ char c; if (read(pipefd[0], &c, 1) != 1) return 1; }

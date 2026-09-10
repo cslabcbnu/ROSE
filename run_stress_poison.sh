@@ -5,18 +5,19 @@
 # A pinning hole = listener reads 0x5A-patterned garbage on a received message.
 set -euo pipefail
 
-### ── adjust these ──────────────────────────────────────────────
-WS=/root/rose_ws
-KDIR=/root/hayong/ROSE/kernel
+### ── adjust these (or set ROSE_WS / ROSE_ROOT / ROSE_KDIR / ROSE_HEAPHOOK) ──
+WS=${ROSE_WS:-/root/rose_ws}
+ROOT=${ROSE_ROOT:-$(cd "$(dirname "$0")" && pwd)}
+KDIR=${ROSE_KDIR:-$ROOT/kernel}
 KMOD=$KDIR/rose_core.ko
-HEAPHOOK=""                            # empty = auto-find
+HEAPHOOK=${ROSE_HEAPHOOK:-}            # empty = auto-find
 TARGET_MSGS=2000
 PINS_PER_MSG=1
 TIMEOUT_S=300
 TALKER_CMD="ros2 run rose_test blob_talker"
 LISTENER_CMD="ros2 run rose_test blob_listener"
 OK_PAT='\[OK\]'
-FAIL_PAT='FAIL|MISMATCH|CORRUPT'
+FAIL_PAT='FAIL|MISMATCH|CORRUPT'       # matched case-insensitively; keep identical in run_soak_1mb.sh
 ### ──────────────────────────────────────────────────────────────
 
 # The test loses its teeth on a non-poison module, so build one here.
@@ -24,7 +25,7 @@ echo "building rose_core.ko with POISON=1"
 make -C "$KDIR" POISON=1 >/dev/null
 
 if [ -z "$HEAPHOOK" ]; then
-    HEAPHOOK=$(find "$WS/install" /root/hayong/ROSE -name 'librose_heaphook.so' 2>/dev/null | head -1)
+    HEAPHOOK=$(find "$WS/install" "$ROOT" -name 'librose_heaphook.so' 2>/dev/null | head -1)
 fi
 [ -f "${HEAPHOOK:-}" ] || { echo "ERROR: librose_heaphook.so not found"; exit 1; }
 echo "heaphook: $HEAPHOOK"
@@ -83,7 +84,7 @@ sudo dmesg > "$OUT/dmesg.log"
 
 ### ── report ──
 OKS=$(grep -cE "$OK_PAT" "$OUT/listener.log" || true)
-FAILS=$(grep -cE "$FAIL_PAT" "$OUT/listener.log" || true)
+FAILS=$(grep -ciE "$FAIL_PAT" "$OUT/listener.log" || true)
 OOM=$(grep -c "arena OOM" "$OUT/dmesg.log" || true)
 PINS=$(grep -c "ROSE: pin" "$OUT/dmesg.log" || true)
 
@@ -93,7 +94,7 @@ echo "NOTE: ring laps drop messages at high rate — dropped seqs are normal;"
 echo "      only corruption on *received* messages is a failure."
 if [ "$FAILS" -gt 0 ]; then
     echo "── failing lines ──"
-    grep -nE "$FAIL_PAT" "$OUT/listener.log" | head -20
+    grep -niE "$FAIL_PAT" "$OUT/listener.log" | head -20
     echo "── correlate: grep -E 'pin|OOM' $OUT/dmesg.log ──"
     echo "FAIL: pinning hole under reuse"
 elif [ "$OOM" -gt 0 ]; then

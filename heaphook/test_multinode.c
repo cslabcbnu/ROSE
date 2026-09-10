@@ -1,9 +1,9 @@
 /*
  * test_multinode.c — verify explicit node_id addressing on a single fd.
  *
- * The pre-ABI kernel resolved the target node by scanning for the first node
- * owned by the calling fd, so a second CREATE_NODE on the same fd silently
- * aliased to the first node's arena. This test proves the fix:
+ * Invariant: every slot ioctl carries an explicit node_id, and the kernel acts
+ * on exactly that node - never on "the first node owned by the calling fd" -
+ * after checking that the fd owns it. Cases:
  *   1. one fd creates two nodes; ALLOC with each node_id must land in that
  *      node's own vaddr band
  *   2. a second fd must NOT be able to address the first fd's node (spoof)

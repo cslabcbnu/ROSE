@@ -15,7 +15,17 @@
  *   heap     /dev/dma_heap/system. Another real exporter, allocated the way a driver
  *            would.
  *
- * Usage: rose_dmatest_tool --bdf 0000:01:00.0 [--size-mb 4] [--src rose|udmabuf|heap]
+ * Usage:
+ *   rose_dmatest_tool --bdf 0000:01:00.0 [--size-mb N] [--src rose|udmabuf|heap]
+ *       map the buffer through the PCI device at that BDF and report the layout
+ *   rose_dmatest_tool --xfer [--size-mb N] [--src rose|udmabuf|heap]
+ *       have a DMA_MEMCPY engine write the buffer and verify it byte for byte
+ *   rose_dmatest_tool --sync [--size-mb N] [--src rose|udmabuf|heap]
+ *       DMA_BUF_IOCTL_SYNC on the exported fd (no importer, no module needed)
+ *   rose_dmatest_tool --import --src udmabuf|heap [--size-mb N]
+ *       ROSE_IMPORT_DMABUF of a foreign buffer (rose_core only)
+ *
+ * --size-mb defaults to 4 and --src to rose. --import, --sync and --xfer take no value.
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -127,10 +137,7 @@ int main(int argc, char **argv)
 	int dfd, tfd, keep = -1, rc;
 
 	PAGE = (size_t)sysconf(_SC_PAGESIZE);
-	/* Advance by 1 or 2 per option, not blindly by 2: --import takes no value, and a
-	 * fixed pairwise stride silently desynced everything after it -- both --src values
-	 * were ignored and two runs that were supposed to test different exporters tested
-	 * the same one. */
+	/* Flags without values advance by 1; options with values advance by 2. */
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--import")) { do_import = 1; continue; }
 		if (!strcmp(argv[i], "--sync")) { do_sync = 1; continue; }
@@ -144,8 +151,10 @@ int main(int argc, char **argv)
 	if (!bdf && !do_import && !do_sync && !do_xfer) {
 		fprintf(stderr, "usage: %s --bdf 0000:01:00.0 [--size-mb 4] "
 				"[--src rose|udmabuf|heap]\n"
+				"       %s --xfer [--size-mb 4] [--src rose|udmabuf|heap]\n"
+				"       %s --sync [--size-mb 4] [--src rose|udmabuf|heap]\n"
 				"       %s --import --src udmabuf|heap [--size-mb 4]\n",
-			argv[0], argv[0]);
+			argv[0], argv[0], argv[0], argv[0]);
 		return 2;
 	}
 	const size_t bytes = mb << 20;
@@ -156,9 +165,9 @@ int main(int argc, char **argv)
 	else { fprintf(stderr, "unknown --src %s\n", src); return 2; }
 	if (dfd < 0) return 1;
 
-	/* --import tests the other direction: a FOREIGN buffer becoming topic memory, which
-	 * is the half of the dma-buf story that had never been exercised against a real
-	 * exporter. Note ROSE stands in with a synthetic device here and that is correct
+	/* --import tests the other direction: a FOREIGN buffer becoming topic memory.
+	 * test_dmabuf.c checks the same path against udmabuf; this adds the dma-heap
+	 * exporter. ROSE attaches with its own bus-less device here and that is correct
 	 * rather than a shortcut -- it wants the exporter's struct pages so subscribers can
 	 * read them, not a device-visible IOVA it would never use. The real constraint is
 	 * whether the exporter HAS struct pages; a pfn-only one is refused (-EOPNOTSUPP). */
