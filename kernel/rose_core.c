@@ -44,8 +44,17 @@
 
 /*
  * Out-of-tree, so every kernel symbol used here is a version dependency.
- * Verified against 6.8. Minimum versions: eventfd_signal() 1-arg 6.8 (wrapper
- * below), class_create() 1-arg 6.4, vm_flags_set() 6.3.
+ * Verified against 6.8. Versions introducing the symbols used:
+ *   eventfd_signal() 1-arg                         6.8 (wrapper below)
+ *   class_create() 1-arg                           6.4
+ *   vm_flags_set()                                 6.3
+ *   dma_buf_{map,unmap}_attachment_unlocked()      6.2
+ *   iosys_map_set_vaddr()                          5.18
+ *   sysfs_emit()                                   5.10
+ *   for_each_sgtable_page()                        5.8
+ *   vmf_insert_pfn_prot(), vm_get_page_prot(), zap_vma_ptes(): older
+ * Minimum is therefore 6.4 (class_create() is not wrapped). MODULE_IMPORT_NS
+ * changes form at 6.13, handled below.
  *
  * vmf_insert_mixed()/pfn_t and zap_page_range_single() are avoided on purpose:
  * pfn_t is gone upstream and the latter is internal mm API. That is why the
@@ -68,8 +77,8 @@ MODULE_IMPORT_NS("DMA_BUF");
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("ROSE");
-MODULE_DESCRIPTION("ROSE Phase 2: node-owned arenas, zero-copy publish");
-MODULE_VERSION("2.1");
+MODULE_DESCRIPTION("ROSE: node-owned arenas, zero-copy publish");
+MODULE_VERSION("1.1");
 
 #define DEVICE_NAME   "rose"
 #define MAX_NODES     ROSE_MAX_NODES          /* 256; sized by the vaddr region */
@@ -136,8 +145,8 @@ struct rose_slot {
 	/* TRANSIENT_LOCAL retention. retain_pins counts ring entries that still
 	 * owe this message to a late joiner; a pinned slot is not reclaimed, so
 	 * retention costs no copy. retain_broken means the publisher rewrote the
-	 * range while pinned, so the bytes are no longer the published ones -
-	 * see rose_page_mkwrite(). */
+	 * range while pinned, so the published bytes are gone - see
+	 * rose_pfn_mkwrite(). */
 	u32   retain_pins;
 	bool  retain_broken;
 	/* Masters of the snapshots this slot belongs to, valid while pinned. A
@@ -196,8 +205,9 @@ struct rose_node {
 	 *
 	 * A stale pointer thus names an address whose generation no longer matches
 	 * the page's, and the fault handler answers SIGBUS instead of mapping
-	 * whatever message occupies it now. ~16 generations fit in a 4 GB band over
-	 * a ~250 MB payload area, after which addresses can alias again. */
+	 * whatever message occupies it now. About 14 generations of a 256 MB
+	 * payload area fit between the metadata prefix and the 512 MB import
+	 * window of a 4 GB band, after which addresses can alias again. */
 	u32   *pgen;            /* current generation per payload page */
 	u32    gen;             /* generation being handed out now */
 	u32    gen_max;         /* generations that fit in the band */
@@ -245,7 +255,7 @@ struct rose_pubentry {
 	u64    vaddr;           /* absolute (node band + payload_off) */
 	u64    msg_size;
 	u32    seq;
-	bool   retained;        /* holds a retention pin on its slot (item 4) */
+	bool   retained;        /* holds a retention pin on its slot */
 };
 
 struct rose_sub {
@@ -301,7 +311,7 @@ static struct device *g_device;
 
 /* Ring capacity for a topic's global publish list. Depth from QoS, bounded. */
 #define ROSE_DEFAULT_RING   16
-#define ROSE_MAX_RING       1024
+#define ROSE_MAX_RING       ROSE_MAX_RING_DEPTH   /* rose_ioctl.h */
 
 /* Generation-encoded addresses, so a stale read faults instead of returning
  * whatever message now occupies the page. At 0 the virtual offset equals the
@@ -322,10 +332,9 @@ MODULE_PARM_DESC(stale_detect,
  * unnecessary, since that coalesces a scattered list into one IOVA range.
  *
  * DEFAULT OFF. High-order allocation lands in the ALLOC a capture loop performs
- * once per frame, and it costs about 4x there: camera workload at 1080p, dma p50
- * 799 us at contig_kb=1024 against 175 us off. Off, dma is flat across frame
- * size; on, it scales like the copy paths it is meant to beat. Enable only for a
- * device that genuinely needs contiguous backing. */
+ * once per frame, where it costs several times the lazy path and scales with
+ * frame size like the copy paths it is meant to beat. Enable only for a device
+ * that genuinely needs contiguous backing. */
 static unsigned int contig_kb;   /* 0 = off; read the note above before raising */
 module_param(contig_kb, uint, 0644);
 MODULE_PARM_DESC(contig_kb,
@@ -333,9 +342,9 @@ MODULE_PARM_DESC(contig_kb,
 	"(0 = off, the default; costs ~4x on the dma path when enabled)");
 
 /* Capped at 6 (256 KB) because a device not behind an IOMMU maps through
- * swiotlb, whose single-mapping limit is 256 KB - order 9 was rejected outright
- * where order 6 went through. Note this never reaches what dma-contig actually
- * wants (one chunk for the whole buffer: order 10 at 1080p); that needs CMA. */
+ * swiotlb, whose single-mapping limit is 256 KB: order 9 fails there where
+ * order 6 maps. This never reaches what dma-contig actually wants (one chunk
+ * for the whole buffer: order 10 at 1080p); that needs CMA. */
 static unsigned int contig_max_order = 6;   /* 256 KB with 4 KB pages */
 module_param(contig_max_order, uint, 0644);
 MODULE_PARM_DESC(contig_max_order,
@@ -347,12 +356,11 @@ MODULE_PARM_DESC(contig_max_order,
  * (ref_count, unrecv_subs, retain_pins, dmabuf_pins); this only covers the gap
  * between a reader's last barrier drop and its actual read.
  *
- * 1 MB, measured. The window delays reuse, so the allocator must walk that many
- * bytes before coming back round, and for a fixed-size payload (where the
- * payload IS the slot) every publish then lands on cold pages. At 64 MB that
- * cost 36.6 newly faulted pages per publish and p50 360.6 us; at 1 MB, 0.6 pages
- * and 195.6 us. Not 0: fully off measured slightly worse (200.8 us) and leaves
- * no margin for a reader descheduled between dropping its barrier and reading. */
+ * 1 MB by measurement. The window delays reuse, so the allocator must walk that
+ * many bytes before coming back round, and for a fixed-size payload (where the
+ * payload IS the slot) a large window makes every publish land on cold pages.
+ * Not 0: fully off is no faster and leaves no margin for a reader descheduled
+ * between dropping its barrier and reading. */
 static unsigned int quarantine_mb = 1;
 module_param(quarantine_mb, uint, 0644);
 MODULE_PARM_DESC(quarantine_mb,
@@ -374,7 +382,7 @@ MODULE_PARM_DESC(quarantine_mb,
 static bool pfn_map = true;
 module_param(pfn_map, bool, 0444);
 MODULE_PARM_DESC(pfn_map,
-	"map arena pages as pfns with write-notify (Y, default) or page-backed as before 1.0 (N)");
+	"map arena pages as pfns with write-notify (Y, default) or page-backed, a diagnostic A/B mode with retention unenforced (N)");
 
 /* Per-topic byte budget for messages held for late joiners; 0 restores volatile
  * behaviour. QoS depth bounds the count, this bounds the bytes, and the oldest
@@ -414,7 +422,7 @@ static const struct kernel_param_ops rose_arena_kb_ops = {
  * unsynchronised `unsigned long +=` there both loses updates and drifts. */
 module_param_cb(arena_kb_total, &rose_arena_kb_ops, NULL, 0444);
 MODULE_PARM_DESC(arena_kb_total,
-	"kernel memory actually allocated to node arenas (KiB) — not visible in process PSS");
+	"kernel memory actually allocated to node arenas (KiB) - not visible in process PSS");
 
 static unsigned int retain_refused_total;
 module_param(retain_refused_total, uint, 0444);
@@ -1314,7 +1322,7 @@ static u32 rose_lut_lookup(struct rose_node *n, u64 payload_off)
  *
  * So the virtual range is never reused while retained, and an in-place rewrite
  * is detected rather than tolerated: the range is write-protected in the
- * publisher's mapping, and rose_page_mkwrite() drops the retention and counts
+ * publisher's mapping, and rose_pfn_mkwrite() drops the retention and counts
  * it in retain_broken_total. A late joiner gets fewer messages, never wrong ones.
  * ═════════════════════════════════════════════════════════════ */
 
@@ -1432,7 +1440,7 @@ static void rose_retain_trim(struct rose_topic *t)
  * later in-place rewrite traps into mkwrite instead of corrupting a snapshot.
  *
  * Runs in the publisher's syscall context, so current->mm is the mapping to
- * protect. Zapping PTEs suffices: rose_vm_ops sets .page_mkwrite, so
+ * protect. Zapping PTEs suffices: rose_vm_ops sets .pfn_mkwrite, so
  * vma_wants_writenotify() is true and the re-fault installs a read-only PTE.
  *
  * Takes mmap_lock, so no node or topic lock may be held - rose_pfn_mkwrite()
@@ -1502,13 +1510,13 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	if (a.size == 0)
 		return -EINVAL;
 
-	n = rose_get_owned_node(f, a.node_id);   /* fr.node_id / p.node_id */
+	n = rose_get_owned_node(f, a.node_id);
 	if (!n)
 		return -ENODEV;
 
-	/* Second first-use trigger: reaching here without a mapped band would
-	 * dereference a NULL pmap. Must run before taking n->lock — arena
-	 * allocation sleeps. */
+	/* The arena is allocated on first use (rose_ensure_node_arena has four
+	 * callers: ALLOC, EXPORT/IMPORT_DMABUF, MAP_NODE); without it pmap is
+	 * NULL. Must run before taking n->lock - arena allocation sleeps. */
 	if (rose_ensure_node_arena(n))
 		return -ENOMEM;
 
@@ -1518,9 +1526,9 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	 * alloc_nextfit). First-fit reuses the lowest free range, so a steady
 	 * publisher cycles through one working set - depth x message size - and
 	 * stops faulting once it is mapped. Next-fit's forward-only hint instead
-	 * walked the whole arena and first-touched every page: 130,556 faults over
-	 * 400 messages on a 1 MB payload, p99-p50 spread 691 us against 100 us.
-	 * The grace window it provided by accident is now the quarantine's job. */
+	 * walks the whole arena and first-touches every page, which dominates tail
+	 * latency. The grace window it provides as a side effect is the
+	 * quarantine's job. */
 	nr  = ALIGN(a.size, PAGE_SIZE) >> PAGE_SHIFT;
 	idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
 					 alloc_nextfit ? n->alloc_hint : 0,
@@ -1570,8 +1578,10 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	 * coming in below it means the arena was circled. First-fit has no such
 	 * point - it returns to low addresses on nearly every allocation - so this
 	 * never fires under the default allocator and stale_detect is inert there.
-	 * Detecting reuse under first-fit needs a per-page generation rather than
-	 * one per node; not implemented. */
+	 * n->pgen[] is already per page but is stamped with the node-wide
+	 * generation; detecting reuse under first-fit needs per-page stamping, a
+	 * page's own generation advancing each time it is handed out. Not
+	 * implemented. */
 	if (stale_detect && alloc_nextfit && idx + nr <= n->alloc_hint)
 		n->gen = (n->gen + 1) % n->gen_max;
 
@@ -1654,7 +1664,7 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	if (p.flags & ~(u32)ROSE_P2_PUB_RELEASE)
 		return -EINVAL;      /* unknown flag: fail rather than ignore */
  
-	n = rose_get_owned_node(f, p.node_id);   /* fr.node_id / p.node_id */
+	n = rose_get_owned_node(f, p.node_id);
 	if (!n)
 		return -ENODEV;
 
@@ -1953,8 +1963,8 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	 * drains the eventfd completely on take.
 	 *
 	 * Gated on retain_count: an ordinary backlog does not need this, and paying
-	 * it there costs an extra wakeup and a full executor wait-set pass per take
-	 * (measured 1.3-1.8x p50 on the owned-take path). */
+	 * it there costs an extra wakeup and a full executor wait-set pass per take,
+	 * a measurable share of owned-take latency. */
 	if (t->retain_count && sub->tail < t->head && sub->efd)
 		rose_eventfd_signal(sub->efd);
 
@@ -1990,8 +2000,8 @@ static void rose_payload_free(struct rose_node *n, struct rose_slot *s)
 	/* Deterministic garbage: a stale reader sees 0x5A immediately
 	 * instead of passing by luck on not-yet-rewritten pages. */
 	{
-		/* No contiguous kernel mapping of the payload area exists now that
-		 * pages are allocated individually, so poison per page. */
+		/* Pages are allocated individually, so there is no contiguous kernel
+		 * mapping of the payload area: poison per page. */
 		unsigned long k;
 
 		for (k = 0; k < nr; k++) {
@@ -2088,10 +2098,10 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 
 /* Drop the publisher's ownership of a slot. Caller holds n->lock.
  *
- * Split out so ROSE_PUBLISH_P2 can do this in the same syscall
- * (ROSE_P2_PUB_RELEASE) instead of the publisher issuing a separate FREE_SLOT
- * after every publish. Lifetime rules are unchanged: a slot anyone still holds
- * becomes ZOMBIE and is reclaimed when the last hold goes away. */
+ * Shared by FREE_SLOT and by PUBLISH_P2 with ROSE_P2_PUB_RELEASE, which folds
+ * the release into the publish syscall. Lifetime rules are the same either way:
+ * a slot anyone still holds becomes ZOMBIE and is reclaimed when the last hold
+ * goes away. */
 static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s)
 {
 	if (atomic_read(&s->ref_count) > 0 || s->unrecv_subs > 0 ||
@@ -2126,7 +2136,7 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
 	if (copy_from_user(&fr, uarg, sizeof(fr)))
 		return -EFAULT;
  
-	n = rose_get_owned_node(f, fr.node_id);   /* fr.node_id / p.node_id */
+	n = rose_get_owned_node(f, fr.node_id);
 	if (!n)
 		return -ENODEV;
  
@@ -2850,9 +2860,9 @@ static int rose_map_node(struct file *f, struct rose_p2_map_node __user *uarg)
 	if (!n->valid)
 		return -ENODEV;
 
-	/* First-use trigger: a process asking to map the band is the earliest
-	 * point at which the arena is definitely needed, and node creation no
-	 * longer allocates one. */
+	/* The arena is allocated on first use, not at node creation, and a
+	 * process asking to map the band is the earliest point at which it is
+	 * definitely needed. */
 	if (rose_ensure_node_arena(n))
 		return -ENOMEM;
 
@@ -2868,7 +2878,8 @@ static int rose_map_node(struct file *f, struct rose_p2_map_node __user *uarg)
 }
 
 /* ═════════════════════════════════════════════════════════════
- * mmap: map a node's arena. vm_pgoff carries the node id. Userspace requests
+ * Arena mapping: rose_vm_fault() and rose_pfn_mkwrite() service the VMA that
+ * rose_mmap() (below) sets up. vm_pgoff carries the node id; userspace requests
  * MAP_FIXED at ROSE_NODE_BASE_VADDR(node_id) so the arena lands at the same
  * address in every process (zero-copy invariant).
  * ═════════════════════════════════════════════════════════════ */
@@ -2951,14 +2962,14 @@ map_page:
 
 	/* Fast path: with no retention pins live in this arena there is no
 	 * snapshot to protect, so a write fault gets a writable PTE in this one
-	 * trap — exactly the cost before retention existed. vm_page_prot has lost
-	 * its write bit to writenotify, so the prot has to be recomputed from the
-	 * flags to override it.
+	 * trap - the same cost as an arena holding no retention. vm_page_prot has
+	 * lost its write bit to writenotify, so the prot has to be recomputed from
+	 * the flags to override it.
 	 *
 	 * Otherwise install read-only and let rose_pfn_mkwrite() adjudicate the
 	 * first write. */
 	if (!(vma->vm_flags & VM_PFNMAP)) {
-		/* pfn_map=N: the pre-1.0 path, for attributing the change. */
+		/* pfn_map=N: page-backed diagnostic A/B mode, retention unenforced. */
 		get_page(page);
 		vmf->page = page;
 		return 0;
