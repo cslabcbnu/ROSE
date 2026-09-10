@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * test_dmabuf.c — standalone check of dma-buf export (design item 5).
+ * test_dmabuf.c — standalone check of dma-buf export and import.
  *
  * Proves the property the feature exists for: the dma-buf a device would DMA
  * into and the topic memory a subscriber reads are the SAME pages, with no copy

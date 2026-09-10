@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// TRANSIENT_LOCAL publisher for kernel item 4 (copy-on-write retention).
+// TRANSIENT_LOCAL publisher for the kernel's retention path (a pin, not a copy).
 //
 // Publishes a fixed number of 3 MB PointCloud2 messages and then stops, so the
 // retained set is stable by the time the late joiner starts. The payload

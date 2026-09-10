@@ -1,7 +1,10 @@
 # ROSE kernel module build
 #
 #   make            # build rose_core.ko (and rose_dmatest.ko) against the running kernel
+#   make POISON=1   # same, with freed payload pages filled with a poison byte
 #   make dmatest    # the above plus the userspace driver for the IOMMU probe
+#   make tests      # test_dmabuf, test_multirel, test_owner (run with sudo)
+#   make bench      # bench_dmabuf, bench_v4l2
 #   make clean
 #
 # The header rose_ioctl.h lives in this directory and is the single source of
@@ -30,8 +33,17 @@ dmatest: all rose_dmatest_tool
 rose_dmatest_tool: rose_dmatest_tool.c rose_dmatest.h rose_ioctl.h
 	$(CC) -O2 -Wall -Wextra -I. $< -o $@
 
+TESTS = test_dmabuf test_multirel test_owner
+BENCH = bench_dmabuf bench_v4l2
+
+tests: $(TESTS)
+bench: $(BENCH)
+
+$(TESTS) $(BENCH): %: %.c rose_ioctl.h
+	$(CC) -O2 -Wall -I. $< -o $@
+
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f rose_dmatest_tool
+	rm -f rose_dmatest_tool $(TESTS) $(BENCH)
 
-.PHONY: all dmatest clean
+.PHONY: all dmatest tests bench clean

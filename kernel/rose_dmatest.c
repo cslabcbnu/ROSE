@@ -2,47 +2,47 @@
 /*
  * rose_dmatest.c — does a REAL device behind an IOMMU accept ROSE's arena pages?
  *
- * This is the experiment the dma-buf story has been missing, and until it runs, the
- * central claim is untested rather than wrong.
+ * The claim under test: ROSE owns the arena, so a slot can be handed to a device as a
+ * dma-buf and the device writes into topic memory directly -- no copy anywhere between
+ * the sensor and the subscriber. The arena is demand-paged one page at a time, so the
+ * physical scatter list of a slot is one entry per page.
  *
- * The claim: ROSE owns the arena, so a slot can be handed to a device as a dma-buf and
- * the device writes into topic memory directly -- no copy anywhere between the sensor and
- * the subscriber. Every measurement so far was taken against `vivid`, and vivid cannot
- * support the claim:
+ * The V4L2 test driver (vivid) cannot answer that question. Platform devices have no
+ * IOMMU group, so vivid's DMA goes through swiotlb, whose single-mapping limit is
+ * 256 KB; and vb2's dma-contig backend wants ONE physically contiguous chunk covering
+ * the whole buffer, which the buddy allocator cannot supply for frame-sized slots. With
+ * allocators=0 vivid reaches the buffer through a CPU mapping instead, exercising
+ * neither the scatter-gather layout nor a device mapping.
  *
- *   - vivid is a PLATFORM device with no iommu_group (verified: /sys/devices/platform/
- *     vivid.0/iommu_group does not exist). Its DMA goes through swiotlb, whose single
- *     mapping limit is 256 KB, which is why a 2 MB segment was rejected outright.
- *   - vb2's dma-contig backend wants ONE contiguous chunk covering the whole buffer --
- *     order-10 for a 4 MB frame, order-12 for 15.8 MB, both beyond the buddy allocator.
- *   - with allocators=0 it reaches the buffer through a CPU mapping instead, exercising
- *     neither scatter-gather layout nor device mapping. That is the configuration every
- *     published number was taken in.
+ * The import direction is covered separately: test_dmabuf.c imports a udmabuf into a
+ * slot, and rose_import_dmabuf() attaches to ROSE's own bus-less device, which maps
+ * through dma-direct with no segment limit and so cannot fail on layout. This module is
+ * the missing half: it attaches a dma-buf to a real PCIe device's struct device -- one
+ * with an IOMMU domain -- and maps it.
  *
- * And the import direction was never tested against anything at all: rose_import_dmabuf()
- * attaches to g_device, which device_create() makes with no bus, hence no iommu_group and
- * no dma_ops. Mapping falls through to dma-direct with no segment limit and no boundary
- * mask, so an import cannot fail. A test that cannot fail measures nothing.
+ * Behind an IOMMU, dma_map_sgtable() allocates ONE IOVA range and programs the page
+ * table so scattered physical pages appear to the device as one contiguous span. If
+ * that holds, the contiguity wall is vivid's, not ROSE's, and page-at-a-time backing is
+ * fine for real hardware.
  *
- * What a real device does instead: behind an IOMMU, dma_map_sgtable() allocates ONE IOVA
- * range and programs the page table so scattered physical pages appear to the device as
- * one contiguous span. If that holds, vivid's two walls are vivid's, not ROSE's, and the
- * arena's demand-paged one-page-at-a-time allocation is fine for real hardware.
- *
- * So: attach a dma-buf to a real PCIe device's struct device, map it, and look at what
- * comes back. Reports the number of mapped segments against the number of pages, whether
- * the DMA addresses form a single contiguous range, and the longest run -- the same
- * quantity vb2_dc rejected on.
+ * The probe reports the number of mapped segments against the number of pages, whether
+ * the DMA addresses form a single contiguous range, and the longest run -- the quantity
+ * vb2_dc rejects on.
  *
  * The device is BORROWED, not driven. Attaching and mapping a dma-buf touches the IOMMU
  * domain and the device's DMA mask; it issues no MMIO, no reset, and no traffic, so a
  * device whose driver is loaded and idle is unaffected. Point it at an idle function
  * anyway (`ip link` down), and never at the one carrying your session.
  *
- * Usage:
+ * Usage (see rose_dmatest_tool.c for the option list):
  *   insmod rose_dmatest.ko
- *   rose_dmatest_tool --bdf 0000:01:00.0 --size-mb 4          (ROSE slot)
- *   rose_dmatest_tool --bdf 0000:01:00.0 --size-mb 4 --udmabuf (control: contiguous-ish)
+ *   rose_dmatest_tool --bdf 0000:01:00.0 --size-mb 4                (probe a ROSE slot)
+ *   rose_dmatest_tool --bdf 0000:01:00.0 --size-mb 4 --src udmabuf  (control exporter)
+ *   rose_dmatest_tool --xfer [--src rose|udmabuf|heap]              (DMA engine writes
+ *                                                                    into the slot)
+ *   rose_dmatest_tool --sync                                         (DMA_BUF_IOCTL_SYNC)
+ *   rose_dmatest_tool --import --src udmabuf|heap                    (ROSE_IMPORT_DMABUF;
+ *                                                                    needs only rose_core)
  */
 #define pr_fmt(fmt) "rose_dmatest: " fmt
 
@@ -89,7 +89,7 @@ static int do_probe(struct rose_dmatest_req *r)
 	struct sg_table *sgt = NULL;
 	struct scatterlist *sg;
 	struct iommu_domain *idom;
-	dma_addr_t run_start = 0, expect = 0;
+	dma_addr_t expect = 0;
 	u64 longest = 0, cur = 0, total = 0, maxseg = 0;
 	unsigned int i, nents = 0;
 	int ret = 0;
@@ -154,7 +154,6 @@ static int do_probe(struct rose_dmatest_req *r)
 		if (nents == 1 || a != expect) {
 			if (cur > longest)
 				longest = cur;
-			run_start = a;
 			cur = len;
 		} else {
 			cur += len;
@@ -165,7 +164,6 @@ static int do_probe(struct rose_dmatest_req *r)
 	}
 	if (cur > longest)
 		longest = cur;
-	(void)run_start;
 
 	/* Exercise the exporter's cache-maintenance callbacks WHILE a real device
 	 * attachment is mapped, which is the only state in which they do anything: they

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Late-joining TRANSIENT_LOCAL subscriber for kernel item 4.
+// Late-joining TRANSIENT_LOCAL subscriber for the kernel's retention path.
 //
 // Started only after tl_talker has finished publishing, so every message it
 // receives is by definition retained history: with VOLATILE durability it would

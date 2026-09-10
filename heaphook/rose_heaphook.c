@@ -11,9 +11,11 @@
  * One hooked malloc is one kernel slot, so a freed pointer maps back to exactly
  * one slot. Every large malloc/free is therefore a syscall.
  *
- * The arena is usable only once this process has created a node (the rmw layer
- * opens /dev/rose and issues ROSE_CREATE_NODE). Until then, and for any
- * allocation the kernel refuses, the hook falls back to libc.
+ * Routing is off until two things hold: the process has created a node (the rmw
+ * layer opens /dev/rose, issues ROSE_CREATE_NODE and calls
+ * rose_heaphook_attach()), and it holds at least one ROSE-native publisher
+ * (rose_heaphook_publish_enable() raises arena_enabled). Until both hold, and
+ * for any allocation the kernel refuses, the hook falls back to libc.
  *
  * A carve window (see rose_heaphook_carve_begin) overrides all of this: while
  * one is active, allocations of any size are served from inside a loaned slot.
@@ -44,16 +46,18 @@ static void *(*real_realloc)(void *, size_t) = NULL;
 static __thread int in_hook __attribute__((tls_model("initial-exec"))) = 0;
 
 /* Allocations of this size or more go to the arena; smaller ones go to libc.
- * Equality lands in the arena on purpose - it used to fall back to libc, and
- * publish then copied the payload inline, which showed up as a dip at exactly
- * 64 KB (282 us against 183 us at 256 KB). Overridable via ROSE_SIZE_THRESHOLD
- * (bytes), since where the arena starts paying off depends on the workload. */
+ * Equality lands in the arena on purpose: a payload exactly at the threshold
+ * that fell through to libc would be copied inline by publish. Overridable via
+ * ROSE_SIZE_THRESHOLD (bytes), since where the arena starts paying off depends
+ * on the workload. */
 static size_t size_threshold = ROSE_P2_SIZE_THRESHOLD;
 static int threshold_read;
 
 /* ROSE device fd and this process's node id. Set up by rose_heaphook_attach(),
- * which the rmw layer calls right after ROSE_CREATE_NODE. Until attached,
- * arena_enabled == 0 and everything falls through to libc.
+ * which the rmw layer calls right after ROSE_CREATE_NODE. Attaching alone does
+ * not route anything: arena_enabled is raised by rose_heaphook_publish_enable()
+ * once a native publisher exists in this process, and only if attached. Until
+ * then everything falls through to libc.
  *
  * rose_node_id is the node NEW allocations are drawn from — the most recently
  * created one. It is deliberately NOT used to classify existing pointers: a
@@ -291,10 +295,10 @@ void rose_heaphook_publish_disable(void)
  * borrow, since fill follows borrow), while free() must recognise a pointer from
  * ANY live loan. Hence a registry with one entry marked active. */
 
-/* (cameras) x (driver buffers per camera). Workload 4c runs 16 x 4. Fixed size
- * and never allocated, because this code runs inside malloc; about 1.5 KB per
- * thread, paid only by threads that borrow. Registering past the end would leave
- * a loan with no window and send its resize outside the slot. */
+/* (cameras) x (driver buffers per camera), e.g. 16 cameras x 4 driver buffers.
+ * Fixed size and never allocated, because this code runs inside malloc; about
+ * 1.5 KB per thread, paid only by threads that borrow. Registering past the end
+ * would leave a loan with no window and send its resize outside the slot. */
 #define CARVE_MAX 64
 
 struct carve_region {

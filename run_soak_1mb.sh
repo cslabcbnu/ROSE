@@ -1,25 +1,28 @@
 #!/usr/bin/env bash
-# ROSE soak test: 1MB payloads past the old seq~254 arena limit.
+# ROSE soak test: 1MB payloads for more messages than one arena holds, so the
+# page allocator wraps and reuses freed pages while the listener verifies bytes.
 # Talker is not assumed to terminate: both nodes run in background and the
 # script watches dmesg pin count until TARGET_MSGS is reached, then stops them.
-# Pass: zero "arena OOM", zero integrity failures, OKs well past seq 254.
+# Pass: zero "arena OOM", zero integrity failures, OKs well past one arena lap.
 set -euo pipefail
 
-### ── adjust these ──────────────────────────────────────────────
-WS=/root/rose_ws
-KMOD=/root/hayong/ROSE/kernel/rose_core.ko
-HEAPHOOK=""                            # empty = auto-find below
-TARGET_MSGS=600                        # >= 2 laps of the ~254-msg arena budget
+### ── adjust these (or set ROSE_WS / ROSE_ROOT / ROSE_KDIR / ROSE_HEAPHOOK) ──
+WS=${ROSE_WS:-/root/rose_ws}
+ROOT=${ROSE_ROOT:-$(cd "$(dirname "$0")" && pwd)}
+KDIR=${ROSE_KDIR:-$ROOT/kernel}
+KMOD=$KDIR/rose_core.ko
+HEAPHOOK=${ROSE_HEAPHOOK:-}            # empty = auto-find below
+TARGET_MSGS=600                        # must exceed one arena lap; checked against arena_mb below
 PINS_PER_MSG=1                         # pin log lines per publish (1MB blob = 1 ARENA_REF)
 TIMEOUT_S=400
 TALKER_CMD="ros2 run rose_test blob_talker"
 LISTENER_CMD="ros2 run rose_test blob_listener"
 OK_PAT='\[OK\]'
-FAIL_PAT='FAIL|MISMATCH|corrupt'
+FAIL_PAT='FAIL|MISMATCH|CORRUPT'       # matched case-insensitively; keep identical in run_stress_poison.sh
 ### ──────────────────────────────────────────────────────────────
 
 if [ -z "$HEAPHOOK" ]; then
-    HEAPHOOK=$(find "$WS/install" /root/hayong/ROSE -name 'librose_heaphook.so' 2>/dev/null | head -1)
+    HEAPHOOK=$(find "$WS/install" "$ROOT" -name 'librose_heaphook.so' 2>/dev/null | head -1)
 fi
 [ -f "${HEAPHOOK:-}" ] || { echo "ERROR: librose_heaphook.so not found"; exit 1; }
 echo "heaphook: $HEAPHOOK"
@@ -33,9 +36,16 @@ pkill -f blob_listener 2>/dev/null || true
 sleep 1
 sudo rmmod rose_core 2>/dev/null || true
 sudo insmod "$KMOD"
-# ABI guard: refuse to run if the loaded module predates the .ko on disk
-LOADED=$(sudo dmesg | grep "ROSE: loaded" | tail -1)
-[ -n "$LOADED" ] || { echo "ERROR: rose_core not freshly loaded (old module still in?)"; exit 1; }
+# ABI guard: the module now loaded must be the .ko on disk (rmmod above fails
+# silently while a process still holds /dev/rose, leaving an older build in).
+WANT=$(modinfo -F srcversion "$KMOD")
+HAVE=$(cat /sys/module/rose_core/srcversion)
+[ "$WANT" = "$HAVE" ] || { echo "ERROR: loaded rose_core srcversion $HAVE != $KMOD ($WANT); old module still in?"; exit 1; }
+# One arena lap is arena_mb payloads of 1 MB (fewer while quarantine_mb holds
+# freed pages back); the soak only means something past that.
+ARENA_MB=$(cat /sys/module/rose_core/parameters/arena_mb)
+echo "arena_mb=$ARENA_MB -> about $ARENA_MB msgs per lap; TARGET_MSGS=$TARGET_MSGS"
+[ "$TARGET_MSGS" -gt "$ARENA_MB" ] || echo "WARNING: TARGET_MSGS does not reach one arena lap"
 sudo sh -c 'echo "module rose_core +p" > /sys/kernel/debug/dynamic_debug/control'
 sudo dmesg -C
 
@@ -81,7 +91,7 @@ sudo dmesg > "$OUT/dmesg.log"
 ### ── report ──
 OOM=$(grep -c "arena OOM" "$OUT/dmesg.log" || true)
 OKS=$(grep -cE "$OK_PAT" "$OUT/listener.log" || true)
-FAILS=$(grep -cE "$FAIL_PAT" "$OUT/listener.log" || true)
+FAILS=$(grep -ciE "$FAIL_PAT" "$OUT/listener.log" || true)
 PINS=$(grep -c "ROSE: pin" "$OUT/dmesg.log" || true)
 
 echo "── soak result ($OUT) ──"

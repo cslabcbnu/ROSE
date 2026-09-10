@@ -112,18 +112,15 @@ int main(void)
 	free(q);
 	printf("free(q)         -> requested reclaim\n");
 
-	/* allocate again -> should reuse freed space (bump won't, but slots free) */
+	/* allocate again -> the page-bitmap allocator should reuse the freed range */
 	void *r = malloc(big);
 	printf("malloc(1MB) #3  -> %p  [%s]\n", r,
 	       in_band(r, ni.node_id) ? "ARENA (ok)" : "libc?!");
 	free(r);
 
-	/* realloc on an arena pointer must preserve the bytes.
-	 *
-	 * This used to allocate a new slot, free the old one, and copy NOTHING —
-	 * a silent loss of the caller's data, on the reasoning that arena buffers
-	 * are never realloc'd in practice. The kernel knows the old size
-	 * (ROSE_SLOT_INFO), so there is no reason to guess. */
+	/* realloc on an arena pointer must preserve the bytes: the hook asks the
+	 * kernel for the old slot's size (ROSE_SLOT_INFO) and copies min(old, new)
+	 * into the new slot before freeing the old one. */
 	printf("\n-- realloc on arena memory --\n");
 	{
 		const size_t n0 = 256 * 1024, n1 = 512 * 1024;
