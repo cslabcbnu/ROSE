@@ -133,9 +133,13 @@ rmw_create_publisher(
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
 
-  // gid: topic_id in the low bytes is enough to be locally unique for now.
+  // gid = (topic_id, node_id). Take rebuilds the same pair from the slot's
+  // source node, so message_info.publisher_gid names the publishing node
+  // without a gid travelling through the kernel. Two publishers on one topic
+  // in the same node share it.
   memset(&info->gid, 0, sizeof(info->gid));
   memcpy(info->gid.data, &ti.topic_id, sizeof(int));
+  memcpy(info->gid.data + sizeof(int), &info->node_id, sizeof(int));
 
   auto pub = rmw_publisher_allocate();
   if (!pub) {

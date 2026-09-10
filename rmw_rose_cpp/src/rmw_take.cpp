@@ -181,7 +181,9 @@ rmw_ret_t take_impl(
   if (message_info) {
     memset(message_info, 0, sizeof(*message_info));
     message_info->publisher_gid.implementation_identifier = rose_identifier;
+    // (topic_id, source node id): the pair rmw_create_publisher put in its gid.
     memcpy(message_info->publisher_gid.data, &info->topic.topic_id, sizeof(int));
+    memcpy(message_info->publisher_gid.data + sizeof(int), &tm.src_node_id, sizeof(uint32_t));
   }
 
   *taken = true;
@@ -312,7 +314,9 @@ rmw_ret_t take_loaned_impl(
   if (message_info) {
     memset(message_info, 0, sizeof(*message_info));
     message_info->publisher_gid.implementation_identifier = rose_identifier;
+    // (topic_id, source node id): the pair rmw_create_publisher put in its gid.
     memcpy(message_info->publisher_gid.data, &info->topic.topic_id, sizeof(int));
+    memcpy(message_info->publisher_gid.data + sizeof(int), &tm.src_node_id, sizeof(uint32_t));
   }
 
   *loaned_message = result;
