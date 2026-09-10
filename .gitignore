@@ -24,3 +24,6 @@ kernel/rose_dmatest_tool
 # source snapshots — git history is the archive
 *.tgz
 *.zip
+kernel/test_owner
+kernel/test_multirel
+kernel/bench_v4l2
