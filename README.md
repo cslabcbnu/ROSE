@@ -34,6 +34,7 @@ kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Make
                  test_dmabuf.c — dma-buf export/import check (udmabuf as the foreign side)
                  test_multirel.c — publisher/topic relationships beyond 1:1
                  test_owner.c — fd-ownership refusals (destroy/unsubscribe/return by a foreign fd)
+                 test_query.c — ROSE_QUERY: ABI signature and geometry against the header
                  bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
                  bench_v4l2.c — the same against a V4L2 capture device
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
@@ -51,7 +52,12 @@ test/            rose_msgs (resizable blob message), rose_tl_test (durability)
 
 `rose_ioctl.h` has ONE source of truth in `kernel/`; the rmw package and the heap
 hook include that same file, so the three can never disagree on the ioctl contract
-or the address-band layout.
+or the address-band layout. A module and an rmw built from different copies are
+caught at startup: `ROSE_QUERY` returns the kernel's ABI signature (a hash of
+every ioctl command value and the band constants, computed from the header) and
+the rmw refuses to initialise unless it matches its own. The same call reports
+the module's geometry (arena size, import window, limits) and the features its
+parameters left enabled, so the rmw does not hard-code them.
 
 **`kernel/`** owns the memory. Each node gets a 4 GB virtual band at a fixed
 address (`ROSE_SYSTEM_BASE + id * ROSE_NODE_STRIDE`); a page-bitmap allocator
@@ -95,7 +101,7 @@ when you run that probe. Other kernel-side targets:
 
 | target | builds |
 |---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner` (ioctl-level checks, run with `sudo`) |
+| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query` (ioctl-level checks, run with `sudo`) |
 | `make bench` | `bench_dmabuf`, `bench_v4l2` |
 | `make dmatest` | the modules plus `rose_dmatest_tool` |
 | `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
@@ -220,6 +226,10 @@ sudo ./test_multirel
 # A second fd must not be able to destroy another fd's node, unsubscribe its
 # subscription, or return a slot on a topic it does not subscribe to.
 sudo ./test_owner
+
+# The loaded module's ABI signature and geometry agree with this header and
+# with its module parameters.
+sudo ./test_query
 ```
 
 `run_soak_1mb.sh` and `run_stress_poison.sh` exercise sustained publishing under

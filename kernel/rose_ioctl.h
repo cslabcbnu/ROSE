@@ -19,9 +19,10 @@
  * subscriber of the slot's topic. Read-only calls (TOPIC_COUNTS, MAP_NODE) and
  * the shared topic label (CREATE_TOPIC, SUBSCRIBE) are open to any fd.
  *
- * Two generations live here. Ioctls 1-5 (node, topic, subscribe) are live;
- * 6-12 are the legacy topic-arena calls, unimplemented and kept only to reserve
- * their numbers; 20+ is the node-arena data plane.
+ * Numbering: 1-5 node, topic and subscription labels; 6 QUERY (ABI and
+ * geometry); 7-10 free; 11-12 legacy graph queries, unimplemented; 20+ the
+ * node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
+ * file let the rmw detect a header mismatch at startup.
  */
 #ifndef ROSE_IOCTL_H
 #define ROSE_IOCTL_H
@@ -80,14 +81,6 @@ struct rose_qos {
 	__u32 durability;   /* enum rose_qos_durability */
 };
 
-/* Legacy, referenced by nothing; kept alongside the reserved legacy ioctls
- * 6-12 below. */
-enum rose_slot_state {
-	ROSE_SLOT_FREE     = 0,
-	ROSE_SLOT_BORROWED = 1,
-	ROSE_SLOT_READY    = 2,
-};
-
 /* ─────────────────────────────────────────────────────────────
  * Node
  * ───────────────────────────────────────────────────────────── */
@@ -136,33 +129,42 @@ struct rose_topic_info {
 };
 
 /* ─────────────────────────────────────────────────────────────
- * Legacy topic-arena data plane (ioctls 6-10). Unimplemented: rose_ioctl()
- * dispatches none of them and nothing calls them (-ENOTTY). Kept, with these
- * structs, only so the numbers are not reused.
+ * QUERY: what the loaded module was built and loaded with.
+ *
+ * abi_signature is rose_abi_signature() (end of this file) computed by the
+ * module from its copy of this header; the rmw compares it with its own at
+ * startup and refuses to run on a mismatch. features folds in the module
+ * parameters that switch behaviour off (pfn_map=N, retain_mb=0, ...) and the
+ * build options (POISON). The geometry fields replace constants the rmw would
+ * otherwise hard-code.
  * ───────────────────────────────────────────────────────────── */
-struct rose_publish_msg {
-	int   topic_id;
-	__u32 slot_idx;
-	__u32 seq;
-	__u64 seg_off;
-	__u64 seg_size;
-	__u64 msg_off;
-	__u64 msg_size;
-};
+#define ROSE_ABI_VERSION        1   /* bump for a semantic change that leaves
+                                     * sizes and ioctl numbers alone */
 
-struct rose_take_msg {
-	int   topic_id;
-	int   sub_id;
-	__u32 slot_idx;
-	__u32 seq;
-	__u64 msg_off;
-	__u64 msg_size;
-};
+#define ROSE_FEAT_DMABUF_EXPORT (1u << 0)  /* ROSE_EXPORT_DMABUF works (pfn_map=Y) */
+#define ROSE_FEAT_DMABUF_IMPORT (1u << 1)  /* ROSE_IMPORT_DMABUF works */
+#define ROSE_FEAT_RETAIN        (1u << 2)  /* TRANSIENT_LOCAL retention enforced */
+#define ROSE_FEAT_PFN_MAP       (1u << 3)  /* pfn-mapped arena with write-notify */
+#define ROSE_FEAT_QUARANTINE    (1u << 4)  /* freed payload held before reuse */
+#define ROSE_FEAT_STALE_DETECT  (1u << 5)  /* generation-encoded addresses */
+#define ROSE_FEAT_NEXTFIT       (1u << 6)  /* next-fit slot allocation */
+#define ROSE_FEAT_POISON        (1u << 7)  /* freed pages filled with 0x5A */
 
-struct rose_arena_expand {
-	int   topic_id;
-	__u64 need_off;
-	__u64 committed_off;
+struct rose_query {
+	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */
+	__u32 abi_version;      /* out: ROSE_ABI_VERSION */
+	__u32 features;         /* out: ROSE_FEAT_* in effect */
+	__u32 max_nodes;        /* out */
+	__u32 max_topics;       /* out */
+	__u32 max_ring_depth;   /* out */
+	__u32 page_size;        /* out */
+	__u32 max_imports;      /* out: dma-buf imports per node */
+	__u64 arena_bytes;      /* out: payload area per node (arena_mb) */
+	__u64 import_off;       /* out: band-relative offset of the import window */
+	__u64 import_size;      /* out */
+	__u64 quarantine_bytes; /* out */
+	__u64 retain_bytes;     /* out: per TRANSIENT_LOCAL topic */
+	__u64 reserved[3];      /* out: zero */
 };
 
 /* ─────────────────────────────────────────────────────────────
@@ -211,13 +213,8 @@ struct rose_graph_topics {
 #define ROSE_SUBSCRIBE       _IOWR(ROSE_MAGIC, 4,  struct rose_topic_info)  /* subscriber */
 #define ROSE_UNSUBSCRIBE     _IOW (ROSE_MAGIC, 5,  struct rose_topic_info)
 
-#define ROSE_ALLOC_SLOT      _IOWR(ROSE_MAGIC, 6,  struct rose_publish_msg)
-#define ROSE_COMMIT_SLOT     _IOW (ROSE_MAGIC, 7,  struct rose_publish_msg)
-
-#define ROSE_TAKE            _IOWR(ROSE_MAGIC, 8,  struct rose_take_msg)
-#define ROSE_RETURN_SLOT     _IOW (ROSE_MAGIC, 9,  struct rose_take_msg)
-
-#define ROSE_ARENA_EXPAND    _IOWR(ROSE_MAGIC, 10, struct rose_arena_expand)
+#define ROSE_QUERY           _IOR (ROSE_MAGIC, 6,  struct rose_query)
+/* 7-10 free (formerly the legacy topic-arena data plane) */
 
 #define ROSE_GET_NODES       _IOW (ROSE_MAGIC, 11, uintptr_t)
 #define ROSE_GET_TOPICS      _IOW (ROSE_MAGIC, 12, uintptr_t)
@@ -468,5 +465,57 @@ struct rose_p2_slot_info {
 
 #define ROSE_EXPORT_DMABUF   _IOWR(ROSE_MAGIC, 27, struct rose_p2_dmabuf)
 #define ROSE_IMPORT_DMABUF   _IOWR(ROSE_MAGIC, 28, struct rose_p2_dmabuf)
+
+/* ─────────────────────────────────────────────────────────────
+ * ABI signature: FNV-1a over every live ioctl command value (each encodes its
+ * argument size), the address-band constants, and ROSE_ABI_VERSION. Kernel and
+ * rmw each compute it from their own copy of this header; ROSE_QUERY carries
+ * the kernel's, and a difference means the two were built from different
+ * headers. Any struct-size or numbering change shows up here without anyone
+ * having to remember a version bump.
+ * ───────────────────────────────────────────────────────────── */
+static inline __u32 rose_abi_mix(__u32 h, __u64 v)
+{
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		h ^= (__u32)(v & 0xff);
+		h *= 16777619u;
+		v >>= 8;
+	}
+	return h;
+}
+
+static inline __u32 rose_abi_signature(void)
+{
+	__u32 h = 2166136261u;
+
+	h = rose_abi_mix(h, ROSE_ABI_VERSION);
+	h = rose_abi_mix(h, ROSE_SYSTEM_BASE);
+	h = rose_abi_mix(h, ROSE_NODE_STRIDE);
+	h = rose_abi_mix(h, ROSE_MAX_NODES);
+	h = rose_abi_mix(h, ROSE_MAX_SUBS);
+	h = rose_abi_mix(h, ROSE_MAX_RING_DEPTH);
+	h = rose_abi_mix(h, ROSE_P2_META_SIZE);
+	h = rose_abi_mix(h, ROSE_P2_SIZE_THRESHOLD);
+	h = rose_abi_mix(h, ROSE_P2_MAX_REFS);
+	h = rose_abi_mix(h, ROSE_CREATE_NODE);
+	h = rose_abi_mix(h, ROSE_DESTROY_NODE);
+	h = rose_abi_mix(h, ROSE_CREATE_TOPIC);
+	h = rose_abi_mix(h, ROSE_SUBSCRIBE);
+	h = rose_abi_mix(h, ROSE_UNSUBSCRIBE);
+	h = rose_abi_mix(h, ROSE_QUERY);
+	h = rose_abi_mix(h, ROSE_ALLOC_SLOT_P2);
+	h = rose_abi_mix(h, ROSE_FREE_SLOT);
+	h = rose_abi_mix(h, ROSE_PUBLISH_P2);
+	h = rose_abi_mix(h, ROSE_TAKE_P2);
+	h = rose_abi_mix(h, ROSE_RETURN_SLOT_P2);
+	h = rose_abi_mix(h, ROSE_MAP_NODE);
+	h = rose_abi_mix(h, ROSE_TOPIC_COUNTS);
+	h = rose_abi_mix(h, ROSE_EXPORT_DMABUF);
+	h = rose_abi_mix(h, ROSE_IMPORT_DMABUF);
+	h = rose_abi_mix(h, ROSE_SLOT_INFO);
+	return h;
+}
 
 #endif /* ROSE_IOCTL_H */
