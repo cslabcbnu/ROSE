@@ -2820,6 +2820,50 @@ static int rose_slot_info(struct file *f, struct rose_p2_slot_info __user *uarg)
 
 /* TOPIC_COUNTS: cheap per-topic endpoint counts. Called from the publish path
  * (rclcpp asks every publish), so it touches one topic and copies 16 bytes. */
+/* QUERY: what this module was built and loaded with. abi_signature lets the
+ * rmw refuse to start on a header mismatch; the rest replaces constants the
+ * rmw would otherwise have to hard-code (arena size, import window). Feature
+ * bits fold in the module parameters that switch behaviour off. */
+static int rose_query(struct rose_query __user *uarg)
+{
+	struct rose_query q;
+
+	memset(&q, 0, sizeof(q));
+	q.abi_signature  = rose_abi_signature();
+	q.abi_version    = ROSE_ABI_VERSION;
+	q.features       = ROSE_FEAT_DMABUF_IMPORT;
+	if (pfn_map) {
+		/* The page-backed A/B mode can neither export dma-bufs nor detect
+		 * an in-place rewrite of a retained message. */
+		q.features |= ROSE_FEAT_DMABUF_EXPORT | ROSE_FEAT_PFN_MAP;
+		if (retain_mb)
+			q.features |= ROSE_FEAT_RETAIN;
+	}
+	if (quarantine_mb)
+		q.features |= ROSE_FEAT_QUARANTINE;
+	if (stale_detect)
+		q.features |= ROSE_FEAT_STALE_DETECT;
+	if (alloc_nextfit)
+		q.features |= ROSE_FEAT_NEXTFIT;
+#ifdef ROSE_DEBUG_POISON
+	q.features |= ROSE_FEAT_POISON;
+#endif
+	q.max_nodes        = MAX_NODES;
+	q.max_topics       = MAX_TOPICS;
+	q.max_ring_depth   = ROSE_MAX_RING_DEPTH;
+	q.page_size        = PAGE_SIZE;
+	q.max_imports      = ROSE_MAX_IMPORTS;
+	q.arena_bytes      = ROSE_ARENA_SIZE;
+	q.import_off       = ROSE_DMA_IMPORT_OFF;
+	q.import_size      = ROSE_DMA_IMPORT_SIZE;
+	q.quarantine_bytes = (u64)quarantine_mb << 20;
+	q.retain_bytes     = (u64)retain_mb << 20;
+
+	if (copy_to_user(uarg, &q, sizeof(q)))
+		return -EFAULT;
+	return 0;
+}
+
 static int rose_topic_counts(struct file *f, struct rose_topic_counts __user *uarg)
 {
 	struct rose_topic_counts c;
@@ -3202,6 +3246,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_ALLOC_SLOT_P2:  return rose_alloc_slot(f, uarg);
 	case ROSE_FREE_SLOT:      return rose_free_slot(f, uarg);
 	case ROSE_TOPIC_COUNTS:   return rose_topic_counts(f, uarg);
+	case ROSE_QUERY:          return rose_query(uarg);
 	case ROSE_PUBLISH_P2:     return rose_publish(f, uarg);
 	case ROSE_TAKE_P2:        return rose_take(f, uarg);
 	case ROSE_RETURN_SLOT_P2: return rose_return_slot(f, uarg);

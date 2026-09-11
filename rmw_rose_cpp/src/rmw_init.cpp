@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -99,10 +101,35 @@ rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
     return RMW_RET_BAD_ALLOC;
   }
 
-    impl->rose_fd = open("/dev/rose", O_RDWR | O_CLOEXEC);
+  impl->rose_fd = open("/dev/rose", O_RDWR | O_CLOEXEC);
   if (impl->rose_fd < 0) {
     delete impl;
     RMW_SET_ERROR_MSG("failed to open /dev/rose - is rose_core.ko loaded?");
+    return RMW_RET_ERROR;
+  }
+
+  // ABI check. Both sides compute rose_abi_signature() from their copy of
+  // rose_ioctl.h, so a header mismatch fails here with a message instead of as
+  // EFAULT or ENOTTY on some later ioctl. The rest of the answer replaces
+  // constants the rmw would otherwise hard-code.
+  memset(&impl->kernel, 0, sizeof(impl->kernel));
+  if (ioctl(impl->rose_fd, ROSE_QUERY, &impl->kernel) < 0) {
+    const int e = errno;
+    close(impl->rose_fd);
+    delete impl;
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "ROSE_QUERY failed (%s): the loaded rose_core is older than this rmw",
+      strerror(e));
+    return RMW_RET_ERROR;
+  }
+  if (impl->kernel.abi_signature != rose_abi_signature()) {
+    const uint32_t have = impl->kernel.abi_signature;
+    close(impl->rose_fd);
+    delete impl;
+    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      "rose_core ABI signature %08x does not match this rmw's %08x: "
+      "rebuild both from the same rose_ioctl.h",
+      have, rose_abi_signature());
     return RMW_RET_ERROR;
   }
 

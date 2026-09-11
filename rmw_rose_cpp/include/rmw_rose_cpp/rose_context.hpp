@@ -9,6 +9,8 @@
 #include "rmw/init.h"
 #include "rmw/init_options.h"
 
+#include "rmw_rose_cpp/rose_ioctl.h"
+
 // A foreign node arena this process has mapped (subscriber-side lazy mapping).
 // Arenas live at fixed per-node vaddr bands, identical in every process, so
 // recording base/size is enough to answer "is this vaddr readable here".
@@ -23,6 +25,7 @@ struct RoseMappedNode {
 // the context is what ties process death to kernel-side cleanup.
 struct RoseContextImpl {
   int rose_fd = -1;            // open("/dev/rose")
+  struct rose_query kernel{};  // what the loaded module reports (ROSE_QUERY)
 
   // Node arenas mapped into this process, keyed by node id. Process-wide (not
   // per-subscription): a node band can only be mapped once per address space,
