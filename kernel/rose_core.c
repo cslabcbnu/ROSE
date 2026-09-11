@@ -196,7 +196,7 @@ struct rose_node {
 	struct rose_slot *slots;
 	u32    slot_cap;
 
-	u16   *lut;             /* page->slot, inside meta_base at ROSE_P2_LUT_OFF */
+	u32   *lut;             /* page->slot, inside meta_base at ROSE_P2_LUT_OFF */
 	u32    lut_pages;
 
 	/* Virtual-address generations. Physical pages are recycled but the address
@@ -436,6 +436,15 @@ module_param(retain_evicted_total, uint, 0444);
 MODULE_PARM_DESC(retain_evicted_total,
 	"retained messages released to stay within retain_mb");
 
+/* Best-effort loss, counted. A subscriber that lags more than the ring depth
+ * behind the head never sees the entries the ring overwrote; each such entry,
+ * per lagging subscriber, is one message it will not receive. This is what
+ * "RELIABLE is delivered best-effort" costs, made visible. */
+static unsigned int lapped_total;
+module_param(lapped_total, uint, 0444);
+MODULE_PARM_DESC(lapped_total,
+	"messages a lagging subscriber missed because the topic ring wrapped");
+
 /* Retention applies to a topic whose publisher declared TRANSIENT_LOCAL. */
 static bool rose_topic_retains(const struct rose_topic *t)
 {
@@ -571,10 +580,11 @@ static int rose_init_node_arena(struct rose_node *n)
 
 	n->shm_size = ROSE_ARENA_SIZE;
 
-	/* LUT: one u16 per payload page. Size for the whole region (slight
-	 * over-estimate) to keep offset math simple. */
+	/* LUT: one u32 per payload page (a u16 capped the arena at 256 MB, since
+	 * a 257 MB arena has more pages than 16 bits of slot id). Sized for the
+	 * whole region (slight over-estimate) to keep offset math simple. */
 	max_pages = n->shm_size >> PAGE_SHIFT;
-	lut_bytes = ALIGN(max_pages * sizeof(u16), PAGE_SIZE);
+	lut_bytes = ALIGN(max_pages * sizeof(u32), PAGE_SIZE);
 	payload_start = ALIGN(ROSE_P2_LUT_OFF + lut_bytes, PAGE_SIZE);
 	if (payload_start >= n->shm_size)
 		return -ENOMEM;
@@ -589,7 +599,7 @@ static int rose_init_node_arena(struct rose_node *n)
 	n->payload_off  = payload_start;
 	n->payload_size = n->shm_size - payload_start;
 
-	n->lut       = (u16 *)((u8 *)n->meta_base + ROSE_P2_LUT_OFF);
+	n->lut       = (u32 *)((u8 *)n->meta_base + ROSE_P2_LUT_OFF);
 	n->lut_pages = n->payload_size >> PAGE_SHIFT;
 	for (i = 0; i < n->lut_pages; i++)
 		n->lut[i] = ROSE_P2_SLOT_NONE;
@@ -1253,7 +1263,7 @@ static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s);
 
 /* Stamp the page->slot LUT for [payload_off, payload_off+size) with slot_id. */
 static void rose_lut_stamp(struct rose_node *n, u64 payload_off, u64 size,
-			   u16 slot_id)
+			   u32 slot_id)
 {
 	u64 first;
 
@@ -1666,7 +1676,7 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	n->slots[sid].watch_efd   = NULL;
 	n->slots[sid].is_import = false;
 
-	rose_lut_stamp(n, n->slots[sid].payload_off, a.size, (u16)sid);
+	rose_lut_stamp(n, n->slots[sid].payload_off, a.size, sid);
 
 	/* Contiguous backing for slots large enough to be handed to a device. Done here
 	 * rather than on fault because the point is the physical layout, and the lazy path
@@ -1754,6 +1764,7 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 		for (i = 0; i < ROSE_MAX_SUBS; i++)
 			if (t->subs[i].valid && t->subs[i].tail <= e->seq)
 				lapped++;
+		lapped_total += lapped;
  
 		if (lapped && en->valid && e->slot_id < en->slot_cap) {
 			struct rose_slot *ms;
@@ -3700,6 +3711,13 @@ static int __init rose_init(void)
 
 	memset(g_nodes, 0, sizeof(g_nodes));
 	memset(g_topics, 0, sizeof(g_topics));
+
+	/* The arena must fit below the band's import window with room for at
+	 * least one generation of addresses; 3 GB leaves that room. */
+	if (!arena_mb || arena_mb > 3072) {
+		pr_err("ROSE: arena_mb=%u out of range (1..3072)\n", arena_mb);
+		return -EINVAL;
+	}
 
 	/* Unbound: a fenced publish blocks its worker on the device, and one slow
 	 * device must not hold up another topic's. */

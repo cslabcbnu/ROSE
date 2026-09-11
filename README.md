@@ -162,7 +162,7 @@ Module parameters, all with working defaults:
 
 | parameter | default | meaning |
 |---|---|---|
-| `arena_mb` | 256 | per-node arena size in MB. Read-only after load. This reserves address space, not memory: pages are faulted in on use. |
+| `arena_mb` | 256 | per-node arena size in MB, 1..3072. Read-only after load. This reserves address space, not memory: pages are faulted in on use. Every in-flight message of a node shares it: depth x message size x the readers still holding older messages must fit. |
 | `alloc_nextfit` | N | allocate slots with a forward-only next-fit hint instead of first-fit. |
 | `contig_kb` | 0 (off) | slots at least this large (KB) get physically contiguous backing, for importers that cannot scatter (videobuf2 dma-contig). Unnecessary behind an IOMMU and costly on the dma path; enable only for a device that needs it. |
 | `contig_max_order` | 6 | largest page order used for contiguous slot backing. |
@@ -174,6 +174,7 @@ Module parameters, all with working defaults:
 | `retain_evicted_total` | — | read-only counter: retained messages released to stay within `retain_mb`. |
 | `retain_refused_total` | — | read-only counter: retentions declined because a payload is already retained by too many messages. |
 | `arena_kb_total` | — | read-only: kernel memory actually allocated to node arenas (KiB). Not visible in any process's PSS, so report it alongside. |
+| `lapped_total` | — | read-only counter: messages a lagging subscriber never received because the topic ring wrapped past it. This is the cost of best-effort delivery, made visible. |
 
 Read the counters at `/sys/module/rose_core/parameters/`. There is no other
 statistics interface yet; behaviour is otherwise observed with `dmesg` and with
@@ -343,7 +344,11 @@ Load-bearing for anyone running this.
   the topic's type in the error). This is what makes reading another process's
   bytes through a pointer safe. It also refuses a C-typesupport (rclpy) endpoint
   against a C++ one on the same topic, because their memory layouts differ.
-- **QoS is depth and durability only.** RELIABLE is downgraded to best-effort and
+- **QoS is depth and durability only.** The ring is per topic and shared by
+  every publisher on it: the first endpoint fixes the depth (1..1024, 0 = 16),
+  and a subscriber that falls more than the depth behind skips what the ring
+  overwrote (`lapped_total` counts it). KEEP_ALL becomes KEEP_LAST at the ring
+  maximum of 1024. RELIABLE is downgraded to best-effort and
   KEEP_ALL to KEEP_LAST with the requested depth. Each downgrade logs a warning
   once per endpoint when the publisher or subscription is created, and
   `rmw_qos_profile_check_compatible` reports `WARNING` (never `ERROR`) for a

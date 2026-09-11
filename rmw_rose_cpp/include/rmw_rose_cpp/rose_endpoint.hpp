@@ -106,10 +106,24 @@ inline uint64_t layout_hash_of(
   return h ? h : 1;
 }
 
+// The ring depth a QoS profile asks the kernel for. KEEP_LAST(n) is n, capped
+// by the kernel at ROSE_MAX_RING_DEPTH; 0 ("system default") is left to the
+// kernel's default ring; KEEP_ALL, which has no depth of its own, gets the
+// largest ring ROSE has - the closest a bounded ring can come to "keep
+// everything", and the opposite of the depth-1 ring a literal reading of its
+// zero depth would produce.
+inline uint32_t ring_depth_for(const rmw_qos_profile_t & qos)
+{
+  if (qos.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL) {
+    return ROSE_MAX_RING_DEPTH;
+  }
+  return qos.depth > ROSE_MAX_RING_DEPTH ? ROSE_MAX_RING_DEPTH : (uint32_t)qos.depth;
+}
+
 // What ROSE does with a QoS profile: KEEP_LAST depth and durability are
 // honoured by the kernel. Reliability is always best-effort (a shared-memory
-// ring has no retransmission) and KEEP_ALL is treated as KEEP_LAST with the
-// requested depth. Say so once per endpoint instead of silently.
+// ring has no retransmission) and KEEP_ALL becomes KEEP_LAST at the ring
+// maximum. Say so once per endpoint instead of silently.
 inline void warn_qos_downgrade(
   const rmw_qos_profile_t & qos, const char * topic, const char * role)
 {
@@ -121,8 +135,8 @@ inline void warn_qos_downgrade(
   if (qos.history == RMW_QOS_POLICY_HISTORY_KEEP_ALL) {
     RCUTILS_LOG_WARN_NAMED(
       "rmw_rose_cpp",
-      "%s on %s asked for KEEP_ALL; ROSE keeps the last %zu", role, topic,
-      qos.depth ? qos.depth : (size_t)1);
+      "%s on %s asked for KEEP_ALL; ROSE keeps the last %u (its ring maximum)",
+      role, topic, (unsigned)ROSE_MAX_RING_DEPTH);
   }
 }
 
