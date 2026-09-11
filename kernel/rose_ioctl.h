@@ -160,6 +160,7 @@ struct rose_topic_info {
 #define ROSE_FEAT_GRAPH         (1u << 9)  /* ROSE_GET_TOPICS available */
 #define ROSE_FEAT_READER_EXPORT (1u << 10) /* ROSE_DMABUF_READER export */
 #define ROSE_FEAT_SLOT_WATCH    (1u << 11) /* ROSE_SLOT_WATCH available */
+#define ROSE_FEAT_HUGE          (1u << 12) /* huge-page zone (huge_mb > 0) */
 
 struct rose_query {
 	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */

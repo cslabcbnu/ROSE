@@ -43,6 +43,8 @@
 #include <linux/dma-fence.h>
 #include <linux/workqueue.h>
 #include <linux/sched/mm.h>
+#include <linux/pfn_t.h>
+#include <linux/huge_mm.h>
 
 #include "rose_ioctl.h"
 
@@ -192,6 +194,18 @@ struct rose_node {
 	u64    payload_size;
 	unsigned long *pmap;
 	unsigned long alloc_hint;
+
+	/* Huge zone: payload pages [huge_zone_start, lut_pages) are handed out
+	 * only in 2 MB chunks, each backed by one physically contiguous run and
+	 * mapped with a single PMD. hmap marks the populated chunks; the worker
+	 * fills them once large_allocs reaches huge_after. Never mixed with the
+	 * 4 KB zone below, so a chunk is either huge-backed or empty. */
+	unsigned long *hmap;
+	u32    huge_zone_start;  /* page index; == lut_pages when there is no zone */
+	u32    huge_chunks;
+	u32    large_allocs;     /* allocations of at least huge_min_kb so far */
+	struct work_struct huge_work;
+	bool   huge_work_queued;
 
 	struct rose_slot *slots;
 	u32    slot_cap;
@@ -352,6 +366,49 @@ module_param(contig_max_order, uint, 0644);
 MODULE_PARM_DESC(contig_max_order,
 	"largest page order used for contiguous slot backing");
 
+/* Huge-page backing for hot, large slots.
+ *
+ * A 3 MB frame is 768 PTEs, 768 TLB entries and 768 first-touch faults in the
+ * publisher and again in every subscriber, because a zero-copy reader maps the
+ * publisher's pages into its own address space: what zero-copy saves in bytes
+ * copied it spends in translations, once per reader. Backing such slots with
+ * 2 MB runs and mapping each with one PMD turns 768 into 1 for everyone.
+ *
+ * The runs live in a "huge zone" at the top of the payload area, never mixed
+ * with 4 KB-backed pages, and are populated by a worker once the node has
+ * shown it repeats large allocations (huge_after of at least huge_min_kb) - so
+ * the high-order allocation never happens on the publish path, which is what
+ * cost contig_kb 4x. Until populated the zone is address space only; huge_mb
+ * bounds the memory it may take, and an allocation the zone cannot serve falls
+ * back to 4 KB pages and is counted. */
+#define ROSE_HUGE_ORDER  (PMD_SHIFT - PAGE_SHIFT)
+#define ROSE_HUGE_PAGES  (1UL << ROSE_HUGE_ORDER)
+static unsigned int huge_mb = 64;
+module_param(huge_mb, uint, 0444);
+MODULE_PARM_DESC(huge_mb,
+	"huge-page zone per node (MB, 0 = off): repeated slots of at least huge_min_kb are backed by 2 MB pages there");
+static unsigned int huge_min_kb = 2048;
+module_param(huge_min_kb, uint, 0644);
+MODULE_PARM_DESC(huge_min_kb,
+	"slots at least this large (KB) are candidates for huge-page backing");
+static unsigned int huge_after = 4;
+module_param(huge_after, uint, 0644);
+MODULE_PARM_DESC(huge_after,
+	"large allocations a node must make before its huge zone is populated");
+static unsigned int huge_slots_total;
+module_param(huge_slots_total, uint, 0444);
+MODULE_PARM_DESC(huge_slots_total, "slots handed out from a huge zone");
+static unsigned int huge_fallback_total;
+module_param(huge_fallback_total, uint, 0444);
+MODULE_PARM_DESC(huge_fallback_total,
+	"large allocations served with 4 KB pages because the zone was unpopulated or full");
+static unsigned int huge_faults_total;
+module_param(huge_faults_total, uint, 0444);
+MODULE_PARM_DESC(huge_faults_total, "arena faults answered with one 2 MB PMD mapping");
+static unsigned int huge_kb_total;
+module_param(huge_kb_total, uint, 0444);
+MODULE_PARM_DESC(huge_kb_total, "memory populated into huge zones (KiB)");
+
 /* Payload quarantine: a freed range is held for a bounded window before it goes
  * back to the page bitmap, so a reader still holding a pointer keeps seeing
  * consistent bytes. Reuse safety is already carried by the four reclaim barriers
@@ -507,6 +564,7 @@ static u32 rose_import_find(struct rose_node *n, u64 band_off)
 }
 
 static void rose_slot_notify_free(struct rose_slot *s);
+static void rose_huge_populate_work(struct work_struct *w);
 
 static void rose_free_node_arena(struct rose_node *n)
 {
@@ -536,6 +594,12 @@ static void rose_free_node_arena(struct rose_node *n)
 	if (n->pgen) {
 		kvfree(n->pgen);
 		n->pgen = NULL;
+	}
+	if (n->hmap) {
+		/* The worker takes only n->lock, so waiting for it here is safe. */
+		cancel_work_sync(&n->huge_work);
+		bitmap_free(n->hmap);
+		n->hmap = NULL;
 	}
 	if (n->qring) {
 		/* Reported at teardown rather than on the hot path: this is the only
@@ -585,7 +649,10 @@ static int rose_init_node_arena(struct rose_node *n)
 	 * whole region (slight over-estimate) to keep offset math simple. */
 	max_pages = n->shm_size >> PAGE_SHIFT;
 	lut_bytes = ALIGN(max_pages * sizeof(u32), PAGE_SIZE);
-	payload_start = ALIGN(ROSE_P2_LUT_OFF + lut_bytes, PAGE_SIZE);
+	/* PMD-aligned so a huge-zone chunk is PMD-aligned in every process: the
+	 * band base is 4 GB-aligned and payload_size stays a whole number of
+	 * chunks for an even arena_mb. Address space only. */
+	payload_start = ALIGN(ROSE_P2_LUT_OFF + lut_bytes, PMD_SIZE);
 	if (payload_start >= n->shm_size)
 		return -ENOMEM;
 
@@ -701,6 +768,28 @@ static int rose_init_node_arena(struct rose_node *n)
 	n->q_head = n->q_tail = n->q_count = 0;
 	n->q_bytes = 0;
 
+	/* Huge zone at the top of the payload area (address space until the
+	 * worker populates it). Needs payload_size to be whole chunks, i.e. an
+	 * even arena_mb; otherwise there is no zone and everything is 4 KB. */
+	n->huge_zone_start = n->lut_pages;
+	n->huge_chunks = 0;
+	n->hmap = NULL;
+	n->large_allocs = 0;
+	n->huge_work_queued = false;
+	INIT_WORK(&n->huge_work, rose_huge_populate_work);
+	if (huge_mb && !(n->payload_size % PMD_SIZE)) {
+		u32 chunks = (u32)(((u64)huge_mb << 20) / PMD_SIZE);
+		u32 max_chunks = (u32)(n->payload_size / PMD_SIZE) / 2;
+
+		if (chunks > max_chunks)
+			chunks = max_chunks;
+		n->hmap = bitmap_zalloc(chunks, GFP_KERNEL);
+		if (n->hmap) {
+			n->huge_chunks = chunks;
+			n->huge_zone_start = n->lut_pages - chunks * ROSE_HUGE_PAGES;
+		}
+	}
+
 	n->alloc_hint = 0;
 	for (i = 0; i < n->slot_cap; i++)
 		n->slots[i].state = ROSE_S_FREE;
@@ -796,6 +885,60 @@ static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 		}
 		pg += (1UL << order);
 	}
+}
+
+/* Populate the huge zone: one order-9 run per chunk, split into independent
+ * pages so the existing install and teardown paths apply unchanged, installed
+ * at the chunk's page indices and marked in hmap. Stops at the first failed
+ * allocation; the next large allocation that has to fall back queues it again,
+ * so fragmentation costs huge backing, never a message. */
+static void rose_huge_populate_work(struct work_struct *w)
+{
+	struct rose_node *n = container_of(w, struct rose_node, huge_work);
+	u32 c;
+
+	for (c = 0; c < n->huge_chunks && n->pages; c++) {
+		unsigned long base = n->huge_zone_start + (unsigned long)c * ROSE_HUGE_PAGES;
+		struct page *run;
+		unsigned long k;
+
+		if (test_bit(c, n->hmap))
+			continue;
+		run = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY | __GFP_NOWARN,
+				  ROSE_HUGE_ORDER);
+		if (!run)
+			break;
+		split_page(run, ROSE_HUGE_ORDER);
+		for (k = 0; k < ROSE_HUGE_PAGES; k++) {
+			struct page *old = cmpxchg(&n->pages[base + k], NULL, run + k);
+
+			if (WARN_ON_ONCE(old)) {
+				__free_page(run + k);
+				continue;
+			}
+			atomic_inc(&n->pages_live);
+			atomic_long_inc(&g_arena_pages);
+		}
+		mutex_lock(&n->lock);
+		set_bit(c, n->hmap);
+		huge_kb_total += PMD_SIZE >> 10;
+		mutex_unlock(&n->lock);
+	}
+	mutex_lock(&n->lock);
+	n->huge_work_queued = false;
+	mutex_unlock(&n->lock);
+}
+
+/* Every chunk under [idx, idx+nr) populated? Caller holds n->lock. */
+static bool rose_huge_populated(struct rose_node *n, unsigned long idx, unsigned long nr)
+{
+	unsigned long c = (idx - n->huge_zone_start) / ROSE_HUGE_PAGES;
+	unsigned long end = c + nr / ROSE_HUGE_PAGES;
+
+	for (; c < end; c++)
+		if (c >= n->huge_chunks || !test_bit(c, n->hmap))
+			return false;
+	return true;
 }
 
 /* ── quarantine helpers; all callers hold n->lock ── */
@@ -1563,9 +1706,10 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 {
 	struct rose_p2_alloc a;
 	struct rose_node *n = NULL;
-	unsigned long idx, nr;
+	unsigned long idx, nr, limit;
 	u32 sid;
 	int i;
+	bool huge = false;
 
 	if (copy_from_user(&a, uarg, sizeof(a)))
 		return -EFAULT;
@@ -1592,25 +1736,57 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	 * latency. The grace window it provides as a side effect is the
 	 * quarantine's job. */
 	nr  = ALIGN(a.size, PAGE_SIZE) >> PAGE_SHIFT;
-	idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
-					 alloc_nextfit ? n->alloc_hint : 0,
-					 nr, 0);
-	if (idx >= n->lut_pages && alloc_nextfit && n->alloc_hint)
-		idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages,
-						 0, nr, 0);
-	if (idx >= n->lut_pages && n->q_count) {
+	idx = n->lut_pages;
+
+	/* Large and repeated: the huge zone first. Chunk-granular and chunk-
+	 * aligned, and only over chunks the worker has populated, so the publish
+	 * path never does a high-order allocation itself. The first huge_after
+	 * large allocations go to 4 KB pages and queue the population. */
+	if (n->huge_chunks && a.size >= ((u64)huge_min_kb << 10)) {
+		n->large_allocs++;
+		if (n->large_allocs >= huge_after) {
+			unsigned long hnr = ALIGN(a.size, PMD_SIZE) >> PAGE_SHIFT;
+			unsigned long hidx = bitmap_find_next_zero_area(
+				n->pmap, n->lut_pages, n->huge_zone_start, hnr,
+				ROSE_HUGE_PAGES - 1);
+
+			if (hidx < n->lut_pages && rose_huge_populated(n, hidx, hnr)) {
+				idx = hidx;
+				nr = hnr;
+				a.size = ALIGN(a.size, PMD_SIZE);
+				huge = true;
+				huge_slots_total++;
+			} else {
+				huge_fallback_total++;
+				if (!n->huge_work_queued) {
+					n->huge_work_queued = true;
+					queue_work(system_unbound_wq, &n->huge_work);
+				}
+			}
+		}
+	}
+
+	/* The 4 KB zone ends where the huge zone begins. */
+	limit = huge ? n->lut_pages : n->huge_zone_start;
+	if (!huge)
+		idx = bitmap_find_next_zero_area(n->pmap, limit,
+						 alloc_nextfit ? n->alloc_hint : 0,
+						 nr, 0);
+	if (!huge && idx >= limit && alloc_nextfit && n->alloc_hint)
+		idx = bitmap_find_next_zero_area(n->pmap, limit, 0, nr, 0);
+	if (!huge && idx >= limit && n->q_count) {
 		/* Out of free pages but some are only being held for grace. The
 		 * quarantine is a best-effort window, never a reason to fail an
 		 * allocation: give back what is needed and retry. Readers past the
 		 * shortened window lose their grace, which is the documented
 		 * degradation under pressure. */
 		rose_quarantine_trim(n, (u64)nr << PAGE_SHIFT);
-		idx = bitmap_find_next_zero_area(n->pmap, n->lut_pages, 0, nr, 0);
+		idx = bitmap_find_next_zero_area(n->pmap, limit, 0, nr, 0);
 		pr_warn_ratelimited(
 			"ROSE: quarantine cut short by arena pressure [node=%d need=%lu pages held=%llu B]\n",
 			n->id, nr, n->q_bytes);
 	}
-	if (idx >= n->lut_pages) {
+	if (idx >= limit) {
 		mutex_unlock(&n->lock);
 		pr_warn("ROSE: arena OOM [node=%d need=%lu pages inuse=%lu/%u held=%llu B]\n",
 			n->id, nr,
@@ -1648,7 +1824,8 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 		n->gen = (n->gen + 1) % n->gen_max;
 
 	bitmap_set(n->pmap, idx, nr);
-	n->alloc_hint = idx + nr;
+	if (!huge)
+		n->alloc_hint = idx + nr;
 
 	{
 		unsigned long pg;
@@ -3177,6 +3354,8 @@ static int rose_query(struct rose_query __user *uarg)
 		q.features |= ROSE_FEAT_STALE_DETECT;
 	if (alloc_nextfit)
 		q.features |= ROSE_FEAT_NEXTFIT;
+	if (huge_mb)
+		q.features |= ROSE_FEAT_HUGE;
 #ifdef ROSE_DEBUG_POISON
 	q.features |= ROSE_FEAT_POISON;
 #endif
@@ -3421,6 +3600,43 @@ static vm_fault_t rose_vm_fault(struct vm_fault *vmf)
 		}
 
 map_page:
+		/* Huge zone: one PMD for the whole 2 MB chunk while nothing maps it.
+		 * A chunk is populated as one contiguous run, so pages[chunk base]
+		 * is the run's first page. A retention write-protect splits the PMD
+		 * into a PTE table, after which faults here take the 4 KB path. */
+		if (n->hmap && pg >= n->huge_zone_start && (vma->vm_flags & VM_PFNMAP) &&
+		    vmf->pmd && pmd_none(*vmf->pmd)) {
+			unsigned long cb = pg & ~(ROSE_HUGE_PAGES - 1);
+			u32 chunk = (u32)((cb - n->huge_zone_start) / ROSE_HUGE_PAGES);
+
+			if (chunk < n->huge_chunks && test_bit(chunk, n->hmap)) {
+				struct page *head = READ_ONCE(n->pages[cb]);
+				bool write = !!(vmf->flags & FAULT_FLAG_WRITE);
+				bool guarded = false;
+
+				/* There is no PMD-level write-notify, so a write into a
+				 * slot that holds a retention pin must take the 4 KB path,
+				 * where rose_pfn_mkwrite() adjudicates it. Mapping such a
+				 * write read-only here would loop: the core splits the PMD
+				 * on the write and comes straight back. A write into any
+				 * other slot gets a writable PMD. */
+				if (write && READ_ONCE(n->retain_live)) {
+					u32 sid = READ_ONCE(n->lut[pg]);
+
+					guarded = sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap ||
+						  READ_ONCE(n->slots[sid].retain_pins) != 0;
+				}
+				if (head && !guarded) {
+					vm_fault_t r = vmf_insert_pfn_pmd(
+						vmf, pfn_to_pfn_t(page_to_pfn(head)), write);
+
+					if (!(r & VM_FAULT_FALLBACK)) {
+						huge_faults_total++;
+						return r;
+					}
+				}
+			}
+		}
 		/* Allocated here on first touch — see rose_payload_page(). */
 		page = rose_payload_page(n, pg);
 	}
