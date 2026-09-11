@@ -101,10 +101,19 @@ struct rose_node_info {
  *                layer and overridable with ROSE_SEG_SIZE; a loan reserves
  *                its carve window from it.
  * Neither is read by the kernel; both are rmw-internal hints carried here.
+ *
+ * Type identity IS checked. The first endpoint that names a type_name or a
+ * layout_hash fixes them for the topic; a later endpoint whose non-empty
+ * type_name or non-zero layout_hash differs is refused with -EPROTO, with
+ * type_name and layout_hash rewritten to the topic's so the caller can say what
+ * it collided with. Empty / zero means unknown and is always accepted (raw
+ * ioctl tools), and a known value fills an unknown one in. Two message types
+ * can therefore never share a ring, which is what makes reading another
+ * process's bytes through a pointer safe.
  * ───────────────────────────────────────────────────────────── */
 struct rose_topic_info {
 	char  topic_name[ROSE_TOPIC_NAME_MAX];
-	char  type_name[ROSE_MAX_TYPE_NAME];  /* introspection type name (graph/debug) */
+	char  type_name[ROSE_MAX_TYPE_NAME];  /* in: ROS type ("pkg/msg/Type"); out on -EPROTO */
 	int   node_id;
 
 	/* rmw-internal hints, not read by the kernel */
@@ -119,13 +128,11 @@ struct rose_topic_info {
 	int   topic_id;
 	int   sub_id;       /* on subscribe */
 	__u32 ring_depth;   /* actual slot count (= clamped qos.depth) */
-	/* Legacy per-topic VMA fields. The kernel never writes them and the rmw
-	 * never reads them; kept so the struct size, and with it the ioctl
-	 * numbers, stay unchanged. */
-	__u64 shm_size;
-	__u64 base_vaddr;
-	__u64 desc_off;
-	__u64 arena_off;
+
+	/* type identity, see above */
+	__u64 layout_hash;  /* in: fingerprint of the message layout, 0 = unknown;
+	                     * out on -EPROTO: the topic's */
+	__u64 reserved[3];  /* zero */
 };
 
 /* ─────────────────────────────────────────────────────────────
