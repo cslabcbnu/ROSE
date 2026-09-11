@@ -38,6 +38,7 @@ kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Make
                  test_types.c — type identity: a second message type on a topic is refused
                  test_fence.c — PUBLISH_FENCED against sw_sync fences (deferred, immediate, timeout)
                  test_graph.c — GET_TOPICS: the ROSE-native topic list with types and counts
+                 test_reader_export.c — a subscriber exports a taken message to a device (READER)
                  bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
                  bench_v4l2.c — the same against a V4L2 capture device
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
@@ -104,7 +105,7 @@ when you run that probe. Other kernel-side targets:
 
 | target | builds |
 |---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence`, `test_graph` (ioctl-level checks, run with `sudo`) |
+| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence`, `test_graph`, `test_reader_export` (ioctl-level checks, run with `sudo`) |
 | `make bench` | `bench_dmabuf`, `bench_v4l2` |
 | `make dmatest` | the modules plus `rose_dmatest_tool` |
 | `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
@@ -213,8 +214,21 @@ buffer pool deeper than the QoS depth is the rule. `test/rose_tl_test`'s
 `adopt_talker` does this with udmabuf standing in for the device, and
 `tl_listener` verifies every byte.
 
-All three entry points (`rose_export_loaned_dmabuf`, `rose_attach_fence`,
-`rose_adopt_dmabuf`) are resolved at run time so a node still runs on any other
+The other direction, a device that *consumes* messages, needs no copy into a
+device input buffer either: `rose_export_taken_dmabuf(subscription, msg)` on a
+message received through the loaned take returns a read-only dma-buf of its
+payload, wherever the publisher put it (its own slot, a referenced slot, or a
+buffer it adopted). Hand that fd to an accelerator as its input and it reads
+the message where it lies. The kernel pins the payload until the device closes
+the fd, so the loan may be returned first, and a slow device holds the
+publisher's arena exactly as a slow reader would. `export_listener` in
+`test/rose_tl_test` does this and verifies the bytes through the dma-buf. With
+the publisher side this closes the chain: sensor DMA into a slot, a fence
+publishing it, an accelerator reading it in place and DMAing its result into
+the next slot - the CPU touches metadata only.
+
+All four entry points (`rose_export_loaned_dmabuf`, `rose_attach_fence`,
+`rose_adopt_dmabuf`, `rose_export_taken_dmabuf`) are resolved at run time so a node still runs on any other
 rmw. `rmw_implementation` loads the rmw with `RTLD_LOCAL`, so `dlsym(RTLD_DEFAULT,
 ...)` does not find them: take a handle on the already-loaded library first,
 `dlopen("librmw_rose_cpp.so", RTLD_NOW | RTLD_NOLOAD)`, and `dlsym` on that.
@@ -244,6 +258,11 @@ ros2 run rose_tl_test tl_listener --depth=10 --secs=5
 ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test adopt_talker --depth=5 --count=4 &
 sleep 3
 ros2 run rose_tl_test tl_listener --depth=10 --secs=3
+
+# A subscriber handing each message to a device: export_listener exports the
+# taken payload as a dma-buf and verifies the bytes through it. Works against
+# either talker. Needs loans on for the subscriber.
+ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test export_listener --depth=10 --secs=3
 
 # With --rewrite the publisher overwrites what it still owes the late joiner.
 # The subscriber must then receive NOTHING rather than anything corrupt, and

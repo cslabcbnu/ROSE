@@ -2667,6 +2667,29 @@ static const struct dma_buf_ops rose_dmabuf_ops = {
 };
 
 /* EXPORT_DMABUF: wrap a slot's payload pages in a dma-buf and return its fd. */
+/* A reader may export a message it has taken if it subscribes to the topic the
+ * master slot was published on: the TAKE check, applied from the slot's side
+ * (as RETURN_SLOT does). Topic lock only, never nested with the node lock. */
+static int rose_reader_may_export(struct file *f, struct rose_node *n, u32 slot_id)
+{
+	struct rose_topic *t;
+	int tid;
+	u32 j;
+
+	mutex_lock(&n->lock);
+	tid = n->slots[slot_id].topic_id;
+	mutex_unlock(&n->lock);
+	if (tid < 0 || tid >= MAX_TOPICS)
+		return -EINVAL;
+	t = &g_topics[tid];
+	mutex_lock(&t->lock);
+	for (j = 0; j < ROSE_MAX_SUBS; j++)
+		if (t->subs[j].valid && t->subs[j].owner == f)
+			break;
+	mutex_unlock(&t->lock);
+	return j == ROSE_MAX_SUBS ? -EPERM : 0;
+}
+
 static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg)
 {
 	DEFINE_DMA_BUF_EXPORT_INFO(exp);
@@ -2674,35 +2697,99 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 	struct rose_dmabuf_priv *p;
 	struct rose_node *n;
 	struct dma_buf *dmabuf;
-	u64 payload_off, size;
-	u32 i, npages;
+	u64 payload_off, size, arena_off;
+	u32 i, npages, pin_sid, import_idx = 0;
+	bool reader, is_import = false;
 	int fd, ret;
 
 	if (copy_from_user(&a, uarg, sizeof(a)))
 		return -EFAULT;
-	if (a.flags & ~ROSE_DMABUF_SUBRANGE)
+	if (a.flags & ~(ROSE_DMABUF_SUBRANGE | ROSE_DMABUF_READER))
 		return -EINVAL;
+	reader = !!(a.flags & ROSE_DMABUF_READER);
 
-	n = rose_get_owned_node(f, a.node_id);
-	if (!n)
-		return -ENODEV;
-	if (rose_ensure_node_arena(n))
-		return -ENOMEM;
-	if (a.slot_id >= n->slot_cap)
-		return -EINVAL;
+	if (reader) {
+		/* A subscriber exporting a message it has taken. The node is the
+		 * publisher's, so ownership is not the test - subscription is. */
+		if (!(a.flags & ROSE_DMABUF_SUBRANGE))
+			return -EINVAL;
+		if (a.node_id >= MAX_NODES || !g_nodes[a.node_id].valid)
+			return -ENODEV;
+		n = &g_nodes[a.node_id];
+		if (!n->slots || a.slot_id >= n->slot_cap)
+			return -EINVAL;
+		ret = rose_reader_may_export(f, n, a.slot_id);
+		if (ret)
+			return ret;
+	} else {
+		n = rose_get_owned_node(f, a.node_id);
+		if (!n)
+			return -ENODEV;
+		if (rose_ensure_node_arena(n))
+			return -ENOMEM;
+		if (a.slot_id >= n->slot_cap)
+			return -EINVAL;
+	}
+	pin_sid = a.slot_id;
 
 	mutex_lock(&n->lock);
 	{
 		struct rose_slot *s = &n->slots[a.slot_id];
 
-		/* BORROWED is the interesting state: the slot has been allocated
-		 * and the device has not filled it yet. COMMITTED is allowed too,
-		 * so a device can be pointed at a message that is already live. */
-		if (s->state != ROSE_S_BORROWED && s->state != ROSE_S_COMMITTED) {
+		if (reader) {
+			/* The master must be a published message, live or already
+			 * released by its publisher; the payload it names may sit in
+			 * the master itself, in a slot the master references, or in
+			 * the import window. Whichever slot holds it is what gets
+			 * pinned and exported. */
+			struct rose_slot *ps;
+			u32 sid, k;
+			u64 rel, cap;
+			bool referenced = false;
+
+			if (s->state != ROSE_S_COMMITTED && s->state != ROSE_S_ZOMBIE) {
+				mutex_unlock(&n->lock);
+				return -EINVAL;
+			}
+			if (!rose_virt_to_arena_off(n, a.payload_off, &arena_off)) {
+				mutex_unlock(&n->lock);
+				return -EINVAL;
+			}
+			sid = rose_lut_lookup(n, arena_off);
+			if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
+				mutex_unlock(&n->lock);
+				return -EINVAL;
+			}
+			for (k = 0; k < s->ref_cnt; k++)
+				referenced |= (s->ref_slots[k] == sid);
+			if (sid != a.slot_id && !referenced) {
+				mutex_unlock(&n->lock);
+				return -EINVAL;
+			}
+			ps = &n->slots[sid];
+			cap = ALIGN(ps->size, PAGE_SIZE);
+			rel = arena_off - ps->payload_off;
+			if (!IS_ALIGNED(arena_off, PAGE_SIZE) ||
+			    !IS_ALIGNED(a.size, PAGE_SIZE) || !a.size ||
+			    rel > cap || a.size > cap - rel) {
+				mutex_unlock(&n->lock);
+				return -EINVAL;
+			}
+			payload_off = arena_off;
+			size = a.size;
+			a.payload_off = ps->virt_off + rel;
+			a.slot_id = pin_sid = sid;
+			is_import = ps->is_import;
+			import_idx = ps->import_idx;
+		} else if (s->state != ROSE_S_BORROWED && s->state != ROSE_S_COMMITTED) {
+			/* BORROWED is the interesting state: the slot has been allocated
+			 * and the device has not filled it yet. COMMITTED is allowed too,
+			 * so a device can be pointed at a message that is already live. */
 			mutex_unlock(&n->lock);
 			return -EINVAL;
-		}
-		if (a.flags & ROSE_DMABUF_SUBRANGE) {
+		} else if (a.flags & ROSE_DMABUF_SUBRANGE) {
+			is_import = s->is_import;
+			import_idx = s->import_idx;
 			/* Caller-chosen window. Page alignment is not a nicety: a
 			 * dma-buf is a list of whole pages, so an unaligned start
 			 * would silently hand the device the wrong bytes. */
@@ -2718,6 +2805,8 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 			size = sub_len;
 			a.payload_off = s->virt_off + sub_off;
 		} else {
+			is_import = s->is_import;
+			import_idx = s->import_idx;
 			payload_off = s->payload_off;
 			size = ALIGN(s->size, PAGE_SIZE);
 			a.payload_off = s->virt_off;
@@ -2738,18 +2827,31 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 		return -ENOMEM;
 	}
 	for (i = 0; i < npages; i++) {
-		/* A device may be pointed at a slot the CPU has never touched, so
-		 * the pages have to exist by the time the fd is handed out. */
-		p->pages[i] = rose_payload_page(
-			n, (unsigned long)(((payload_off - n->payload_off) >> PAGE_SHIFT) + i));
-		if (!p->pages[i]) {
+		struct page *pg;
+
+		if (is_import) {
+			/* An adopted dma-buf: its pages belong to the exporter and sit
+			 * in the import table, not the arena. */
+			struct rose_import *im = &n->imports[import_idx];
+			unsigned long k =
+				(unsigned long)((payload_off - im->off) >> PAGE_SHIFT) + i;
+
+			pg = (im->valid && k < im->npages) ? im->pages[k] : NULL;
+		} else {
+			/* A device may be pointed at a slot the CPU has never touched,
+			 * so the pages have to exist by the time the fd is handed out. */
+			pg = rose_payload_page(
+				n, (unsigned long)(((payload_off - n->payload_off) >> PAGE_SHIFT) + i));
+		}
+		if (!pg) {
 			kvfree(p->pages);
 			kfree(p);
 			return -EFAULT;
 		}
+		p->pages[i] = pg;
 	}
 	p->n = n;
-	p->slot_id = a.slot_id;
+	p->slot_id = pin_sid;
 	p->payload_off = payload_off;
 	p->size = size;
 	p->npages = npages;
@@ -2758,7 +2860,7 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 
 	exp.ops   = &rose_dmabuf_ops;
 	exp.size  = (size_t)size;
-	exp.flags = O_RDWR;
+	exp.flags = reader ? O_RDONLY : O_RDWR;   /* a reader's device only reads */
 	exp.priv  = p;
 
 	dmabuf = dma_buf_export(&exp);
@@ -2772,7 +2874,7 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 	/* Pin before publishing the fd: from here on the slot must survive until
 	 * the last device reference goes away, whatever the publisher does. */
 	mutex_lock(&n->lock);
-	n->slots[a.slot_id].dmabuf_pins++;
+	n->slots[pin_sid].dmabuf_pins++;
 	mutex_unlock(&n->lock);
 
 	fd = dma_buf_fd(dmabuf, O_CLOEXEC);
@@ -3028,7 +3130,8 @@ static int rose_query(struct rose_query __user *uarg)
 	if (pfn_map) {
 		/* The page-backed A/B mode can neither export dma-bufs nor detect
 		 * an in-place rewrite of a retained message. */
-		q.features |= ROSE_FEAT_DMABUF_EXPORT | ROSE_FEAT_PFN_MAP;
+		q.features |= ROSE_FEAT_DMABUF_EXPORT | ROSE_FEAT_PFN_MAP |
+			      ROSE_FEAT_READER_EXPORT;
 		if (retain_mb)
 			q.features |= ROSE_FEAT_RETAIN;
 	}

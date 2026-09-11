@@ -31,3 +31,4 @@ kernel/test_query
 kernel/test_types
 kernel/test_fence
 kernel/test_graph
+kernel/test_reader_export

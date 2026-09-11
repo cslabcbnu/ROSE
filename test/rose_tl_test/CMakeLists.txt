@@ -20,6 +20,11 @@ ament_target_dependencies(tl_listener rclcpp sensor_msgs)
 add_executable(adopt_talker src/adopt_talker.cpp)
 ament_target_dependencies(adopt_talker rclcpp sensor_msgs)
 
-install(TARGETS tl_talker tl_listener adopt_talker DESTINATION lib/${PROJECT_NAME})
+# Subscribes with loans and exports each message to a "device" through
+# rose_export_taken_dmabuf, verifying the bytes through the dma-buf.
+add_executable(export_listener src/export_listener.cpp)
+ament_target_dependencies(export_listener rclcpp sensor_msgs)
+
+install(TARGETS tl_talker tl_listener adopt_talker export_listener DESTINATION lib/${PROJECT_NAME})
 
 ament_package()
