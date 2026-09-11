@@ -36,6 +36,7 @@ kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Make
                  test_owner.c — fd-ownership refusals (destroy/unsubscribe/return by a foreign fd)
                  test_query.c — ROSE_QUERY: ABI signature and geometry against the header
                  test_types.c — type identity: a second message type on a topic is refused
+                 test_fence.c — PUBLISH_FENCED against sw_sync fences (deferred, immediate, timeout)
                  bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
                  bench_v4l2.c — the same against a V4L2 capture device
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
@@ -102,7 +103,7 @@ when you run that probe. Other kernel-side targets:
 
 | target | builds |
 |---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types` (ioctl-level checks, run with `sudo`) |
+| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence` (ioctl-level checks, run with `sudo`) |
 | `make bench` | `bench_dmabuf`, `bench_v4l2` |
 | `make dmatest` | the modules plus `rose_dmatest_tool` |
 | `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
@@ -189,6 +190,17 @@ Import needs the exporter's scatterlist to carry `struct page`s — udmabuf, the
 dma-heap system heap, shmem-backed GEM, most videobuf2 planes. Device memory with
 no `struct page` is refused with `-EOPNOTSUPP` rather than mapped wrongly.
 
+The export path is the primary one, and it closes without a CPU in the loop.
+Once a loaned message's slot has been handed to a device, the device's
+completion arrives as a `sync_file`; `rose_attach_fence(publisher, msg, fd)`
+(resolved with `dlsym`, like the export call) attaches it to the loan, and the
+ordinary `publish(std::move(loaned))` then goes through `ROSE_PUBLISH_FENCED`:
+the kernel validates the request immediately and publishes the slot the moment
+the fence signals, waking subscribers from a worker. A fence that signals an
+error or does not signal within a second drops that message and releases the
+slot, with one line in `dmesg`. Import remains the fallback for devices that
+insist on owning their buffers; it is reachable only through the raw ioctl.
+
 ## Verify
 
 `rose_pc_test` below, and the `rose_test` package (`blob_talker`/`blob_listener`)
@@ -235,6 +247,11 @@ sudo ./test_query
 # The first endpoint on a topic fixes its type; a second type is refused with
 # EPROTO and told what the topic carries.
 sudo ./test_types
+
+# A publish behind a dma_fence lands when the fence signals, an already
+# signalled fence publishes at once, a fence that never signals drops the
+# message at the timeout and releases the slot. Uses sw_sync (debugfs).
+sudo ./test_fence
 ```
 
 `run_soak_1mb.sh` and `run_stress_poison.sh` exercise sustained publishing under
