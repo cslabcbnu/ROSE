@@ -25,6 +25,13 @@ ament_target_dependencies(adopt_talker rclcpp sensor_msgs)
 add_executable(export_listener src/export_listener.cpp)
 ament_target_dependencies(export_listener rclcpp sensor_msgs)
 
-install(TARGETS tl_talker tl_listener adopt_talker export_listener DESTINATION lib/${PROJECT_NAME})
+# Publish-to-callback latency pair (steady clock in header.stamp, same host).
+add_executable(lat_talker src/lat_talker.cpp)
+ament_target_dependencies(lat_talker rclcpp sensor_msgs)
+add_executable(lat_listener src/lat_listener.cpp)
+ament_target_dependencies(lat_listener rclcpp sensor_msgs)
+
+install(TARGETS tl_talker tl_listener adopt_talker export_listener lat_talker lat_listener
+  DESTINATION lib/${PROJECT_NAME})
 
 ament_package()
