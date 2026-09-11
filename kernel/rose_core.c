@@ -164,6 +164,9 @@ struct rose_slot {
 	 * quarantine. Its memory belongs to the exporter and goes back on detach. */
 	bool  is_import;
 	u32   import_idx;
+
+	/* SLOT_WATCH: signalled once and dropped when the slot goes FREE. */
+	struct eventfd_ctx *watch_efd;
 };
 
 /* ── Node: the arena owner ── */
@@ -494,12 +497,19 @@ static u32 rose_import_find(struct rose_node *n, u64 band_off)
 	return ROSE_MAX_IMPORTS;
 }
 
+static void rose_slot_notify_free(struct rose_slot *s);
+
 static void rose_free_node_arena(struct rose_node *n)
 {
-	u32 im;
+	u32 im, i;
 
 	if (!n)
 		return;
+	/* Wake every SLOT_WATCH waiter first: the memory they were waiting on is
+	 * about to be nobody's, which is what they asked to hear. */
+	if (n->slots)
+		for (i = 0; i < n->slot_cap; i++)
+			rose_slot_notify_free(&n->slots[i]);
 	for (im = 0; im < ROSE_MAX_IMPORTS; im++)
 		rose_import_release(n, im);
 	if (n->imap) {
@@ -1653,6 +1663,7 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	n->slots[sid].retain_broken = false;
 	n->slots[sid].retain_master_cnt = 0;
 	n->slots[sid].dmabuf_pins = 0;
+	n->slots[sid].watch_efd   = NULL;
 	n->slots[sid].is_import = false;
 
 	rose_lut_stamp(n, n->slots[sid].payload_off, a.size, (u16)sid);
@@ -2230,6 +2241,7 @@ static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 		s->ref_cnt = 0;
 		s->retain_broken = false;
 		s->retain_master_cnt = 0;
+		rose_slot_notify_free(s);
 	}
 }
 
@@ -2288,6 +2300,17 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 	return 0;
 }
 
+/* The slot is FREE: tell whoever asked (SLOT_WATCH), once. Caller holds
+ * n->lock; eventfd_signal is safe there. */
+static void rose_slot_notify_free(struct rose_slot *s)
+{
+	if (s->watch_efd) {
+		rose_eventfd_signal(s->watch_efd);
+		eventfd_ctx_put(s->watch_efd);
+		s->watch_efd = NULL;
+	}
+}
+
 /* Drop the publisher's ownership of a slot. Caller holds n->lock.
  *
  * Shared by FREE_SLOT and by PUBLISH_P2 with ROSE_P2_PUB_RELEASE, which folds
@@ -2311,6 +2334,7 @@ static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s)
 		s->ref_cnt = 0;
 		s->retain_broken = false;
 		s->retain_master_cnt = 0;
+		rose_slot_notify_free(s);
 	}
 }
 
@@ -3048,6 +3072,7 @@ static int rose_import_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 	n->slots[sid].retain_broken = false;
 	n->slots[sid].retain_master_cnt = 0;
 	n->slots[sid].dmabuf_pins = 0;
+	n->slots[sid].watch_efd   = NULL;
 	n->slots[sid].is_import   = true;
 	n->slots[sid].import_idx  = idx;
 
@@ -3126,7 +3151,7 @@ static int rose_query(struct rose_query __user *uarg)
 	q.abi_signature  = rose_abi_signature();
 	q.abi_version    = ROSE_ABI_VERSION;
 	q.features       = ROSE_FEAT_DMABUF_IMPORT | ROSE_FEAT_FENCED_PUBLISH |
-			   ROSE_FEAT_GRAPH;
+			   ROSE_FEAT_GRAPH | ROSE_FEAT_SLOT_WATCH;
 	if (pfn_map) {
 		/* The page-backed A/B mode can neither export dma-bufs nor detect
 		 * an in-place rewrite of a retained message. */
@@ -3213,6 +3238,42 @@ static int rose_get_topics(struct rose_get_topics __user *uarg)
 	if (copy_to_user(uarg, &gt, sizeof(gt)))
 		return -EFAULT;
 	return 0;
+}
+
+/* SLOT_WATCH: arm the slot's eventfd. Owner only; one watcher per slot. */
+static int rose_slot_watch(struct file *f, struct rose_slot_watch __user *uarg)
+{
+	struct rose_slot_watch w;
+	struct rose_node *n;
+	struct eventfd_ctx *efd;
+	struct rose_slot *s;
+	int ret = 0;
+
+	if (copy_from_user(&w, uarg, sizeof(w)))
+		return -EFAULT;
+	if (w._pad)
+		return -EINVAL;
+	n = rose_get_owned_node(f, w.node_id);
+	if (!n)
+		return -ENODEV;
+	if (!n->slots || w.slot_id >= n->slot_cap)
+		return -EINVAL;
+	efd = eventfd_ctx_fdget(w.eventfd);
+	if (IS_ERR(efd))
+		return PTR_ERR(efd);
+
+	mutex_lock(&n->lock);
+	s = &n->slots[w.slot_id];
+	if (s->state == ROSE_S_FREE)
+		ret = -ENOENT;        /* nothing left to wait for */
+	else if (s->watch_efd)
+		ret = -EBUSY;
+	else
+		s->watch_efd = efd;
+	mutex_unlock(&n->lock);
+	if (ret)
+		eventfd_ctx_put(efd);
+	return ret;
 }
 
 static int rose_topic_counts(struct file *f, struct rose_topic_counts __user *uarg)
@@ -3600,6 +3661,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_QUERY:          return rose_query(uarg);
 	case ROSE_PUBLISH_FENCED: return rose_publish_fenced(f, uarg);
 	case ROSE_GET_TOPICS:     return rose_get_topics(uarg);
+	case ROSE_SLOT_WATCH:     return rose_slot_watch(f, uarg);
 	case ROSE_PUBLISH_P2:     return rose_publish(f, uarg);
 	case ROSE_TAKE_P2:        return rose_take(f, uarg);
 	case ROSE_RETURN_SLOT_P2: return rose_return_slot(f, uarg);

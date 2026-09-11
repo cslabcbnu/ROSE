@@ -20,8 +20,8 @@
  * the shared topic label (CREATE_TOPIC, SUBSCRIBE) are open to any fd.
  *
  * Numbering: 1-5 node, topic and subscription labels; 6 QUERY (ABI and
- * geometry); 7 PUBLISH_FENCED; 8-11 free; 12 GET_TOPICS (the ROSE-native
- * topic graph); 20+ the node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
+ * geometry); 7 PUBLISH_FENCED; 8 SLOT_WATCH; 9-11 free; 12 GET_TOPICS (the
+ * ROSE-native topic graph); 20+ the node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
  * file let the rmw detect a header mismatch at startup.
  */
 #ifndef ROSE_IOCTL_H
@@ -159,6 +159,7 @@ struct rose_topic_info {
 #define ROSE_FEAT_FENCED_PUBLISH (1u << 8) /* ROSE_PUBLISH_FENCED available */
 #define ROSE_FEAT_GRAPH         (1u << 9)  /* ROSE_GET_TOPICS available */
 #define ROSE_FEAT_READER_EXPORT (1u << 10) /* ROSE_DMABUF_READER export */
+#define ROSE_FEAT_SLOT_WATCH    (1u << 11) /* ROSE_SLOT_WATCH available */
 
 struct rose_query {
 	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */
@@ -526,6 +527,26 @@ struct rose_p2_publish_fenced {
 #define ROSE_PUBLISH_FENCED  _IOWR(ROSE_MAGIC, 7,  struct rose_p2_publish_fenced)
 
 /* ─────────────────────────────────────────────────────────────
+ * SLOT_WATCH: an eventfd signalled once, when the slot is reclaimed.
+ *
+ * The moment a slot goes FREE is the moment its memory is nobody's: every
+ * subscriber has returned it, every retention and dma-buf pin is gone. For an
+ * adopted device buffer (rose_adopt_dmabuf) that is exactly when the device
+ * may write into it again, so a driver's buffer ring can be requeued
+ * deterministically instead of on a depth heuristic. One watcher per slot,
+ * armed by the node's owner; the eventfd is written once and released. A slot
+ * that is already FREE answers -ENOENT, a slot already watched -EBUSY. Tearing
+ * the arena down signals every armed watcher so no waiter hangs.
+ * ───────────────────────────────────────────────────────────── */
+struct rose_slot_watch {
+	__u32 node_id;       /* in: node owning the arena (owned by this fd) */
+	__u32 slot_id;       /* in: slot to watch (alloc, import or adopt gave it) */
+	__s32 eventfd;       /* in: signalled once with 1 when the slot is reclaimed */
+	__u32 _pad;          /* zero */
+};
+#define ROSE_SLOT_WATCH      _IOW (ROSE_MAGIC, 8,  struct rose_slot_watch)
+
+/* ─────────────────────────────────────────────────────────────
  * ABI signature: FNV-1a over every live ioctl command value (each encodes its
  * argument size), the address-band constants, and ROSE_ABI_VERSION. Kernel and
  * rmw each compute it from their own copy of this header; ROSE_QUERY carries
@@ -565,6 +586,7 @@ static inline __u32 rose_abi_signature(void)
 	h = rose_abi_mix(h, ROSE_UNSUBSCRIBE);
 	h = rose_abi_mix(h, ROSE_QUERY);
 	h = rose_abi_mix(h, ROSE_PUBLISH_FENCED);
+	h = rose_abi_mix(h, ROSE_SLOT_WATCH);
 	h = rose_abi_mix(h, ROSE_GET_TOPICS);
 	h = rose_abi_mix(h, ROSE_ALLOC_SLOT_P2);
 	h = rose_abi_mix(h, ROSE_FREE_SLOT);
