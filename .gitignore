@@ -34,3 +34,4 @@ kernel/test_graph
 kernel/test_reader_export
 kernel/test_watch
 kernel/test_lapped
+kernel/test_huge

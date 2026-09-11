@@ -166,6 +166,11 @@ Module parameters, all with working defaults:
 | `alloc_nextfit` | N | allocate slots with a forward-only next-fit hint instead of first-fit. |
 | `contig_kb` | 0 (off) | slots at least this large (KB) get physically contiguous backing, for importers that cannot scatter (videobuf2 dma-contig). Unnecessary behind an IOMMU and costly on the dma path; enable only for a device that needs it. |
 | `contig_max_order` | 6 | largest page order used for contiguous slot backing. |
+| `huge_mb` | 64 | huge-page zone per node (MB, 0 = off). Repeated slots of at least `huge_min_kb` are placed at the top of the payload area, backed by 2 MB runs and mapped with one PMD each, in every process that reads them. Address space until populated; needs an even `arena_mb`. |
+| `huge_min_kb` | 2048 | slots at least this large are candidates for the huge zone. |
+| `huge_after` | 4 | large allocations a node makes before its zone is populated (by a worker, never on the publish path). |
+| `huge_slots_total` / `huge_fallback_total` | — | read-only counters: slots served from a huge zone, and large slots that had to take 4 KB pages (zone unpopulated or full). |
+| `huge_faults_total` / `huge_kb_total` | — | read-only counters: arena faults answered with a 2 MB PMD, and memory populated into huge zones (KiB). |
 | `quarantine_mb` | 64 | freed payload held per node before reuse, so a reader holding a stale pointer keeps seeing consistent bytes. 0 disables. |
 | `retain_mb` | 32 | payload retained per TRANSIENT_LOCAL topic for late joiners. 0 disables durability. |
 | `pfn_map` | Y | map arena pages as pfns with write-notify. `N` selects the older page-backed path, which cannot enforce durability or export `dma-buf`. |
@@ -440,6 +445,30 @@ evaluation. Sections refer to the parameter or design choice they justify.
   message raised CPU from 6.9% to 8.8%.
 - **Lazy band mapping.** One Autoware run reached node id 113; mapping every
   node's band at creation had committed about 29 GB.
+
+### Huge-page zone (`huge_mb`)
+
+The test talker/listener pair (3 MB PointCloud2, TRANSIENT_LOCAL depth 5,
+30 messages at 10 Hz, `perf stat` over each whole process including startup),
+`huge_mb=0` against the default 64, one run each after a warm-up run:
+
+| process | pages | minor faults | dTLB load / store misses | task clock |
+|---|---|---|---|---|
+| talker | 4 KB | 48,081 | 310 k / 450 k | 204 ms |
+| talker | 2 MB | 8,197 | 180 k / 58 k | 141 ms |
+| listener, owned take | 4 KB | 9,625 | 397 k / 159 k | 183 ms |
+| listener, owned take | 2 MB | 4,263 | 262 k / 94 k | 173 ms |
+| listener, loaned take | 4 KB | 7,326 | 301 k / 31 k | 159 ms |
+| listener, loaned take | 2 MB | 2,727 | 263 k / 33 k | 160 ms |
+
+The publisher writes every page of every frame, so it pays the translation
+cost in full and gets the full saving: 83% fewer faults, 87% fewer dTLB store
+misses, about 30% less CPU. The reader's remaining faults and dTLB load misses
+are mostly process start-up (the loaned-take rows put the arena's share at a
+few thousand faults and a few tens of thousands of misses); its faults still
+halve. 26 of the 30 slots came from the zone: the first four went to 4 KB pages
+while the worker populated it, one fell back. 64 PMD mappings served what
+would have been about 26 x 768 x 2 PTE faults.
 
 ### Heap hook
 
