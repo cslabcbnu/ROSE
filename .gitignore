@@ -32,3 +32,4 @@ kernel/test_types
 kernel/test_fence
 kernel/test_graph
 kernel/test_reader_export
+kernel/test_watch

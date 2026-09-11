@@ -957,9 +957,13 @@ int rose_attach_fence(const rmw_publisher_t * publisher, void * ros_message,
  *
  * `size` is the byte count to expose (0 = the whole dma-buf), and the vector
  * reports exactly that many elements. The application must not resize the
- * vector afterwards, and must not reuse the device buffer until the message has
- * been consumed - which it cannot observe, so a buffer pool deeper than the QoS
- * depth is the practical rule, as for any zero-copy transport.
+ * vector afterwards, and must not let the device write into the buffer again
+ * until the message has been consumed. `release_eventfd` (or -1) is how it
+ * knows: the kernel writes 1 to it once, when the last subscriber, retention
+ * pin and device reference are gone and the import has been handed back to the
+ * exporter. Waiting on that eventfd before requeuing the buffer to the driver
+ * makes a device buffer ring safe with no depth heuristic. One eventfd per
+ * buffer is the natural shape.
  *
  * Returns 0, or -1 with errno: ENOENT (not a loaned message), EBUSY (the vector
  * already has storage), ENOSPC (too many adopted payloads), ENOTSUP (no import
@@ -968,7 +972,8 @@ int rose_attach_fence(const rmw_publisher_t * publisher, void * ros_message,
  * the export call, so a node still runs on any other rmw. */
 extern "C" __attribute__((visibility("default")))
 int rose_adopt_dmabuf(const rmw_publisher_t * publisher, void * ros_message,
-                      void * vector_member, int dmabuf_fd, size_t size)
+                      void * vector_member, int dmabuf_fd, size_t size,
+                      int release_eventfd)
 {
   if (!publisher || !ros_message || !vector_member || dmabuf_fd < 0) { errno = EINVAL; return -1; }
   auto info = static_cast<RosePublisherInfo *>(publisher->data);
@@ -994,6 +999,24 @@ int rose_adopt_dmabuf(const rmw_publisher_t * publisher, void * ros_message,
   im.fd = dmabuf_fd;
   im.size = size;
   if (ioctl(info->ctx->rose_fd, ROSE_IMPORT_DMABUF, &im) < 0) { return -1; }   // errno from the kernel
+  if (release_eventfd >= 0) {
+    struct rose_slot_watch w;
+    memset(&w, 0, sizeof(w));
+    w.node_id = (uint32_t)loan.arena_node;
+    w.slot_id = im.slot_id;
+    w.eventfd = release_eventfd;
+    if (ioctl(info->ctx->rose_fd, ROSE_SLOT_WATCH, &w) < 0) {
+      // Undo the import: the caller asked for a notification it will not get.
+      const int e = errno;
+      struct rose_p2_free fr;
+      memset(&fr, 0, sizeof(fr));
+      fr.node_id = (uint32_t)loan.arena_node;
+      fr.payload_off = im.payload_off;
+      ioctl(info->ctx->rose_fd, ROSE_FREE_SLOT, &fr);
+      errno = e;
+      return -1;
+    }
+  }
 
   uint8_t * at = reinterpret_cast<uint8_t *>(
     (uintptr_t)(ROSE_NODE_BASE_VADDR(loan.arena_node) + im.payload_off));

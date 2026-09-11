@@ -39,6 +39,7 @@ kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Make
                  test_fence.c — PUBLISH_FENCED against sw_sync fences (deferred, immediate, timeout)
                  test_graph.c — GET_TOPICS: the ROSE-native topic list with types and counts
                  test_reader_export.c — a subscriber exports a taken message to a device (READER)
+                 test_watch.c — SLOT_WATCH: the release eventfd fires exactly when a slot is reclaimed
                  bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
                  bench_v4l2.c — the same against a V4L2 capture device
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
@@ -105,7 +106,7 @@ when you run that probe. Other kernel-side targets:
 
 | target | builds |
 |---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence`, `test_graph`, `test_reader_export` (ioctl-level checks, run with `sudo`) |
+| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence`, `test_graph`, `test_reader_export`, `test_watch` (ioctl-level checks, run with `sudo`) |
 | `make bench` | `bench_dmabuf`, `bench_v4l2` |
 | `make dmatest` | the modules plus `rose_dmatest_tool` |
 | `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
@@ -208,11 +209,16 @@ imports the device's dma-buf into the publisher's band and points that vector
 member of a loaned message at the pages, so the ordinary
 `publish(std::move(loaned))` references them without a copy and the kernel
 takes over the buffer's lifetime with the publish. The vector must still be
-empty, must not be resized afterwards, and the device must not reuse the buffer
-until the message has been consumed, which the application cannot observe, so a
-buffer pool deeper than the QoS depth is the rule. `test/rose_tl_test`'s
-`adopt_talker` does this with udmabuf standing in for the device, and
-`tl_listener` verifies every byte.
+empty and must not be resized afterwards, and the device must not write into
+the buffer again until the message has been consumed. The last argument, a
+release eventfd, is how the application knows: `ROSE_SLOT_WATCH` arms it and
+the kernel writes 1 to it once, when the slot is reclaimed - every subscriber
+has returned the message, retention has let go, no device fd holds it, and the
+import has been handed back to the exporter. Requeue the driver's buffer only
+after that and a buffer ring is safe with no depth heuristic. `test/rose_tl_test`'s
+`adopt_talker` does this with udmabuf standing in for the device (`--pool=N`
+reuses a ring of N buffers on that signal), and `tl_listener` verifies every
+byte.
 
 The other direction, a device that *consumes* messages, needs no copy into a
 device input buffer either: `rose_export_taken_dmabuf(subscription, msg)` on a
@@ -258,6 +264,11 @@ ros2 run rose_tl_test tl_listener --depth=10 --secs=5
 ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test adopt_talker --depth=5 --count=4 &
 sleep 3
 ros2 run rose_tl_test tl_listener --depth=10 --secs=3
+
+# The same with a device ring of 6 buffers reused on the release signal: with
+# depth 5, buffer i is written again only after message i has been evicted from
+# retention. Expect "N buffer reuses after release" and no timeout.
+ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test adopt_talker --depth=5 --count=12 --pool=6
 
 # A subscriber handing each message to a device: export_listener exports the
 # taken payload as a dma-buf and verifies the bytes through it. Works against
