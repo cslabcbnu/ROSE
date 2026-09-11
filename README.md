@@ -448,6 +448,10 @@ evaluation. Sections refer to the parameter or design choice they justify.
 
 ### Huge-page zone (`huge_mb`)
 
+Design, the full set of measurements (including the paper's W4a/W4d cells and
+an Autoware run, where end-to-end latency does not move) and the resulting
+recommendation are in [docs/hugepage.md](docs/hugepage.md).
+
 The test talker/listener pair (3 MB PointCloud2, TRANSIENT_LOCAL depth 5,
 30 messages at 10 Hz, `perf stat` over each whole process including startup),
 `huge_mb=0` against the default 64, one run each after a warm-up run:
