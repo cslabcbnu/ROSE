@@ -257,7 +257,7 @@ struct rose_get_topics {
 #define ROSE_P2_META_OFF     0x0                      /* [0 .. 4KB) header */
 #define ROSE_P2_META_SIZE    0x1000
 #define ROSE_P2_LUT_OFF      ROSE_P2_META_SIZE        /* page->slot LUT */
-#define ROSE_P2_SLOT_NONE    0xFFFF                   /* LUT empty marker */
+#define ROSE_P2_SLOT_NONE    0xFFFFFFFFu               /* LUT empty marker */
 
 /* Allocations of at least this size are routed to the node arena; smaller ones
  * go to libc. Defined here so the kernel and the heap hook agree.

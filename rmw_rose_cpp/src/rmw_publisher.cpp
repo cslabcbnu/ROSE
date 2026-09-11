@@ -99,7 +99,7 @@ rmw_create_publisher(
   // downgraded, with a warning (rose_endpoint.hpp).
   rose::warn_qos_downgrade(*qos_profile, topic_name, "publisher");
   ti.qos.history = ROSE_HISTORY_KEEP_LAST;
-  ti.qos.depth = qos_profile->depth ? (uint32_t)qos_profile->depth : 1;
+  ti.qos.depth = rose::ring_depth_for(*qos_profile);
   ti.qos.reliability = ROSE_RELIABILITY_BEST_EFFORT;
   // A TRANSIENT_LOCAL publisher makes the kernel pin its last messages so a
   // late joiner gets them, with no copy and no history cache. Anything else
@@ -136,7 +136,7 @@ rmw_create_publisher(
   info->topic.topic_id = ti.topic_id;
   info->topic.ring_depth = ti.ring_depth;
   info->topic.durability = ti.qos.durability;   // actual, see RoseTopicMap
-  info->req_depth = ti.qos.depth;   // already clamped to >= 1 above
+  info->req_depth = ti.qos.depth;   // 0 = kernel default; get_actual_qos prefers ring_depth
   info->topic.fixed_size = ti.fixed_size;
   info->topic.seg_size = ti.seg_size;
 
