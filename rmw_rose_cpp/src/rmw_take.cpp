@@ -457,3 +457,68 @@ rmw_return_loaned_message_from_subscription(
 }
 
 }  // extern "C"
+
+/* Export the payload of a message this subscription has taken as a read-only
+ * dma-buf, so a device can consume the message where it lies - an accelerator
+ * reading its input straight out of topic memory, with no copy into a runtime
+ * buffer. The counterpart of rose_export_loaned_dmabuf() on the publisher side:
+ * that one hands a device a slot to fill, this one hands a device a message to
+ * read. The message must have come from rmw_take_loaned_message (the zero-copy
+ * take; a fallback copy has no arena pages and is refused with ENODATA), and
+ * the fd may outlive the loan: the kernel pins the payload until the device
+ * closes it, so a slow device holds the publisher's arena like a slow reader.
+ * Whether the payload sits in the publisher's slot, a slot it references, or a
+ * buffer it adopted from another device makes no difference here.
+ *
+ * Returns the fd, or -1 with errno: ENOENT (not a loaned message of this
+ * subscription), ENODATA (no arena-resident payload), ENOTSUP (module without
+ * reader export), EPERM/EINVAL from the kernel. Resolve it through a handle on
+ * the loaded rmw (dlopen RTLD_NOLOAD + dlsym), as for the other entry points. */
+extern "C" __attribute__((visibility("default")))
+int rose_export_taken_dmabuf(const rmw_subscription_t * subscription,
+                             const void * loaned_message)
+{
+  if (!subscription || !loaned_message) { errno = EINVAL; return -1; }
+  auto info = static_cast<RoseSubscriptionInfo *>(subscription->data);
+  if (!info || !info->ctx || !info->members) { errno = EINVAL; return -1; }
+  if (!(info->ctx->kernel.features & ROSE_FEAT_READER_EXPORT)) { errno = ENOTSUP; return -1; }
+
+  RoseSubscriptionInfo::Loan loan;
+  {
+    std::lock_guard<std::mutex> lock(info->loans_mutex);
+    auto it = info->loans.find(const_cast<void *>(loaned_message));
+    if (it == info->loans.end()) { errno = ENOENT; return -1; }
+    loan = it->second;
+  }
+  if (loan.owned) { errno = ENODATA; return -1; }   // rmw-built copy, not arena bytes
+
+  // The payload: a fixed uint8[N] inline in the struct, or the live extent of
+  // the message's largest primitive sequence.
+  const uint8_t * obj = static_cast<const uint8_t *>(loaned_message);
+  const uint8_t * ptr = nullptr;
+  uint64_t len = 0;
+  const uint64_t pay_off = rose::payload_member_offset(info->members);
+  if (pay_off) {
+    ptr = obj + pay_off;
+    len = info->members->size_of_ - pay_off;
+  } else {
+    ptr = rose::live_payload_span(info->members, obj, &len);
+  }
+  if (!ptr || !len) { errno = ENODATA; return -1; }
+
+  const uint64_t base = ROSE_NODE_BASE_VADDR(loan.src_node_id);
+  const uint64_t v = (uint64_t)(uintptr_t)ptr;
+  if (v < base || v >= base + ROSE_NODE_STRIDE) { errno = EFAULT; return -1; }
+  const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+  if ((v - base) % page) { errno = EPROTO; return -1; }   // publish aligns payloads
+
+  struct rose_p2_dmabuf ex;
+  memset(&ex, 0, sizeof(ex));
+  ex.node_id = loan.src_node_id;
+  ex.slot_id = loan.slot_id;
+  ex.flags = ROSE_DMABUF_SUBRANGE | ROSE_DMABUF_READER;
+  ex.payload_off = v - base;
+  ex.size = (len + page - 1) & ~(page - 1);
+  if (ioctl(info->ctx->rose_fd, ROSE_EXPORT_DMABUF, &ex) < 0) { return -1; }
+  return ex.fd;
+}

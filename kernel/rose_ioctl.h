@@ -158,6 +158,7 @@ struct rose_topic_info {
 #define ROSE_FEAT_POISON        (1u << 7)  /* freed pages filled with 0x5A */
 #define ROSE_FEAT_FENCED_PUBLISH (1u << 8) /* ROSE_PUBLISH_FENCED available */
 #define ROSE_FEAT_GRAPH         (1u << 9)  /* ROSE_GET_TOPICS available */
+#define ROSE_FEAT_READER_EXPORT (1u << 10) /* ROSE_DMABUF_READER export */
 
 struct rose_query {
 	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */
@@ -435,6 +436,20 @@ struct rose_topic_counts {
  * boundary within the slot; rmw_rose_cpp does that when it hands out a loan.
  */
 #define ROSE_DMABUF_SUBRANGE  0x1u
+/*
+ * A SUBSCRIBER exporting a message it has taken, so a device can read the
+ * message where it lies (an accelerator's input, for instance). The caller need
+ * not own the node: it must hold a subscription on the topic of the master slot
+ * named by slot_id, which must be a published (COMMITTED or ZOMBIE) message.
+ * Requires SUBRANGE, and payload_off is then the BAND offset of the payload as
+ * the reader sees it (vaddr - ROSE_NODE_BASE_VADDR(node)), because the payload
+ * may lie in the master slot, in a slot the master references, or in the import
+ * window. The slot that actually holds the payload is pinned and reported back
+ * in slot_id; the fd is read-only. The pin keeps the pages alive after the
+ * reader returns the message, until the device closes the fd - so a slow device
+ * holds the publisher's arena, exactly as a slow reader would.
+ */
+#define ROSE_DMABUF_READER    0x2u
 
 struct rose_p2_dmabuf {
 	__u32 node_id;       /* in:  node owning the arena (owned by this fd) */
