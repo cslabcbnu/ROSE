@@ -33,7 +33,7 @@ dmatest: all rose_dmatest_tool
 rose_dmatest_tool: rose_dmatest_tool.c rose_dmatest.h rose_ioctl.h
 	$(CC) -O2 -Wall -Wextra -I. $< -o $@
 
-TESTS = test_dmabuf test_multirel test_owner test_query
+TESTS = test_dmabuf test_multirel test_owner test_query test_types
 BENCH = bench_dmabuf bench_v4l2
 
 tests: $(TESTS)

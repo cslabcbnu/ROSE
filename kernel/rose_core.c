@@ -271,6 +271,7 @@ struct rose_topic {
 	int    id;
 	char   name[ROSE_TOPIC_NAME_MAX];
 	char   type_name[ROSE_MAX_TYPE_NAME];
+	u64    layout_hash;              /* type identity, see rose_topic_type_clash */
 	struct rose_qos qos;
 
 	struct rose_pubentry *entries;   /* global publish ring */
@@ -966,6 +967,7 @@ static struct rose_topic *rose_find_topic_locked(const char *name)
 
 static struct rose_topic *rose_alloc_topic_locked(const char *name,
 						  const char *type_name,
+						  u64 layout_hash,
 						  const struct rose_qos *qos)
 {
 	int i;
@@ -983,6 +985,7 @@ static struct rose_topic *rose_alloc_topic_locked(const char *name,
 		strscpy(t->name, name, ROSE_TOPIC_NAME_MAX);
 		if (type_name)
 			strscpy(t->type_name, type_name, ROSE_MAX_TYPE_NAME);
+		t->layout_hash = layout_hash;
 		if (qos)
 			t->qos = *qos;
 
@@ -1004,6 +1007,34 @@ static struct rose_topic *rose_alloc_topic_locked(const char *name,
 	return NULL;
 }
 
+/* Type identity of a topic label. The first endpoint that names a type or a
+ * layout hash fixes it; a later endpoint must match or is refused, so two
+ * message types never share a ring. Empty / zero means unknown (raw ioctl
+ * tools) and is accepted, and a known value fills an unknown one in. Caller
+ * holds g_topics_lock. On a clash the topic's identity is written into *info
+ * so the caller can report what it collided with. */
+static bool rose_topic_type_clash(struct rose_topic *t, struct rose_topic_info *info)
+{
+	if (info->type_name[0] && t->type_name[0] &&
+	    strcmp(info->type_name, t->type_name) != 0)
+		goto clash;
+	if (info->layout_hash && t->layout_hash &&
+	    info->layout_hash != t->layout_hash)
+		goto clash;
+	if (info->type_name[0] && !t->type_name[0])
+		strscpy(t->type_name, info->type_name, ROSE_MAX_TYPE_NAME);
+	if (info->layout_hash && !t->layout_hash)
+		t->layout_hash = info->layout_hash;
+	return false;
+clash:
+	pr_warn("ROSE: type clash on topic %s: has %s/%016llx, endpoint offers %s/%016llx\n",
+		t->name, t->type_name, (unsigned long long)t->layout_hash,
+		info->type_name, (unsigned long long)info->layout_hash);
+	strscpy(info->type_name, t->type_name, ROSE_MAX_TYPE_NAME);
+	info->layout_hash = t->layout_hash;
+	return true;
+}
+
 /* CREATE_TOPIC: find-or-create a topic label. There is no per-topic arena or
  * layout; the topic just needs to exist with a QoS-sized publish ring. */
 static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinfo)
@@ -1020,13 +1051,19 @@ static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinf
 	mutex_lock(&g_topics_lock);
 	t = rose_find_topic_locked(info.topic_name);
 	if (!t) {
-		t = rose_alloc_topic_locked(info.topic_name, info.type_name, &info.qos);
+		t = rose_alloc_topic_locked(info.topic_name, info.type_name,
+					    info.layout_hash, &info.qos);
 		if (!t) {
 			mutex_unlock(&g_topics_lock);
 			return -ENOMEM;
 		}
-		pr_info("ROSE: topic created [id=%d name=%s ring=%u durability=%u]\n",
-			t->id, t->name, t->entry_cap, t->qos.durability);
+		pr_info("ROSE: topic created [id=%d name=%s type=%s ring=%u durability=%u]\n",
+			t->id, t->name, t->type_name, t->entry_cap, t->qos.durability);
+	} else if (rose_topic_type_clash(t, &info)) {
+		mutex_unlock(&g_topics_lock);
+		if (copy_to_user(uinfo, &info, sizeof(info)))
+			return -EFAULT;
+		return -EPROTO;
 	} else {
 		/* Retention is a publisher-side promise, so a publisher declaring
 		 * TRANSIENT_LOCAL upgrades a topic label that was created volatile
@@ -1089,15 +1126,22 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
 	info.topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
+	info.type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
 
 	mutex_lock(&g_topics_lock);
 	t = rose_find_topic_locked(info.topic_name);
 	if (!t) {
-		t = rose_alloc_topic_locked(info.topic_name, info.type_name, &info.qos);
+		t = rose_alloc_topic_locked(info.topic_name, info.type_name,
+					    info.layout_hash, &info.qos);
 		if (!t) {
 			mutex_unlock(&g_topics_lock);
 			return -ENOMEM;
 		}
+	} else if (rose_topic_type_clash(t, &info)) {
+		mutex_unlock(&g_topics_lock);
+		if (copy_to_user(uinfo, &info, sizeof(info)))
+			return -EFAULT;
+		return -EPROTO;
 	}
 	mutex_unlock(&g_topics_lock);
 

@@ -91,6 +91,7 @@ rmw_create_publisher(
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
   rose::type_name_of(members, ti.type_name, sizeof(ti.type_name));
+  ti.layout_hash = rose::layout_hash_of(members);
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
   ti.seg_size = rose::estimate_seg_size(members);
@@ -108,15 +109,19 @@ rmw_create_publisher(
       ? ROSE_DURABILITY_TRANSIENT_LOCAL
       : ROSE_DURABILITY_VOLATILE;
 
+  char wanted_type[ROSE_MAX_TYPE_NAME];
+  memcpy(wanted_type, ti.type_name, sizeof(wanted_type));
   if (ioctl(ctx->rose_fd, ROSE_CREATE_TOPIC, &ti) < 0) {
-    int e = errno;
-    fprintf(stderr,
-            "[rose] CREATE_TOPIC failed topic='%s' errno=%d (%s) "
-            "sizeof(ti)=%zu fixed=%lu seg=%lu depth=%u\n",
-            topic_name, e, strerror(e), sizeof(ti),
-            (unsigned long)ti.fixed_size, (unsigned long)ti.seg_size,
-            ti.qos.depth);
-    RMW_SET_ERROR_MSG("ROSE_CREATE_TOPIC ioctl failed");
+    const int e = errno;
+    if (e == EPROTO) {
+      // The kernel wrote the topic's identity back into ti.
+      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+        "topic %s already carries type %s (layout %016llx); this publisher's %s does not match",
+        topic_name, ti.type_name, (unsigned long long)ti.layout_hash, wanted_type);
+    } else {
+      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+        "ROSE_CREATE_TOPIC failed for %s: %s", topic_name, strerror(e));
+    }
     return nullptr;
   }
 

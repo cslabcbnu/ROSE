@@ -28,3 +28,4 @@ kernel/test_owner
 kernel/test_multirel
 kernel/bench_v4l2
 kernel/test_query
+kernel/test_types

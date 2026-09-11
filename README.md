@@ -35,6 +35,7 @@ kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Make
                  test_multirel.c — publisher/topic relationships beyond 1:1
                  test_owner.c — fd-ownership refusals (destroy/unsubscribe/return by a foreign fd)
                  test_query.c — ROSE_QUERY: ABI signature and geometry against the header
+                 test_types.c — type identity: a second message type on a topic is refused
                  bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
                  bench_v4l2.c — the same against a V4L2 capture device
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
@@ -101,7 +102,7 @@ when you run that probe. Other kernel-side targets:
 
 | target | builds |
 |---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query` (ioctl-level checks, run with `sudo`) |
+| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types` (ioctl-level checks, run with `sudo`) |
 | `make bench` | `bench_dmabuf`, `bench_v4l2` |
 | `make dmatest` | the modules plus `rose_dmatest_tool` |
 | `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
@@ -230,6 +231,10 @@ sudo ./test_owner
 # The loaded module's ABI signature and geometry agree with this header and
 # with its module parameters.
 sudo ./test_query
+
+# The first endpoint on a topic fixes its type; a second type is refused with
+# EPROTO and told what the topic carries.
+sudo ./test_types
 ```
 
 `run_soak_1mb.sh` and `run_stress_poison.sh` exercise sustained publishing under
@@ -260,6 +265,12 @@ Load-bearing for anyone running this.
   does, until all its input clouds arrive — reads memory whose loan is already
   back. The quarantine bounds the window; it does not close it. Leave
   `ROS_DISABLE_LOANED_MESSAGES` unset for anything load-bearing.
+- **One message type per topic, enforced.** Every endpoint sends the kernel its
+  ROS type name and a hash of its introspection layout; the first fixes the
+  topic's identity and a later endpoint that differs is refused (`EPROTO`, with
+  the topic's type in the error). This is what makes reading another process's
+  bytes through a pointer safe. It also refuses a C-typesupport (rclpy) endpoint
+  against a C++ one on the same topic, because their memory layouts differ.
 - **QoS is depth and durability only.** RELIABLE is downgraded to best-effort and
   KEEP_ALL to KEEP_LAST with the requested depth. Each downgrade logs a warning
   once per endpoint when the publisher or subscription is created, and

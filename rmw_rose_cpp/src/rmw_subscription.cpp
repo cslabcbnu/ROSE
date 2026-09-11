@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <errno.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -85,6 +86,7 @@ rmw_create_subscription(
   memset(&ti, 0, sizeof(ti));
   strncpy(ti.topic_name, topic_name, ROSE_TOPIC_NAME_MAX - 1);
   rose::type_name_of(members, ti.type_name, sizeof(ti.type_name));
+  ti.layout_hash = rose::layout_hash_of(members);
   ti.node_id = node_info->node_id;
   ti.fixed_size = members->size_of_;
   ti.seg_size = rose::estimate_seg_size(members);
@@ -103,9 +105,20 @@ rmw_create_subscription(
       : ROSE_DURABILITY_VOLATILE;
   ti.eventfd = efd;
 
+  char wanted_type[ROSE_MAX_TYPE_NAME];
+  memcpy(wanted_type, ti.type_name, sizeof(wanted_type));
   if (ioctl(ctx->rose_fd, ROSE_SUBSCRIBE, &ti) < 0) {
+    const int e = errno;
     close(efd);
-    RMW_SET_ERROR_MSG("ROSE_SUBSCRIBE ioctl failed");
+    if (e == EPROTO) {
+      // The kernel wrote the topic's identity back into ti.
+      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+        "topic %s already carries type %s (layout %016llx); this subscription's %s does not match",
+        topic_name, ti.type_name, (unsigned long long)ti.layout_hash, wanted_type);
+    } else {
+      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+        "ROSE_SUBSCRIBE failed for %s: %s", topic_name, strerror(e));
+    }
     return nullptr;
   }
 
