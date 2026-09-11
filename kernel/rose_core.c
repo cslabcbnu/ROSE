@@ -86,7 +86,7 @@ MODULE_VERSION("1.1");
 
 #define DEVICE_NAME   "rose"
 #define MAX_NODES     ROSE_MAX_NODES          /* 256; sized by the vaddr region */
-#define MAX_TOPICS    ROSE_MAX_GRAPH_TOPICS   /* 1024 */
+#define MAX_TOPICS    ROSE_MAX_TOPICS         /* 1024 */
 
 /* Slot search policy. First-fit by default: next-fit's forward-only hint made
  * every publish touch fresh arena pages, and the first-touch faults dominated
@@ -3016,7 +3016,8 @@ static int rose_query(struct rose_query __user *uarg)
 	memset(&q, 0, sizeof(q));
 	q.abi_signature  = rose_abi_signature();
 	q.abi_version    = ROSE_ABI_VERSION;
-	q.features       = ROSE_FEAT_DMABUF_IMPORT | ROSE_FEAT_FENCED_PUBLISH;
+	q.features       = ROSE_FEAT_DMABUF_IMPORT | ROSE_FEAT_FENCED_PUBLISH |
+			   ROSE_FEAT_GRAPH;
 	if (pfn_map) {
 		/* The page-backed A/B mode can neither export dma-bufs nor detect
 		 * an in-place rewrite of a retained message. */
@@ -3045,6 +3046,61 @@ static int rose_query(struct rose_query __user *uarg)
 	q.retain_bytes     = (u64)retain_mb << 20;
 
 	if (copy_to_user(uarg, &q, sizeof(q)))
+		return -EFAULT;
+	return 0;
+}
+
+/* GET_TOPICS: the ROSE-native topic graph, for the rmw to merge into what its
+ * delegate reports. Writes up to capacity entries; count is the live total so
+ * the caller can grow and retry. Not a hot path. */
+static int rose_get_topics(struct rose_get_topics __user *uarg)
+{
+	struct rose_get_topics gt;
+	struct rose_graph_topic __user *out;
+	struct rose_graph_topic *e;
+	u32 count = 0, written = 0;
+	int i, ret = 0;
+
+	if (copy_from_user(&gt, uarg, sizeof(gt)))
+		return -EFAULT;
+	out = (struct rose_graph_topic __user *)(uintptr_t)gt.entries;
+	if (gt.capacity && !out)
+		return -EINVAL;
+	e = kzalloc(sizeof(*e), GFP_KERNEL);
+	if (!e)
+		return -ENOMEM;
+
+	mutex_lock(&g_topics_lock);
+	for (i = 0; i < MAX_TOPICS; i++) {
+		struct rose_topic *t = &g_topics[i];
+
+		if (!t->valid)
+			continue;
+		count++;
+		if (written >= gt.capacity)
+			continue;
+		memset(e, 0, sizeof(*e));
+		e->topic_id = t->id;
+		strscpy(e->name, t->name, ROSE_TOPIC_NAME_MAX);
+		strscpy(e->type_name, t->type_name, ROSE_MAX_TYPE_NAME);
+		mutex_lock(&t->lock);
+		e->publisher_count  = (u32)max(t->pub_count, 0);
+		e->subscriber_count = (u32)max(t->sub_count, 0);
+		e->durability       = t->qos.durability;
+		mutex_unlock(&t->lock);
+		if (copy_to_user(&out[written], e, sizeof(*e))) {
+			ret = -EFAULT;
+			break;
+		}
+		written++;
+	}
+	mutex_unlock(&g_topics_lock);
+	kfree(e);
+	if (ret)
+		return ret;
+
+	gt.count = count;
+	if (copy_to_user(uarg, &gt, sizeof(gt)))
 		return -EFAULT;
 	return 0;
 }
@@ -3433,6 +3489,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_TOPIC_COUNTS:   return rose_topic_counts(f, uarg);
 	case ROSE_QUERY:          return rose_query(uarg);
 	case ROSE_PUBLISH_FENCED: return rose_publish_fenced(f, uarg);
+	case ROSE_GET_TOPICS:     return rose_get_topics(uarg);
 	case ROSE_PUBLISH_P2:     return rose_publish(f, uarg);
 	case ROSE_TAKE_P2:        return rose_take(f, uarg);
 	case ROSE_RETURN_SLOT_P2: return rose_return_slot(f, uarg);
