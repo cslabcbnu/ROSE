@@ -39,6 +39,10 @@
 #include <linux/iosys-map.h>
 #include <linux/highmem.h>      /* {invalidate,flush}_kernel_vmap_range */
 #include <linux/list.h>
+#include <linux/sync_file.h>
+#include <linux/dma-fence.h>
+#include <linux/workqueue.h>
+#include <linux/sched/mm.h>
 
 #include "rose_ioctl.h"
 
@@ -117,16 +121,10 @@ MODULE_PARM_DESC(arena_mb,
  * is not held for late joiners. See rose_retain_slot_pin(). */
 #define ROSE_RETAIN_MAX_MASTERS  8
 
-/* Slot lifecycle:
+/* Slot lifecycle (enum rose_p2_state, rose_ioctl.h):
  *   FREE -> BORROWED (alloc) -> COMMITTED (publish) -> ZOMBIE (freed while
  *   still referenced) -> FREE.
  * ZOMBIE defers reclaim until ref_count and unrecv_subs both reach zero. */
-enum rose_p2_state {
-	ROSE_S_FREE = 0,
-	ROSE_S_BORROWED,
-	ROSE_S_COMMITTED,
-	ROSE_S_ZOMBIE,
-};
 
 struct rose_slot {
 	u32   state;
@@ -1483,16 +1481,16 @@ static void rose_retain_trim(struct rose_topic *t)
 /* Revoke write access to a retained range in the publisher's own mapping, so a
  * later in-place rewrite traps into mkwrite instead of corrupting a snapshot.
  *
- * Runs in the publisher's syscall context, so current->mm is the mapping to
- * protect. Zapping PTEs suffices: rose_vm_ops sets .pfn_mkwrite, so
+ * mm is the publisher's mapping: current->mm from the publish syscall, or the
+ * mapping a fenced publish saved for its worker. Zapping PTEs suffices: rose_vm_ops sets .pfn_mkwrite, so
  * vma_wants_writenotify() is true and the re-fault installs a read-only PTE.
  *
  * Takes mmap_lock, so no node or topic lock may be held - rose_pfn_mkwrite()
  * takes the node lock under mmap_lock, and that one direction is what avoids
  * the deadlock. */
-static void rose_retain_wrprotect(struct rose_node *n, u64 virt_off, u64 size)
+static void rose_retain_wrprotect(struct mm_struct *mm, struct rose_node *n,
+				  u64 virt_off, u64 size)
 {
-	struct mm_struct *mm = current->mm;
 	unsigned long addr = (unsigned long)(ROSE_NODE_BASE_VADDR(n->id) + virt_off);
 	unsigned long len = (unsigned long)ALIGN(size, PAGE_SIZE);
 	struct vm_area_struct *vma;
@@ -1683,9 +1681,10 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
  * publish leaves no ring entry and no pins. If the ring is about to overwrite a
  * still-live entry, its unreceived-subscriber pins are settled first - this is
  * the last moment that entry's slot identity is known. */
-static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
+static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
+			   struct mm_struct *mm)
 {
-	struct rose_p2_publish p;
+	struct rose_p2_publish p = *pp;
 	u64 arena_off;
 	struct rose_node *n = NULL;
 	struct rose_topic *t;
@@ -1699,8 +1698,6 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	int retain_n = 0;
 	int i, live_subs = 0, ret = 0;
  
-	if (copy_from_user(&p, uarg, sizeof(p)))
-		return -EFAULT;
 	if (p.topic_id >= MAX_TOPICS)
 		return -EINVAL;
 	if (p.ref_count > ROSE_P2_MAX_REFS)
@@ -1896,17 +1893,161 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 	 * property: from now on the publisher cannot touch these bytes without
 	 * the kernel finding out. */
 	for (i = 0; i < retain_n; i++)
-		rose_retain_wrprotect(n, retain_r[i].off, retain_r[i].size);
+		rose_retain_wrprotect(mm, n, retain_r[i].off, retain_r[i].size);
 
-	p.seq = seq;
-	if (copy_to_user(uarg, &p, sizeof(p)))
-		return -EFAULT;
+	pp->seq = seq;
 	return 0;
  
 out_locked:
 	mutex_unlock(&n->lock);
 	mutex_unlock(&t->lock);
 	return ret;
+}
+
+static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
+{
+	struct rose_p2_publish p;
+	int ret;
+
+	if (copy_from_user(&p, uarg, sizeof(p)))
+		return -EFAULT;
+	ret = rose_do_publish(f, &p, current->mm);
+	if (ret)
+		return ret;
+	if (copy_to_user(uarg, &p, sizeof(p)))
+		return -EFAULT;
+	return 0;
+}
+
+/* ── PUBLISH_FENCED ──
+ *
+ * A publish that waits for a dma_fence. The request is validated in the
+ * caller's context, then a worker waits on the fence and runs the ordinary
+ * publish with the caller's fd (for the ownership checks and the PUB_RELEASE
+ * accounting) and mm (for retention write-protect). The worker blocks on the
+ * fence rather than using a fence callback: callbacks run in atomic context and
+ * publish takes mutexes, and blocking gives the timeout for free. One unbound
+ * workqueue, so a slow device stalls only its own publish. */
+struct rose_fenced_pub {
+	struct work_struct work;
+	struct dma_fence *fence;
+	struct file *f;          /* publisher's fd, held until the publish is done */
+	struct mm_struct *mm;    /* publisher's mapping, held likewise */
+	struct rose_p2_publish p;
+	u32 timeout_ms;
+};
+
+static struct workqueue_struct *rose_fence_wq;
+
+/* The fence failed or the publish did: drop the slot as the caller asked
+ * (PUB_RELEASE), so a dropped frame is not also a leaked slot. */
+static void rose_fenced_abort(struct file *f, struct rose_p2_publish *p)
+{
+	struct rose_node *n = rose_get_owned_node(f, p->node_id);
+
+	if (!n || !(p->flags & ROSE_P2_PUB_RELEASE))
+		return;
+	mutex_lock(&n->lock);
+	if (p->slot_id < n->slot_cap &&
+	    n->slots[p->slot_id].state == ROSE_S_BORROWED)
+		rose_slot_release_owner(n, &n->slots[p->slot_id]);
+	mutex_unlock(&n->lock);
+}
+
+static void rose_fenced_work(struct work_struct *w)
+{
+	struct rose_fenced_pub *fp = container_of(w, struct rose_fenced_pub, work);
+	long left;
+	int ret;
+
+	left = dma_fence_wait_timeout(fp->fence, false,
+				      msecs_to_jiffies(fp->timeout_ms));
+	if (left <= 0 || dma_fence_get_status(fp->fence) < 0) {
+		pr_warn_ratelimited("ROSE: fenced publish dropped [topic=%u node=%u slot=%u: %s]\n",
+				    fp->p.topic_id, fp->p.node_id, fp->p.slot_id,
+				    left == 0 ? "fence timeout" :
+				    left < 0 ? "fence wait failed" : "fence signalled an error");
+		rose_fenced_abort(fp->f, &fp->p);
+	} else {
+		ret = rose_do_publish(fp->f, &fp->p, fp->mm);
+		if (ret) {
+			pr_warn_ratelimited("ROSE: fenced publish failed [topic=%u node=%u slot=%u err=%d]\n",
+					    fp->p.topic_id, fp->p.node_id, fp->p.slot_id, ret);
+			rose_fenced_abort(fp->f, &fp->p);
+		}
+	}
+	dma_fence_put(fp->fence);
+	mmput(fp->mm);
+	fput(fp->f);
+	kfree(fp);
+}
+
+static int rose_publish_fenced(struct file *f,
+			       struct rose_p2_publish_fenced __user *uarg)
+{
+	struct rose_p2_publish_fenced pf;
+	struct dma_fence *fence;
+	struct rose_fenced_pub *fp;
+	struct rose_node *n;
+	int ret;
+
+	if (copy_from_user(&pf, uarg, sizeof(pf)))
+		return -EFAULT;
+	if (pf._pad)
+		return -EINVAL;
+	if (pf.pub.topic_id >= MAX_TOPICS || !g_topics[pf.pub.topic_id].valid)
+		return -EINVAL;
+	if (pf.pub.ref_count > ROSE_P2_MAX_REFS)
+		return -EINVAL;
+	if (pf.pub.flags & ~(u32)ROSE_P2_PUB_RELEASE)
+		return -EINVAL;
+	n = rose_get_owned_node(f, pf.pub.node_id);
+	if (!n)
+		return -ENODEV;
+	if (pf.pub.slot_id >= n->slot_cap)
+		return -EINVAL;
+	mutex_lock(&n->lock);
+	ret = n->slots[pf.pub.slot_id].state == ROSE_S_BORROWED ? 0 : -EINVAL;
+	mutex_unlock(&n->lock);
+	if (ret)
+		return ret;
+
+	fence = sync_file_get_fence(pf.fence_fd);
+	if (!fence)
+		return -EBADF;
+	if (!pf.timeout_ms)
+		pf.timeout_ms = 1000;
+
+	if (dma_fence_is_signaled(fence)) {
+		/* Nothing to wait for: publish now, in the caller's context. */
+		ret = dma_fence_get_status(fence) < 0 ? -EIO : 0;
+		dma_fence_put(fence);
+		if (ret)
+			return ret;
+		ret = rose_do_publish(f, &pf.pub, current->mm);
+		if (ret)
+			return ret;
+		pf.deferred = 0;
+		return copy_to_user(uarg, &pf, sizeof(pf)) ? -EFAULT : 0;
+	}
+
+	fp = kzalloc(sizeof(*fp), GFP_KERNEL);
+	if (!fp) {
+		dma_fence_put(fence);
+		return -ENOMEM;
+	}
+	INIT_WORK(&fp->work, rose_fenced_work);
+	fp->fence = fence;
+	fp->f = get_file(f);
+	fp->mm = current->mm;
+	mmget(fp->mm);
+	fp->p = pf.pub;
+	fp->timeout_ms = pf.timeout_ms;
+	queue_work(rose_fence_wq, &fp->work);
+
+	pf.pub.seq = 0;
+	pf.deferred = 1;
+	return copy_to_user(uarg, &pf, sizeof(pf)) ? -EFAULT : 0;
 }
  
 /* TAKE_P2: pull the next unread entry for a subscriber. Returns node/slot/vaddr
@@ -2875,7 +3016,7 @@ static int rose_query(struct rose_query __user *uarg)
 	memset(&q, 0, sizeof(q));
 	q.abi_signature  = rose_abi_signature();
 	q.abi_version    = ROSE_ABI_VERSION;
-	q.features       = ROSE_FEAT_DMABUF_IMPORT;
+	q.features       = ROSE_FEAT_DMABUF_IMPORT | ROSE_FEAT_FENCED_PUBLISH;
 	if (pfn_map) {
 		/* The page-backed A/B mode can neither export dma-bufs nor detect
 		 * an in-place rewrite of a retained message. */
@@ -3291,6 +3432,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_FREE_SLOT:      return rose_free_slot(f, uarg);
 	case ROSE_TOPIC_COUNTS:   return rose_topic_counts(f, uarg);
 	case ROSE_QUERY:          return rose_query(uarg);
+	case ROSE_PUBLISH_FENCED: return rose_publish_fenced(f, uarg);
 	case ROSE_PUBLISH_P2:     return rose_publish(f, uarg);
 	case ROSE_TAKE_P2:        return rose_take(f, uarg);
 	case ROSE_RETURN_SLOT_P2: return rose_return_slot(f, uarg);
@@ -3330,9 +3472,15 @@ static int __init rose_init(void)
 	memset(g_nodes, 0, sizeof(g_nodes));
 	memset(g_topics, 0, sizeof(g_topics));
 
+	/* Unbound: a fenced publish blocks its worker on the device, and one slow
+	 * device must not hold up another topic's. */
+	rose_fence_wq = alloc_workqueue("rose_fence", WQ_UNBOUND, 0);
+	if (!rose_fence_wq)
+		return -ENOMEM;
+
 	ret = alloc_chrdev_region(&g_devno, 0, 1, DEVICE_NAME);
 	if (ret < 0)
-		return ret;
+		goto err_wq;
 
 	cdev_init(&g_cdev, &rose_fops);
 	g_cdev.owner = THIS_MODULE;
@@ -3386,12 +3534,18 @@ err_class:
 	cdev_del(&g_cdev);
 err_cdev:
 	unregister_chrdev_region(g_devno, 1);
+err_wq:
+	destroy_workqueue(rose_fence_wq);
 	return ret;
 }
 
 static void __exit rose_exit(void)
 {
 	int i, s;
+
+	/* Pending fenced publishes hold their fd, so the module cannot be unloading
+	 * with any outstanding; this only tears the queue down. */
+	destroy_workqueue(rose_fence_wq);
 
 	for (i = 0; i < MAX_TOPICS; i++) {
 		struct rose_topic *t = &g_topics[i];

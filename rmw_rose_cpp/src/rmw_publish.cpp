@@ -331,6 +331,7 @@ struct PubLoan {
   uint8_t * payload;      // slot base (header lives here)
   uint64_t loan_at;       // object offset within the slot
   int arena_node;
+  int fence_fd = -1;      // sync_file the publish waits on (rose_attach_fence), or -1
 };
 std::mutex & pub_loans_mutex()
 {
@@ -660,7 +661,19 @@ rmw_publish_loaned_message(
   pm.ref_count = 0;
   pm.flags |= ROSE_P2_PUB_RELEASE;
 
-  if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
+  if (loan.fence_fd >= 0) {
+    /* rose_attach_fence: the kernel publishes when the device signals and
+     * holds its own reference on the fence, so ours closes here. On refusal
+     * the loan, fence included, goes back to the caller. */
+    struct rose_p2_publish_fenced pf;
+    memset(&pf, 0, sizeof(pf));
+    pf.pub = pm;
+    pf.fence_fd = loan.fence_fd;
+    if (ioctl(fd, ROSE_PUBLISH_FENCED, &pf) < 0) {
+      return refuse("ROSE_PUBLISH_FENCED failed (publish_loaned)");
+    }
+    close(loan.fence_fd);
+  } else if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
     return refuse("ROSE_PUBLISH_P2 failed (publish_loaned)");
   }
   /* Only on success. Every refusal above leaves the window open, because the caller
@@ -698,6 +711,9 @@ rmw_return_loaned_message_from_publisher(
     }
     loan = it->second;
     pub_loans().erase(it);
+  }
+  if (loan.fence_fd >= 0) {
+    close(loan.fence_fd);   // the publish it was meant for is not happening
   }
   /* fini BEFORE carve_end, and the order is not cosmetic: the destructors free the
    * vectors and strings the application built, and free() only knows to ignore those
@@ -847,4 +863,40 @@ int rose_export_loaned_dmabuf(const rmw_publisher_t * publisher,
     return -1;
   }
   return ex.fd;
+}
+
+/* Attach a sync_file fence to a loaned message. The next publish of that message
+ * (rclcpp's ordinary publish(std::move(loaned))) goes through ROSE_PUBLISH_FENCED:
+ * the kernel publishes the slot when the fence signals, so the application hands
+ * the loan to the device, receives the device's completion fence, attaches it and
+ * publishes without waiting - no CPU thread sits between the device finishing
+ * and subscribers being woken. Pairs with rose_export_loaned_dmabuf(), which is
+ * how the device got the slot in the first place. The fd is duplicated; the
+ * caller keeps and closes its own. A fence attached earlier is replaced.
+ *
+ * After the publish returns the application must not touch the message: the
+ * device may still be writing, and the kernel owns the slot from then on. A
+ * fence that never signals (or signals an error) drops the message, and the
+ * kernel logs one line.
+ *
+ * Returns 0, or -1 with errno: ENOENT (not a loaned message), ENOTSUP (the loaded
+ * module has no fenced publish), EBADF (bad fd). Resolved with dlsym like the
+ * export call, so a node still runs on any other rmw. */
+extern "C" __attribute__((visibility("default")))
+int rose_attach_fence(const rmw_publisher_t * publisher, void * ros_message,
+                      int sync_file_fd)
+{
+  if (!publisher || !ros_message || sync_file_fd < 0) { errno = EINVAL; return -1; }
+  auto info = static_cast<RosePublisherInfo *>(publisher->data);
+  if (!info || !info->ctx) { errno = EINVAL; return -1; }
+  if (!(info->ctx->kernel.features & ROSE_FEAT_FENCED_PUBLISH)) { errno = ENOTSUP; return -1; }
+  const int dup_fd = dup(sync_file_fd);
+  if (dup_fd < 0) { return -1; }   // errno from dup (EBADF)
+
+  LoanTableGuard lk;
+  auto it = pub_loans().find(ros_message);
+  if (it == pub_loans().end()) { close(dup_fd); errno = ENOENT; return -1; }
+  if (it->second.fence_fd >= 0) { close(it->second.fence_fd); }
+  it->second.fence_fd = dup_fd;
+  return 0;
 }

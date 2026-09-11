@@ -20,8 +20,8 @@
  * the shared topic label (CREATE_TOPIC, SUBSCRIBE) are open to any fd.
  *
  * Numbering: 1-5 node, topic and subscription labels; 6 QUERY (ABI and
- * geometry); 7-10 free; 11-12 legacy graph queries, unimplemented; 20+ the
- * node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
+ * geometry); 7 PUBLISH_FENCED; 8-10 free; 11-12 legacy graph queries,
+ * unimplemented; 20+ the node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
  * file let the rmw detect a header mismatch at startup.
  */
 #ifndef ROSE_IOCTL_H
@@ -156,6 +156,7 @@ struct rose_topic_info {
 #define ROSE_FEAT_STALE_DETECT  (1u << 5)  /* generation-encoded addresses */
 #define ROSE_FEAT_NEXTFIT       (1u << 6)  /* next-fit slot allocation */
 #define ROSE_FEAT_POISON        (1u << 7)  /* freed pages filled with 0x5A */
+#define ROSE_FEAT_FENCED_PUBLISH (1u << 8) /* ROSE_PUBLISH_FENCED available */
 
 struct rose_query {
 	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */
@@ -221,7 +222,7 @@ struct rose_graph_topics {
 #define ROSE_UNSUBSCRIBE     _IOW (ROSE_MAGIC, 5,  struct rose_topic_info)
 
 #define ROSE_QUERY           _IOR (ROSE_MAGIC, 6,  struct rose_query)
-/* 7-10 free (formerly the legacy topic-arena data plane) */
+/* 7 is ROSE_PUBLISH_FENCED, defined with the node-arena calls below; 8-10 free */
 
 #define ROSE_GET_NODES       _IOW (ROSE_MAGIC, 11, uintptr_t)
 #define ROSE_GET_TOPICS      _IOW (ROSE_MAGIC, 12, uintptr_t)
@@ -459,6 +460,16 @@ struct rose_p2_dmabuf {
  * to implement realloc() correctly. Without it the hook cannot know how many
  * bytes to carry across a resize, and its only honest options are to fail or to
  * lose data. */
+/* Slot lifecycle, as SLOT_INFO reports it:
+ *   FREE -> BORROWED (alloc) -> COMMITTED (publish) -> ZOMBIE (freed while
+ *   still referenced) -> FREE. */
+enum rose_p2_state {
+	ROSE_S_FREE = 0,
+	ROSE_S_BORROWED,
+	ROSE_S_COMMITTED,
+	ROSE_S_ZOMBIE,
+};
+
 struct rose_p2_slot_info {
 	__u32 node_id;       /* in:  node owning the arena (owned by this fd) */
 	__u32 slot_id;       /* out */
@@ -472,6 +483,32 @@ struct rose_p2_slot_info {
 
 #define ROSE_EXPORT_DMABUF   _IOWR(ROSE_MAGIC, 27, struct rose_p2_dmabuf)
 #define ROSE_IMPORT_DMABUF   _IOWR(ROSE_MAGIC, 28, struct rose_p2_dmabuf)
+
+/* ─────────────────────────────────────────────────────────────
+ * PUBLISH_FENCED: publish when a dma_fence signals.
+ *
+ * The export path hands a slot to a device as a dma-buf; the device reports
+ * completion as a sync_file. Passing that fd here lets the kernel publish the
+ * slot the moment the fence signals, so no CPU thread has to wait for the
+ * device and then issue PUBLISH_P2. Everything PUBLISH_P2 checks is checked
+ * up front (owner, slot BORROWED, topic, flags) so a bad request fails in the
+ * caller's context; the ring entry itself is made when the fence signals, with
+ * the sequence number assigned then (pub.seq comes back 0 and deferred 1). A
+ * fence that is already signalled publishes immediately (deferred 0, seq
+ * valid). A fence that signals with an error, or does not signal within
+ * timeout_ms (0 = 1000), drops the publish and releases the slot if
+ * ROSE_P2_PUB_RELEASE was set - the message never reaches subscribers, and
+ * the kernel logs one line. The slot stays BORROWED and owned by the caller
+ * until then, so the caller must not free or reuse it after this call.
+ * ───────────────────────────────────────────────────────────── */
+struct rose_p2_publish_fenced {
+	struct rose_p2_publish pub;  /* as PUBLISH_P2; pub.seq is 0 when deferred */
+	__s32 fence_fd;      /* in:  sync_file fd; the kernel takes its own reference */
+	__u32 timeout_ms;    /* in:  0 = 1000 */
+	__u32 deferred;      /* out: 1 = queued behind the fence, 0 = published now */
+	__u32 _pad;          /* zero */
+};
+#define ROSE_PUBLISH_FENCED  _IOWR(ROSE_MAGIC, 7,  struct rose_p2_publish_fenced)
 
 /* ─────────────────────────────────────────────────────────────
  * ABI signature: FNV-1a over every live ioctl command value (each encodes its
@@ -512,6 +549,7 @@ static inline __u32 rose_abi_signature(void)
 	h = rose_abi_mix(h, ROSE_SUBSCRIBE);
 	h = rose_abi_mix(h, ROSE_UNSUBSCRIBE);
 	h = rose_abi_mix(h, ROSE_QUERY);
+	h = rose_abi_mix(h, ROSE_PUBLISH_FENCED);
 	h = rose_abi_mix(h, ROSE_ALLOC_SLOT_P2);
 	h = rose_abi_mix(h, ROSE_FREE_SLOT);
 	h = rose_abi_mix(h, ROSE_PUBLISH_P2);
