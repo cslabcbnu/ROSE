@@ -470,6 +470,34 @@ halve. 26 of the 30 slots came from the zone: the first four went to 4 KB pages
 while the worker populated it, one fell back. 64 PMD mappings served what
 would have been about 26 x 768 x 2 PTE faults.
 
+Where the time goes, per 3 MB message (`lat_talker`/`lat_listener`, 20 Hz, 80
+messages, first 5 skipped, both processes pinned to one NUMA node; p50, us):
+
+| QoS | pages | fill (publisher writes the frame) | publish() | publish -> callback, owned take | publish -> callback, loaned take |
+|---|---|---|---|---|---|
+| volatile | 4 KB | 430 | 10 | 674 | 238 |
+| volatile | 2 MB | 378 | 10 | 633 | 256 |
+| TRANSIENT_LOCAL | 4 KB | 2,550 | 48 | 666 | 198 |
+| TRANSIENT_LOCAL | 2 MB | 415 | 19 | 670 | 306 |
+
+Two things follow. First, huge pages pay when mappings are torn down, not in
+steady state: a volatile topic reuses its depth x size working set with the
+PTEs left in place, so neither configuration faults after warm-up and the
+rows agree; a TRANSIENT_LOCAL topic write-protects every published slot, so
+the publisher re-faults 768 pages per frame with 4 KB pages and 2 with 2 MB
+pages, and its per-frame cost drops from 2.6 ms to 0.43 ms. The same applies
+to any pattern that maps fresh pages: a new subscriber, a slot the ring has
+not reused, process start. Second, publish-to-callback latency does not move,
+because the stamp is taken after the fill and that path (wake, take, and for
+the owned take a 3 MB copy) has no page walks left to remove; the reader's
+in-place read of 3 MB is about 100 us either way.
+
+One trap, found on this two-socket host: the zone's pages must be allocated on
+the publisher's NUMA node (the worker does so), otherwise a huge-backed slot
+reads and writes remotely and comes out slower than 4 KB pages allocated in
+the faulting context. On the single-socket boards ROSE targets this does not
+arise.
+
 ### Heap hook
 
 - **Equality lands in the arena.** With allocations of exactly the threshold

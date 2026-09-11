@@ -204,6 +204,7 @@ struct rose_node {
 	u32    huge_zone_start;  /* page index; == lut_pages when there is no zone */
 	u32    huge_chunks;
 	u32    large_allocs;     /* allocations of at least huge_min_kb so far */
+	int    huge_nid;         /* NUMA node the publisher allocated from */
 	struct work_struct huge_work;
 	bool   huge_work_queued;
 
@@ -775,6 +776,7 @@ static int rose_init_node_arena(struct rose_node *n)
 	n->huge_chunks = 0;
 	n->hmap = NULL;
 	n->large_allocs = 0;
+	n->huge_nid = NUMA_NO_NODE;
 	n->huge_work_queued = false;
 	INIT_WORK(&n->huge_work, rose_huge_populate_work);
 	if (huge_mb && !(n->payload_size % PMD_SIZE)) {
@@ -904,8 +906,12 @@ static void rose_huge_populate_work(struct work_struct *w)
 
 		if (test_bit(c, n->hmap))
 			continue;
-		run = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY | __GFP_NOWARN,
-				  ROSE_HUGE_ORDER);
+		/* On the publisher's node: the lazy 4 KB path allocates in the
+		 * faulting context and so lands local to the publisher, and the
+		 * unbound worker must not quietly do worse. */
+		run = alloc_pages_node(n->huge_nid,
+				       GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY | __GFP_NOWARN,
+				       ROSE_HUGE_ORDER);
 		if (!run)
 			break;
 		split_page(run, ROSE_HUGE_ORDER);
@@ -1760,6 +1766,7 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 				huge_fallback_total++;
 				if (!n->huge_work_queued) {
 					n->huge_work_queued = true;
+					n->huge_nid = numa_node_id();   /* the publisher's node */
 					queue_work(system_unbound_wq, &n->huge_work);
 				}
 			}
