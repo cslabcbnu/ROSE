@@ -323,6 +323,14 @@ rmw_publish_serialized_message(
  */
 namespace
 {
+/* std::vector<T> as libstdc++ lays it out: three pointers. Used to point a
+ * message's vector member at an adopted dma-buf, and to empty it again. */
+struct AdoptedVec {
+  void * begin;
+  void * end;
+  void * cap;
+};
+
 struct PubLoan {
   uint32_t slot_id;       // what PUBLISH identifies the slot by
   uint64_t payload_off;   // what FREE identifies it by
@@ -332,6 +340,12 @@ struct PubLoan {
   uint64_t loan_at;       // object offset within the slot
   int arena_node;
   int fence_fd = -1;      // sync_file the publish waits on (rose_attach_fence), or -1
+  // dma-bufs adopted as payloads (rose_adopt_dmabuf): the band address each
+  // import landed at and the vector member that points there, so publish lists
+  // them as references and return empties the vector before the destructor runs.
+  uint32_t nadopted = 0;
+  uint64_t adopted[ROSE_P2_MAX_REFS] = {};
+  void * adopted_member[ROSE_P2_MAX_REFS] = {};
 };
 std::mutex & pub_loans_mutex()
 {
@@ -634,6 +648,15 @@ rmw_publish_loaned_message(
   for (uint32_t r = 0; r < nptrs; ++r) {
     const uint64_t off = ptrs[r] - (uint64_t)(uintptr_t)loan.payload;
     const bool inside = loan.carve_len && off >= win_lo && off < win_hi;
+    /* An adopted dma-buf lives in the band's import window, outside every
+     * slot; it is listed as a reference below and the kernel pins it. */
+    bool adopted = false;
+    for (uint32_t a = 0; a < loan.nadopted; ++a) {
+      adopted |= (ptrs[r] == loan.adopted[a]);
+    }
+    if (adopted) {
+      continue;
+    }
     if (!inside) {
       char msg[320];
       snprintf(msg, sizeof(msg),
@@ -660,6 +683,15 @@ rmw_publish_loaned_message(
   pm.node_id = (uint32_t)loan.arena_node;
   pm.ref_count = 0;
   pm.flags |= ROSE_P2_PUB_RELEASE;
+  /* Adopted imports ride along as references. The publisher never touches them
+   * again, so their ownership goes with the publish (RELEASE_REFS) - which is
+   * also the only way to release them behind a fence. */
+  for (uint32_t a = 0; a < loan.nadopted; ++a) {
+    pm.ref_vaddrs[pm.ref_count++] = loan.adopted[a];
+  }
+  if (loan.nadopted) {
+    pm.flags |= ROSE_P2_PUB_RELEASE_REFS;
+  }
 
   if (loan.fence_fd >= 0) {
     /* rose_attach_fence: the kernel publishes when the device signals and
@@ -714,6 +746,17 @@ rmw_return_loaned_message_from_publisher(
   }
   if (loan.fence_fd >= 0) {
     close(loan.fence_fd);   // the publish it was meant for is not happening
+  }
+  /* Adopted imports: empty the vectors first so the destructors below free
+   * nothing, then hand each import back to the kernel. */
+  for (uint32_t a = 0; a < loan.nadopted; ++a) {
+    auto * v = static_cast<AdoptedVec *>(loan.adopted_member[a]);
+    v->begin = v->end = v->cap = nullptr;
+    struct rose_p2_free fr;
+    memset(&fr, 0, sizeof(fr));
+    fr.node_id = (uint32_t)loan.arena_node;
+    fr.payload_off = loan.adopted[a] - ROSE_NODE_BASE_VADDR(loan.arena_node);
+    ioctl(info->ctx->rose_fd, ROSE_FREE_SLOT, &fr);
   }
   /* fini BEFORE carve_end, and the order is not cosmetic: the destructors free the
    * vectors and strings the application built, and free() only knows to ignore those
@@ -898,5 +941,67 @@ int rose_attach_fence(const rmw_publisher_t * publisher, void * ros_message,
   if (it == pub_loans().end()) { close(dup_fd); errno = ENOENT; return -1; }
   if (it->second.fence_fd >= 0) { close(it->second.fence_fd); }
   it->second.fence_fd = dup_fd;
+  return 0;
+}
+
+/* Adopt a device-owned dma-buf as the payload of a loaned message. This is the
+ * import path's one entry point: for a device that insists on owning its
+ * buffers (the export path, where ROSE owns the slot and the device fills it,
+ * is the primary design). The dma-buf is imported into the publisher's band,
+ * and `vector_member` - a std::vector<uint8_t>-shaped member of the loaned
+ * message, e.g. &msg->data, which must still be empty - is pointed at those
+ * pages, so the ordinary publish(std::move(loaned)) references them without a
+ * copy. The kernel pins the import for every subscriber and takes over its
+ * lifetime with the publish; returning the loan instead hands it back. Combine
+ * with rose_attach_fence() for a device that also signals completion.
+ *
+ * `size` is the byte count to expose (0 = the whole dma-buf), and the vector
+ * reports exactly that many elements. The application must not resize the
+ * vector afterwards, and must not reuse the device buffer until the message has
+ * been consumed - which it cannot observe, so a buffer pool deeper than the QoS
+ * depth is the practical rule, as for any zero-copy transport.
+ *
+ * Returns 0, or -1 with errno: ENOENT (not a loaned message), EBUSY (the vector
+ * already has storage), ENOSPC (too many adopted payloads), ENOTSUP (no import
+ * support in the loaded module), or the import ioctl's own error (EOPNOTSUPP
+ * for a dma-buf without struct pages, EBADF, ENOMEM). Resolved with dlsym like
+ * the export call, so a node still runs on any other rmw. */
+extern "C" __attribute__((visibility("default")))
+int rose_adopt_dmabuf(const rmw_publisher_t * publisher, void * ros_message,
+                      void * vector_member, int dmabuf_fd, size_t size)
+{
+  if (!publisher || !ros_message || !vector_member || dmabuf_fd < 0) { errno = EINVAL; return -1; }
+  auto info = static_cast<RosePublisherInfo *>(publisher->data);
+  if (!info || !info->ctx) { errno = EINVAL; return -1; }
+  if (!(info->ctx->kernel.features & ROSE_FEAT_DMABUF_IMPORT)) { errno = ENOTSUP; return -1; }
+  auto * vec = static_cast<AdoptedVec *>(vector_member);
+  if (vec->begin || vec->cap) { errno = EBUSY; return -1; }
+  if (size == 0) {
+    const off_t whole = lseek(dmabuf_fd, 0, SEEK_END);
+    if (whole <= 0) { errno = EINVAL; return -1; }
+    size = (size_t)whole;
+  }
+
+  LoanTableGuard lk;
+  auto it = pub_loans().find(ros_message);
+  if (it == pub_loans().end()) { errno = ENOENT; return -1; }
+  PubLoan & loan = it->second;
+  if (loan.nadopted >= ROSE_P2_MAX_REFS) { errno = ENOSPC; return -1; }
+
+  struct rose_p2_dmabuf im;
+  memset(&im, 0, sizeof(im));
+  im.node_id = (uint32_t)loan.arena_node;
+  im.fd = dmabuf_fd;
+  im.size = size;
+  if (ioctl(info->ctx->rose_fd, ROSE_IMPORT_DMABUF, &im) < 0) { return -1; }   // errno from the kernel
+
+  uint8_t * at = reinterpret_cast<uint8_t *>(
+    (uintptr_t)(ROSE_NODE_BASE_VADDR(loan.arena_node) + im.payload_off));
+  vec->begin = at;
+  vec->end = at + size;
+  vec->cap = at + size;
+  loan.adopted[loan.nadopted] = (uint64_t)(uintptr_t)at;
+  loan.adopted_member[loan.nadopted] = vector_member;
+  loan.nadopted++;
   return 0;
 }

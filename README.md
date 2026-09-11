@@ -199,8 +199,25 @@ ordinary `publish(std::move(loaned))` then goes through `ROSE_PUBLISH_FENCED`:
 the kernel validates the request immediately and publishes the slot the moment
 the fence signals, waking subscribers from a worker. A fence that signals an
 error or does not signal within a second drops that message and releases the
-slot, with one line in `dmesg`. Import remains the fallback for devices that
-insist on owning their buffers; it is reachable only through the raw ioctl.
+slot, with one line in `dmesg`.
+
+Import is the fallback for a device that insists on owning its buffers, and it
+has one entry point: `rose_adopt_dmabuf(publisher, msg, &msg->data, fd, size)`
+imports the device's dma-buf into the publisher's band and points that vector
+member of a loaned message at the pages, so the ordinary
+`publish(std::move(loaned))` references them without a copy and the kernel
+takes over the buffer's lifetime with the publish. The vector must still be
+empty, must not be resized afterwards, and the device must not reuse the buffer
+until the message has been consumed, which the application cannot observe, so a
+buffer pool deeper than the QoS depth is the rule. `test/rose_tl_test`'s
+`adopt_talker` does this with udmabuf standing in for the device, and
+`tl_listener` verifies every byte.
+
+All three entry points (`rose_export_loaned_dmabuf`, `rose_attach_fence`,
+`rose_adopt_dmabuf`) are resolved at run time so a node still runs on any other
+rmw. `rmw_implementation` loads the rmw with `RTLD_LOCAL`, so `dlsym(RTLD_DEFAULT,
+...)` does not find them: take a handle on the already-loaded library first,
+`dlopen("librmw_rose_cpp.so", RTLD_NOW | RTLD_NOLOAD)`, and `dlsym` on that.
 
 ## Verify
 
@@ -220,6 +237,13 @@ ros2 run rose_pc_test pc_talker
 ros2 run rose_tl_test tl_talker --depth=5 --count=8 &
 sleep 6
 ros2 run rose_tl_test tl_listener --depth=10 --secs=5
+
+# The import path: adopt_talker publishes the same messages with the payload
+# adopted from a udmabuf (a device-owned buffer), no copy anywhere. Needs
+# loans on for the publisher. Expect the same byte-exact verification.
+ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test adopt_talker --depth=5 --count=4 &
+sleep 3
+ros2 run rose_tl_test tl_listener --depth=10 --secs=3
 
 # With --rewrite the publisher overwrites what it still owes the late joiner.
 # The subscriber must then receive NOTHING rather than anything corrupt, and

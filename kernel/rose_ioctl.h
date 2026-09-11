@@ -318,6 +318,12 @@ struct rose_p2_free {
  * by a subscriber goes to ZOMBIE rather than being reclaimed; the flag changes
  * when ownership is dropped, not whether the lifetime rules apply. */
 #define ROSE_P2_PUB_RELEASE  (1u << 0)
+/* Also drop the publisher's ownership of every slot listed in ref_vaddrs, once
+ * the publish has pinned them for its subscribers. For a payload the publisher
+ * will never touch again (an adopted dma-buf, rose_adopt_dmabuf) this replaces
+ * one FREE_SLOT per reference, and it is the only way to release a reference
+ * of a fenced publish, which pins it only when the fence signals. */
+#define ROSE_P2_PUB_RELEASE_REFS (1u << 1)
 
 struct rose_p2_publish {
 	__u32 slot_id;
