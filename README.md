@@ -37,6 +37,7 @@ kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Make
                  test_query.c — ROSE_QUERY: ABI signature and geometry against the header
                  test_types.c — type identity: a second message type on a topic is refused
                  test_fence.c — PUBLISH_FENCED against sw_sync fences (deferred, immediate, timeout)
+                 test_graph.c — GET_TOPICS: the ROSE-native topic list with types and counts
                  bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
                  bench_v4l2.c — the same against a V4L2 capture device
 heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
@@ -103,7 +104,7 @@ when you run that probe. Other kernel-side targets:
 
 | target | builds |
 |---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence` (ioctl-level checks, run with `sudo`) |
+| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence`, `test_graph` (ioctl-level checks, run with `sudo`) |
 | `make bench` | `bench_dmabuf`, `bench_v4l2` |
 | `make dmatest` | the modules plus `rose_dmatest_tool` |
 | `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
@@ -302,9 +303,14 @@ Load-bearing for anyone running this.
 - **No DDS bridge.** Every participant on a routed topic must run `rmw_rose_cpp`
   with the same `ROSE_TOPICS`; a plain DDS subscriber receives nothing. There is
   no per-endpoint coexistence.
-- **Graph queries are answered by the delegate.** Every node has a delegate twin,
-  so `ros2 node list` works and non-ROSE topics appear as usual, but topics in
-  `ROSE_TOPICS` do not: `ros2 topic list` and `ros2 topic hz` do not see them.
+- **Graph queries merge the delegate's view with the kernel's.** Every node has a
+  delegate twin, so `ros2 node list` works; `ros2 topic list -t` shows ROSE
+  topics with their type, and `ros2 topic info` counts the kernel's publishers
+  and subscribers, because the rmw appends `ROSE_GET_TOPICS` to what DDS
+  discovery reports. `ros2 topic echo` / `hz` on a ROSE topic carrying a C++
+  type still fails: the Python CLI brings the C typesupport, whose layout the
+  type check refuses (see above), and a ROSE topic cannot be read without the
+  matching layout.
 - **Same host only.** Services, clients and remote transport stay with the
   delegate. Serialization is never supported on ROSE-native topics, by design.
 - **Out-of-tree kernel module**, so kernel-version dependent.

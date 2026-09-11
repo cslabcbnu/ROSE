@@ -20,8 +20,8 @@
  * the shared topic label (CREATE_TOPIC, SUBSCRIBE) are open to any fd.
  *
  * Numbering: 1-5 node, topic and subscription labels; 6 QUERY (ABI and
- * geometry); 7 PUBLISH_FENCED; 8-10 free; 11-12 legacy graph queries,
- * unimplemented; 20+ the node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
+ * geometry); 7 PUBLISH_FENCED; 8-11 free; 12 GET_TOPICS (the ROSE-native
+ * topic graph); 20+ the node-arena data plane. ROSE_QUERY and rose_abi_signature() at the end of this
  * file let the rmw detect a header mismatch at startup.
  */
 #ifndef ROSE_IOCTL_H
@@ -157,6 +157,7 @@ struct rose_topic_info {
 #define ROSE_FEAT_NEXTFIT       (1u << 6)  /* next-fit slot allocation */
 #define ROSE_FEAT_POISON        (1u << 7)  /* freed pages filled with 0x5A */
 #define ROSE_FEAT_FENCED_PUBLISH (1u << 8) /* ROSE_PUBLISH_FENCED available */
+#define ROSE_FEAT_GRAPH         (1u << 9)  /* ROSE_GET_TOPICS available */
 
 struct rose_query {
 	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */
@@ -176,43 +177,37 @@ struct rose_query {
 };
 
 /* ─────────────────────────────────────────────────────────────
- * Graph queries - legacy, UNIMPLEMENTED. rose_ioctl() has no case for
- * ROSE_GET_NODES or ROSE_GET_TOPICS (they fail with -ENOTTY) and nothing calls
- * them: the rmw answers graph queries through its delegate (rmw_graph.cpp).
- * Kept, with their structs, so the numbers are not reused.
+ * GET_TOPICS: the ROSE-native topic graph. Topics on the kernel data plane are
+ * invisible to DDS discovery, so the rmw merges this list into the graph the
+ * delegate reports (rmw_graph.cpp). Nodes need no counterpart: every node has
+ * a delegate twin and is already discoverable.
+ *
+ * The caller provides the array; count comes back as the number of live topics
+ * whatever the capacity, so a caller that finds count > capacity grows the
+ * array and asks again. Counts are the kernel's own publisher and subscriber
+ * registrations, and type_name is empty for a topic created by a raw ioctl
+ * tool that never named one.
  * ───────────────────────────────────────────────────────────── */
-#define ROSE_MAX_GRAPH_NODES   256
-#define ROSE_MAX_GRAPH_TOPICS  1024
+#define ROSE_MAX_TOPICS        1024
 
-struct rose_node_info_entry {
-	int  node_id;
-	char name[ROSE_NODE_NAME_MAX];
-	char ns[ROSE_NODE_NAME_MAX];
-	__u8 valid;
+struct rose_graph_topic {
+	__u32 topic_id;
+	__u32 publisher_count;
+	__u32 subscriber_count;
+	__u32 durability;       /* enum rose_qos_durability in force */
+	char  name[ROSE_TOPIC_NAME_MAX];
+	char  type_name[ROSE_MAX_TYPE_NAME];
 };
-struct rose_topic_info_entry {
-	int  topic_id;
-	char name[ROSE_TOPIC_NAME_MAX];
-	char type_name[ROSE_MAX_TYPE_NAME];
-	int  publisher_count;
-	int  subscriber_count;
-	__u8 valid;
-};
-struct rose_graph_nodes {
-	struct rose_node_info_entry nodes[ROSE_MAX_GRAPH_NODES];
-	int count;
-};
-struct rose_graph_topics {
-	struct rose_topic_info_entry topics[ROSE_MAX_GRAPH_TOPICS];
-	int count;
+
+struct rose_get_topics {
+	__u64 entries;          /* in:  user pointer to struct rose_graph_topic[capacity] */
+	__u32 capacity;         /* in:  entries the array holds */
+	__u32 count;            /* out: live topics; min(count, capacity) were written */
 };
 
 /* ─────────────────────────────────────────────────────────────
  * ioctl command set
  *
- * The legacy graph structs exceed the 14-bit size field of _IO*, which is why
- * GET_NODES/GET_TOPICS were declared with a uintptr_t argument (intended
- * design; never implemented).
  * ───────────────────────────────────────────────────────────── */
 #define ROSE_CREATE_NODE     _IOWR(ROSE_MAGIC, 1,  struct rose_node_info)
 #define ROSE_DESTROY_NODE    _IOW (ROSE_MAGIC, 2,  int)
@@ -224,8 +219,7 @@ struct rose_graph_topics {
 #define ROSE_QUERY           _IOR (ROSE_MAGIC, 6,  struct rose_query)
 /* 7 is ROSE_PUBLISH_FENCED, defined with the node-arena calls below; 8-10 free */
 
-#define ROSE_GET_NODES       _IOW (ROSE_MAGIC, 11, uintptr_t)
-#define ROSE_GET_TOPICS      _IOW (ROSE_MAGIC, 12, uintptr_t)
+#define ROSE_GET_TOPICS      _IOWR(ROSE_MAGIC, 12, struct rose_get_topics)
 
 /* ═══════════════════════════════════════════════════════════════════════
  * Node-arena data plane — the live one. Ioctl range 20+.
@@ -550,6 +544,7 @@ static inline __u32 rose_abi_signature(void)
 	h = rose_abi_mix(h, ROSE_UNSUBSCRIBE);
 	h = rose_abi_mix(h, ROSE_QUERY);
 	h = rose_abi_mix(h, ROSE_PUBLISH_FENCED);
+	h = rose_abi_mix(h, ROSE_GET_TOPICS);
 	h = rose_abi_mix(h, ROSE_ALLOC_SLOT_P2);
 	h = rose_abi_mix(h, ROSE_FREE_SLOT);
 	h = rose_abi_mix(h, ROSE_PUBLISH_P2);

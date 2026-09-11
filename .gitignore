@@ -30,3 +30,4 @@ kernel/bench_v4l2
 kernel/test_query
 kernel/test_types
 kernel/test_fence
+kernel/test_graph
