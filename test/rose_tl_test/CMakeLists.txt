@@ -15,6 +15,11 @@ ament_target_dependencies(tl_talker rclcpp sensor_msgs)
 add_executable(tl_listener src/tl_listener.cpp)
 ament_target_dependencies(tl_listener rclcpp sensor_msgs)
 
-install(TARGETS tl_talker tl_listener DESTINATION lib/${PROJECT_NAME})
+# Publishes the same messages with the payload adopted from a dma-buf
+# (udmabuf standing in for a device), through rose_adopt_dmabuf.
+add_executable(adopt_talker src/adopt_talker.cpp)
+ament_target_dependencies(adopt_talker rclcpp sensor_msgs)
+
+install(TARGETS tl_talker tl_listener adopt_talker DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

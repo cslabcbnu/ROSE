@@ -1702,7 +1702,7 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 		return -EINVAL;
 	if (p.ref_count > ROSE_P2_MAX_REFS)
 		return -EINVAL;
-	if (p.flags & ~(u32)ROSE_P2_PUB_RELEASE)
+	if (p.flags & ~(u32)(ROSE_P2_PUB_RELEASE | ROSE_P2_PUB_RELEASE_REFS))
 		return -EINVAL;      /* unknown flag: fail rather than ignore */
  
 	n = rose_get_owned_node(f, p.node_id);
@@ -1872,6 +1872,13 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	 * accounting sees exactly what a separate FREE_SLOT would have seen. */
 	if (p.flags & ROSE_P2_PUB_RELEASE)
 		rose_slot_release_owner(n, slot);
+	/* Same for the referenced slots: they carry this message's subscriber pins
+	 * now, so releasing ownership makes them ZOMBIE until the last reader is
+	 * done, exactly as a later FREE_SLOT would. */
+	if (p.flags & ROSE_P2_PUB_RELEASE_REFS)
+		for (i = 0; i < (int)slot->ref_cnt; i++)
+			if (n->slots[slot->ref_slots[i]].state == ROSE_S_BORROWED)
+				rose_slot_release_owner(n, &n->slots[slot->ref_slots[i]]);
 
 	mutex_unlock(&n->lock);
 
@@ -1999,7 +2006,7 @@ static int rose_publish_fenced(struct file *f,
 		return -EINVAL;
 	if (pf.pub.ref_count > ROSE_P2_MAX_REFS)
 		return -EINVAL;
-	if (pf.pub.flags & ~(u32)ROSE_P2_PUB_RELEASE)
+	if (pf.pub.flags & ~(u32)(ROSE_P2_PUB_RELEASE | ROSE_P2_PUB_RELEASE_REFS))
 		return -EINVAL;
 	n = rose_get_owned_node(f, pf.pub.node_id);
 	if (!n)
