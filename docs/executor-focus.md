@@ -31,9 +31,14 @@ ring을 이미 소유한 커널이 하게 하는 것이다. 즉 publish 시스�
 | rclcpp EventsExecutor | 이벤트 큐 FIFO | 여전히 FIFO, 우선순위 없음, nested scheduling 그대로 |
 | PiCAS(Choi 2021), ROS-Llama(Blass 2021) | 체인 우선순위로 콜백 선택, 코어 배정, 자동 튜닝 | executor 안의 정책이라 프로세스 경계를 못 넘음, 정적 배정 |
 | Callback Isolated Executor(TIER IV, RTAS 2025 WiP) | 콜백(그룹)마다 OS 스레드 1개, epoll로 대기, thread configurator가 정책·우선순위·affinity를 설정 | nested scheduling은 없앴지만 **정적** 우선순위, 콜백 수만큼 RT 스레드, hop 간 전파 없음 |
+| **ROSRT**(UNC, **RTSS 2025**) | wait set도 event queue도 없이 DDS 이벤트 핸들러에서 곧바로 OS worker에 콜백 배정. FP는 SCHED_FIFO, EDF는 SCHED_EXT로 직접 구현. pub→sub 오버헤드 69 → 47 µs(p99), Autoware Reference System 사례 | DDS 수신 스레드 → worker라는 hop이 남음, EDF 속성이 subscription별 **정적**, 프로세스 간 데드라인 전파 없음, 데이터 경로(zero-copy, 장치)와 무관 |
 
-CIE는 "그냥 OS 스케줄러를 쓰자"는 답이고, 프로세스 안에서는 옳다. 그래서 ROSE_NEXT는
-CIE를 다시 만드는 것이 아니라 **CIE가 구조적으로 못 하는 것**에만 서야 한다.
+CIE와 ROSRT는 "그냥 OS 스케줄러를 쓰자"는 답이고, 프로세스 안에서는 옳다. 특히
+ROSRT는 4절의 1번(wake 경로 단축)과 4번(배치)을 유저스페이스에서 이미 상당 부분
+했다. 그래서 ROSE_NEXT는 이들을 다시 만드는 것이 아니라 **이들이 구조적으로 못 하는
+것**(메시지가 나르는 데드라인, 프로세스 간 전역 뷰, 데이터 경로·장치 fence와 한
+경로인 dispatch)에만 서야 하고, 1번은 ROSRT의 47 µs를 크게 밑돌 때만 주장한다.
+목록은 `executor-reading.md`.
 
 ## 4. 왜 커널이어야 하는가
 
@@ -96,8 +101,9 @@ publish(msg, deadline)  ─ioctl─▶  ring push                              w
 **M1. 85 µs 분해.** dma 경로에서 커널 publish 완료 → eventfd_signal → sched_wakeup
 → 스레드 실행 시작 → rmw_wait 복귀 → executor 선택 → 콜백 진입을 타임스탬프로
 분해한다. ftrace(sched_wakeup, sched_switch)와 rmw 안의 clock_gettime으로 충분하다.
-SingleThreadedExecutor, EventsExecutor, CIE 세 가지로 잰다. 기대: executor 구간이
-지배적이고 엔티티 수와 CPU 부하에 민감. 아니면 1번 근거가 없어진다.
+SingleThreadedExecutor, EventsExecutor, CIE, **ROSRT** 네 가지로 잰다. 기대: executor
+구간이 지배적이고 엔티티 수와 CPU 부하에 민감. ROSRT에서도 DDS 스레드 → worker
+hop이 남아 있어야 1번 근거가 선다. 아니면 1번 근거가 없어진다.
 
 **M2. 스케일과 부하.** 한 프로세스의 구독 수를 1 → 64로 늘리며 publish → callback
 p50/p99.9를 잰다(wait set O(n)). 같은 것을 다른 코어에 stress를 걸고 반복한다.
