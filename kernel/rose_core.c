@@ -857,6 +857,18 @@ static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 	if (!n->pages)
 		return;
 
+	/* A recycled slot. Arena pages stay installed for the node's lifetime, so a
+	 * range this populated once is still one run and there is nothing to do.
+	 * Without this every ALLOC of a capture loop paid a fresh high-order
+	 * allocation plus a 4 MB zeroing, about a millisecond on a Raspberry Pi 4,
+	 * for pages it then threw away because the range was already backed. */
+	for (pg = idx; pg < idx + nr && pg < n->page_cap; pg++)
+		if (!READ_ONCE(n->pages[pg]))
+			break;
+	if (pg >= idx + nr || pg >= n->page_cap)
+		return;
+	pg = idx;
+
 	while (pg < idx + nr) {
 		unsigned long left = idx + nr - pg;
 		unsigned int order = 0;
