@@ -208,6 +208,12 @@ struct rose_node {
 	struct work_struct huge_work;
 	bool   huge_work_queued;
 
+	/* Contiguous runs taken from the DMA allocator (CMA) with contig_cma=1.
+	 * Their pages sit in pages[] like any other, but they must be returned as
+	 * one unit with dma_free_pages(), so the teardown frees them from this
+	 * list first and skips their indices in the per-page loop. */
+	struct list_head cma_runs;
+
 	struct rose_slot *slots;
 	u32    slot_cap;
 
@@ -378,6 +384,28 @@ static bool contig_dma;
 module_param(contig_dma, bool, 0644);
 MODULE_PARM_DESC(contig_dma,
 	"allocate contiguous slot backing from ZONE_DMA (for devices with a narrow DMA mask and no IOMMU)");
+
+/* The buddy allocator stops at MAX_PAGE_ORDER (4 MB with 4 KB pages), and an
+ * 8 MP raw frame is 10 MB. Past that line the only source of one physical run
+ * is the DMA allocator, which on boards like the Raspberry Pi draws from a CMA
+ * area the firmware placed inside every peripheral's reach. dma_alloc_pages()
+ * on /dev/rose's own device returns ordinary struct pages of any size that
+ * fits the area, zeroed; they are installed in pages[] like the buddy runs and
+ * given back as one unit at teardown. Replaces the buddy path for every
+ * contiguous slot when set, so contig_max_order and contig_dma stop
+ * mattering. */
+static bool contig_cma;
+module_param(contig_cma, bool, 0644);
+MODULE_PARM_DESC(contig_cma,
+	"take contiguous slot backing from the DMA/CMA allocator instead of the buddy allocator (any size)");
+
+struct rose_cma_run {
+	struct list_head list;
+	struct page *page;
+	dma_addr_t handle;
+	size_t size;
+	unsigned long idx, nr;
+};
 
 /* Huge-page backing for hot, large slots.
  *
@@ -629,7 +657,21 @@ static void rose_free_node_arena(struct rose_node *n)
 	n->q_bytes = 0;
 	n->retain_live = 0;
 	if (n->pages) {
+		struct rose_cma_run *run, *tmp;
 		u32 pi;
+
+		/* CMA runs go back whole; clear their indices so the per-page loop
+		 * below does not __free_page() into the CMA bitmap's back. */
+		list_for_each_entry_safe(run, tmp, &n->cma_runs, list) {
+			unsigned long k;
+
+			for (k = 0; k < run->nr && run->idx + k < n->page_cap; k++)
+				n->pages[run->idx + k] = NULL;
+			dma_free_pages(g_device, run->size, run->page, run->handle,
+				       DMA_BIDIRECTIONAL);
+			list_del(&run->list);
+			kfree(run);
+		}
 		atomic_long_sub(atomic_read(&n->pages_live), &g_arena_pages);
 		for (pi = 0; pi < n->page_cap; pi++) {
 			if (n->pages[pi])
@@ -849,6 +891,54 @@ static struct page *rose_payload_page(struct rose_node *n, unsigned long pg)
  * __free_page() keep working unchanged. Best-effort - a failed high-order
  * allocation drops to a smaller order, so pressure costs contiguity, never the
  * message. */
+/* One run for the whole slot from the DMA allocator. Installed only if none of
+ * the range is backed yet (the lazy path may have got there first, and a run
+ * cannot be installed around its pages); on any failure the slot is left to the
+ * lazy path, which costs contiguity, never the message. */
+static void rose_populate_cma(struct rose_node *n, unsigned long idx,
+			      unsigned long nr)
+{
+	size_t size = (size_t)nr << PAGE_SHIFT;
+	struct rose_cma_run *run;
+	dma_addr_t handle;
+	struct page *page;
+	unsigned long k;
+
+	if (!g_device || idx + nr > n->page_cap)
+		return;
+	run = kzalloc(sizeof(*run), GFP_KERNEL);
+	if (!run)
+		return;
+	page = dma_alloc_pages(g_device, size, &handle, DMA_BIDIRECTIONAL,
+			       GFP_KERNEL | __GFP_NOWARN);
+	if (!page) {
+		pr_warn_once("ROSE: contig_cma: dma_alloc_pages(%zu) failed; is a CMA area configured?\n",
+			     size);
+		kfree(run);
+		return;
+	}
+	for (k = 0; k < nr; k++) {
+		if (cmpxchg(&n->pages[idx + k], NULL, page + k)) {
+			while (k--) {
+				WRITE_ONCE(n->pages[idx + k], NULL);
+				atomic_dec(&n->pages_live);
+				atomic_long_dec(&g_arena_pages);
+			}
+			dma_free_pages(g_device, size, page, handle, DMA_BIDIRECTIONAL);
+			kfree(run);
+			return;
+		}
+		atomic_inc(&n->pages_live);
+		atomic_long_inc(&g_arena_pages);
+	}
+	run->page = page;
+	run->handle = handle;
+	run->size = size;
+	run->idx = idx;
+	run->nr = nr;
+	list_add(&run->list, &n->cma_runs);
+}
+
 static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 				 unsigned long nr)
 {
@@ -868,6 +958,11 @@ static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 	if (pg >= idx + nr || pg >= n->page_cap)
 		return;
 	pg = idx;
+
+	if (contig_cma) {
+		rose_populate_cma(n, idx, nr);
+		return;
+	}
 
 	while (pg < idx + nr) {
 		unsigned long left = idx + nr - pg;
@@ -4004,11 +4099,20 @@ static int __init rose_init(void)
 		goto err_device;
 	}
 
+	{
+		int i;
+
+		for (i = 0; i < MAX_NODES; i++)
+			INIT_LIST_HEAD(&g_nodes[i].cma_runs);
+	}
+
 	/* /dev/rose is a virtual device with no bus and therefore no DMA mask, but
 	 * importing a dma-buf means standing in as the importing device
-	 * (dma_buf_attach). Give it a 64-bit mask so the exporter's
-	 * dma_map_sgtable() has something valid to work with. Only the import path
-	 * uses this; export maps for the real importer's device. */
+	 * (dma_buf_attach), and with contig_cma it is also the device the CMA runs
+	 * are allocated for. Give it a 64-bit mask so the exporter's
+	 * dma_map_sgtable() has something valid to work with; the CMA area itself
+	 * sits wherever the platform put it for its peripherals. Export maps for
+	 * the real importer's device. */
 	ret = dma_coerce_mask_and_coherent(g_device, DMA_BIT_MASK(64));
 	if (ret) {
 		pr_warn("ROSE: could not set DMA mask (%d); dma-buf import disabled\n",
