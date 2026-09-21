@@ -113,7 +113,7 @@ Module parameters that matter in practice (`/sys/module/rose_core/parameters/`):
 | `arena_mb` | 256 | per-node payload area in MB (address space; pages are faulted in on use) |
 | `quarantine_mb` | 1 | freed payload held before reuse, so a stale reader sees consistent bytes |
 | `retain_mb` | 32 | payload retained per TRANSIENT_LOCAL topic for late joiners |
-| `contig_kb`, `contig_max_order`, `contig_dma` | 0, 6, N | physically contiguous slots for dma-contig importers without an IOMMU (see below) |
+| `contig_kb`, `contig_cma` | 0, N | physically contiguous slots for dma-contig importers without an IOMMU (see below); `contig_max_order` and `contig_dma` tune the buddy-allocator variant |
 | `huge_mb` | 64 | 2 MB-page zone per node for large repeated slots; 0 disables |
 | `lapped_total`, `retain_broken_total`, `arena_kb_total` | read-only | messages a lagging subscriber missed, retained snapshots a publisher overwrote, kernel memory in arenas |
 
@@ -129,10 +129,13 @@ need the whole buffer in one physical run, and devices without an IOMMU often
 reach only part of memory. Load the module with
 
 ```sh
-sudo insmod rose_core.ko contig_kb=2048 contig_max_order=10 contig_dma=1
+sudo insmod rose_core.ko contig_kb=256 contig_cma=1
 ```
 
-so slots of 2 MB and above are backed by a single run allocated from ZONE_DMA.
+so every slot of 256 KB and above is one run taken from the platform's CMA area,
+which such boards place inside their peripherals' DMA window; this works for any
+frame size. Without CMA, `contig_kb=2048 contig_max_order=10 contig_dma=1` takes
+runs of up to 4 MB from ZONE_DMA instead.
 
 From a node, four entry points cover the rest of the device story and are
 resolved at run time so the node still runs on any other rmw:
@@ -194,14 +197,44 @@ which does not scale with the frame because no bytes move.
 
 ### A real camera on a robot
 
-Raspberry Pi 4 (TurtleBot 3, 4 GB, Ubuntu 24.04, `6.8.0-1048-raspi`), IMX219
-over CSI-2 through the `unicam` driver, 1080p raw10 frames of 2.59 MB, 200
-frames, `kernel/bench_v4l2` with `contig_kb=2048 contig_max_order=10 contig_dma=1`:
+The same sweep on a TurtleBot 3: Raspberry Pi 4 (4 GB, Ubuntu 24.04,
+`6.8.0-1048-raspi`, four Cortex-A72), IMX219 camera over CSI-2 through the
+`unicam` driver, raw10 Bayer frames at the sensor's four modes. Module loaded
+with `contig_kb=256 contig_cma=1` (unicam is a dma-contig driver, so a frame
+must be one physical run; the 10 MB frame needs CMA). 150 frames per run, three
+runs pooled, p50 (p99) in µs. Agnocast and iceoryx2 were not built for arm64.
 
-| path | e2e p50 | e2e p99 | max |
-|---|---|---|---|
-| driver buffer, copy into the message slot | 5,489 µs | 9,616 µs | 9,618 µs |
-| driver DMA into the message slot (ROSE) | 15.3 µs | 34.5 µs | 82.3 µs |
+`uint8[N]` frames (every arm can loan):
+
+| arm / mode | 640x480 (0.38 MB) | 1640x1232 (2.56 MB) | 1920x1080 (2.59 MB) | 3280x2464 (10.2 MB) |
+|---|---|---|---|---|
+| ROSE dma | 257 (342) | 265 (349) | 264 (354) | 275 (358) |
+| ROSE loan | 949 (1,121) | 4,691 (5,202) | 4,768 (5,216) | 18,053 (18,593) |
+| ROSE copy | 1,197 (1,491) | 8,245 (8,767) | 8,335 (8,938) | 31,602 (32,928) |
+| CycloneDDS+SHM loan | 964 (1,203) | 4,802 (5,466) | 4,891 (5,501) | 18,331 (18,798) |
+| FastDDS loan | 1,547 (1,880) | 7,736 (8,533) | 7,783 (8,485) | 28,832 (30,752) |
+| FastDDS (UDP) loan | 1,989 (2,532) | 10,705 (11,915) | 10,645 (11,816) | 41,862 (44,904) |
+| CycloneDDS copy | 3,295 (3,709) | 20,650 (22,147) | 21,090 (22,222) | 99,170 (102,999) |
+
+`sensor_msgs/Image` (the DDS arms cannot loan an unsized type):
+
+| arm / mode | 640x480 (0.38 MB) | 1640x1232 (2.56 MB) | 1920x1080 (2.59 MB) | 3280x2464 (10.2 MB) |
+|---|---|---|---|---|
+| ROSE dma | 310 (389) | 319 (409) | 318 (439) | 319 (416) |
+| ROSE loan | 1,101 (1,349) | 5,527 (6,154) | 5,628 (6,176) | 21,480 (22,305) |
+| ROSE copy | 984 (1,140) | 6,004 (6,388) | 6,084 (6,431) | 23,109 (23,675) |
+| FastDDS copy | 2,182 (2,645) | 11,629 (12,687) | 11,653 (12,643) | 43,676 (46,331) |
+| FastDDS (UDP) copy | 2,633 (3,246) | 14,179 (15,546) | 14,767 (15,902) | 55,311 (58,259) |
+| CycloneDDS+SHM copy | 2,867 (3,240) | 18,670 (19,437) | 18,623 (19,371) | 81,907 (84,685) |
+| CycloneDDS copy | 3,189 (3,580) | 19,359 (20,820) | 19,507 (21,091) | 90,727 (98,150) |
+
+The DMA path is flat at about 0.3 ms from 0.38 MB to 10 MB, and that 0.3 ms is
+the rclcpp and rmw path on this CPU (the same frames measured with a raw ioctl
+subscriber, `kernel/bench_v4l2`, arrive in 15 µs). Every copy path scales with
+the frame, and more steeply than on x86, because V4L2 driver buffers are mapped
+uncached on this SoC: the best copy-based arm is 66x slower at 10 MB and burns
+28 percent of the CPU against 1 to 3 for ROSE. Frame integrity was verified with
+the harness's content hash (`CHECK=1`): no mismatches.
 
 ## Caveats
 
