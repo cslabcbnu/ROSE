@@ -367,6 +367,18 @@ module_param(contig_max_order, uint, 0644);
 MODULE_PARM_DESC(contig_max_order,
 	"largest page order used for contiguous slot backing");
 
+/* A device that cannot scatter is usually also one without an IOMMU and with a
+ * narrow DMA mask: unicam on BCM2711 reaches the first 1 GB only, and a
+ * contiguous run above that line is bounced through swiotlb, whose 256 KB
+ * mapping limit then refuses the very chunk contig_kb produced. Taking the run
+ * from ZONE_DMA keeps it inside the device's reach. Only meaningful on platforms
+ * where ZONE_DMA is the device window (arm64 boards); on x86 ZONE_DMA is 16 MB
+ * and this would exhaust it, so it stays off unless asked. */
+static bool contig_dma;
+module_param(contig_dma, bool, 0644);
+MODULE_PARM_DESC(contig_dma,
+	"allocate contiguous slot backing from ZONE_DMA (for devices with a narrow DMA mask and no IOMMU)");
+
 /* Huge-page backing for hot, large slots.
  *
  * A 3 MB frame is 768 PTEs, 768 TLB entries and 768 first-touch faults in the
@@ -851,14 +863,22 @@ static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 		struct page *run = NULL;
 		unsigned long k;
 
-		while ((1UL << (order + 1)) <= left && order + 1 <= contig_max_order)
+		/* Smallest order that covers what is left, so a slot that is not a
+		 * power of two (633 pages at 1080p raw10) still comes out as ONE run
+		 * when contig_max_order allows: dma-contig wants a single chunk for
+		 * the whole buffer, and two runs of 512 + 121 are as useless to it as
+		 * 633 scattered pages. The pages past the slot are freed below. */
+		while ((1UL << order) < left && order < contig_max_order)
 			order++;
 
 		for (;;) {
 			/* NORETRY/NOWARN: this is an optimisation, and a noisy warning on
 			 * a 2 MB allocation under fragmentation would read as an error. */
-			run = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY |
-					  __GFP_NOWARN, order);
+			gfp_t gfp = GFP_KERNEL | __GFP_ZERO | __GFP_NORETRY | __GFP_NOWARN;
+
+			if (contig_dma)
+				gfp |= GFP_DMA;
+			run = alloc_pages(gfp, order);
 			if (run || order == 0)
 				break;
 			order--;
@@ -871,7 +891,9 @@ static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 		for (k = 0; k < (1UL << order); k++) {
 			struct page *old;
 
-			if (pg + k >= n->page_cap) {
+			if (pg + k >= n->page_cap || pg + k >= idx + nr) {
+				/* Past the arena, or the rounded-up surplus past this
+				 * slot: give it straight back. */
 				__free_page(run + k);
 				continue;
 			}
