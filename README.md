@@ -1,519 +1,239 @@
-# ROSE — Kernel-Owned Topic Runtime for ROS 2
+# ROSE — a kernel-owned topic runtime for ROS 2
 
-ROSE moves the ROS 2 topic data plane into the kernel. A topic's messages live in
-a kernel-owned arena that maps at the same virtual address in every process, so a
-subscriber can read a publisher's message through a pointer — no serialization,
-and for large payloads no copy at all.
+ROSE moves the ROS 2 topic data plane into the Linux kernel. A topic's messages
+live in kernel-owned memory that is mapped at the same virtual address in every
+process, so a subscriber reads a publisher's message through a pointer, and a
+device can DMA a frame straight into the message it will be published as. The
+copy between the driver buffer and the ROS 2 message, which every user-space
+zero-copy transport still pays, is absent.
 
-The workload does not know. ROSE implements the existing `rmw` interface, so
-unmodified ROS 2 applications run on it; nothing above `rmw` changes.
+![camera-to-subscriber data path in DDS, shared-memory transports and ROSE](figures/datapath.png)
 
-What separates it from other zero-copy transports is not the absence of copies —
-it is that the kernel *owns* the memory. Ownership is what lets it decide message
-lifetime independently of the publisher, expose only published messages instead of
-a whole heap, revoke or instrument access through the page tables, and lend topic
-pages to a device.
+ROSE implements the standard `rmw` interface. Unmodified ROS 2 applications run
+on it; nothing above `rmw` changes.
 
-> Research code, under active development. It carries no performance claims: the
-> measurements taken so far are not a proper evaluation, and this file will be
-> rewritten around the paper once that exists.
+> Research code. The design and the measurements below are described in
+> *Work-in-Progress: Extending ROS 2 Zero-Copy Communication from Device Driver*
+> (RTSS 2026, Brief Presentations track).
 
-## How it is put together
+## What it does
 
-ROSE is a **hybrid rmw**. Topics named in `ROSE_TOPICS` use the kernel data plane;
-everything else — all other topics, services, discovery, the node graph — is
-delegated to `rmw_fastrtps_cpp`, loaded with `RTLD_LOCAL` so the two
-implementations' identical symbol names do not collide. The interesting claim is
-about bulk sensor traffic on a single host, and delegating the rest keeps the rest
-working.
+- **Kernel-owned topic memory.** Each node gets a 4 GB virtual band at a fixed
+  address. A page-bitmap allocator hands out message slots inside it, pages are
+  faulted in on use, and slot lifetime (reference counts, deferred reclaim,
+  cleanup when a process dies) is kernel business.
+- **Zero-copy publish/subscribe on one host.** Publish records a slot reference
+  in a per-topic ring; take hands the subscriber a pointer into the publisher's
+  band (loaned take) or rebuilds an owned message (one copy).
+- **Unsized message types.** An `LD_PRELOAD` heap hook routes large allocations
+  (`std::vector` payloads such as `PointCloud2::data`) into the node's band, so
+  variable-size messages are zero-copy without changing the message definitions.
+- **Device DMA into and out of messages.** A slot can be exported as a dma-buf
+  and queued to a V4L2 driver, GPU or FPGA (export path); a device-owned buffer
+  can be adopted as a message payload (import path); a device completion fence
+  can publish the message with no CPU in the loop (`ROSE_PUBLISH_FENCED`); and a
+  subscriber can export a received message read-only so an accelerator consumes
+  it where it lies.
+- **Hybrid rmw.** Topics listed in `ROSE_TOPICS` use the kernel data plane.
+  Everything else (other topics, services, discovery, the node graph) is
+  delegated to `rmw_fastrtps_cpp`.
+- **Safety at the pointer boundary.** One message type per topic, enforced by a
+  layout hash; an ABI signature check between module and rmw at start-up;
+  TRANSIENT_LOCAL retention implemented as a page pin, with in-place rewrites
+  detected and withheld rather than delivered corrupt.
 
-```
-kernel/          rose_core.c, rose_ioctl.h (the kernel/userspace contract), Makefile
-                 rose_dmatest.c/.h, rose_dmatest_tool.c — map a dma-buf through a real
-                     PCIe device behind an IOMMU (second module + userspace driver)
-                 test_dmabuf.c — dma-buf export/import check (udmabuf as the foreign side)
-                 test_multirel.c — publisher/topic relationships beyond 1:1
-                 test_owner.c — fd-ownership refusals (destroy/unsubscribe/return by a foreign fd)
-                 test_query.c — ROSE_QUERY: ABI signature and geometry against the header
-                 test_types.c — type identity: a second message type on a topic is refused
-                 test_fence.c — PUBLISH_FENCED against sw_sync fences (deferred, immediate, timeout)
-                 test_graph.c — GET_TOPICS: the ROSE-native topic list with types and counts
-                 test_reader_export.c — a subscriber exports a taken message to a device (READER)
-                 test_watch.c — SLOT_WATCH: the release eventfd fires exactly when a slot is reclaimed
-                 bench_dmabuf.c — copy vs import vs reuse publish paths for a device-owned frame
-                 bench_v4l2.c — the same against a V4L2 capture device
-heaphook/        rose_heaphook.c — LD_PRELOAD malloc interposer
-                 test_heaphook.c — routing/free/realloc through the hook, no rmw
-                 test_multinode.c — explicit node_id addressing on one fd
-rmw_rose_cpp/    the rmw implementation (a ROS 2 ament_cmake package)
-  include/rmw_rose_cpp/rose_ioctl.h  -> symlink to ../../../kernel/rose_ioctl.h
-  src/rmw_*.cpp                      hand-written entry points (rmw_serialization.cpp
-                                     forwards serialize/deserialize to the delegate)
-  src/rmw_stubs.cpp                  GENERATED by scripts/gen_stubs.py — do not edit
-scripts/         gen_stubs.py (regenerate rmw_stubs.cpp from installed headers)
-                 rebuild.sh (colcon build with RMW_IMPLEMENTATION unset)
-test/            rose_msgs (resizable blob message), rose_tl_test (durability)
-```
+![ROSE architecture: node arena, publish ring, dma-buf export and import](figures/architecture.png)
 
-`rose_ioctl.h` has ONE source of truth in `kernel/`; the rmw package and the heap
-hook include that same file, so the three can never disagree on the ioctl contract
-or the address-band layout. A module and an rmw built from different copies are
-caught at startup: `ROSE_QUERY` returns the kernel's ABI signature (a hash of
-every ioctl command value and the band constants, computed from the header) and
-the rmw refuses to initialise unless it matches its own. The same call reports
-the module's geometry (arena size, import window, limits) and the features its
-parameters left enabled, so the rmw does not hard-code them.
+## Requirements
 
-**`kernel/`** owns the memory. Each node gets a 4 GB virtual band at a fixed
-address (`ROSE_SYSTEM_BASE + id * ROSE_NODE_STRIDE`); a page-bitmap allocator
-hands out payload slots inside it, pages arrive through a fault handler, and slot
-lifetime is kernel business — reference counts, deferred reclaim, and fd-based
-cleanup when a process dies.
+- Linux 6.8 with kernel headers (`linux-headers-$(uname -r)`). Verified on
+  x86-64 (Ubuntu 24.04) and arm64 (Raspberry Pi 4, Ubuntu 24.04, `6.8.0-raspi`).
+  4 KB pages and a 48-bit user address space are required; the kernel symbols
+  the module depends on are listed at the top of `kernel/rose_core.c`.
+- ROS 2 Jazzy with `rmw_fastrtps_cpp` (the delegate).
+- `gcc`, `make`, `colcon`.
 
-Per-node rather than per-topic because the hooked allocator has to commit memory
-at `malloc` time, before the topic is known; the node is the largest unit knowable
-then.
+## Install
 
-**`heaphook/`** is an `LD_PRELOAD` interposer that routes allocations at or above
-`ROSE_P2_SIZE_THRESHOLD` into the calling process's arena band. This is what makes
-unsized types work: `sensor_msgs::msg::PointCloud2::data` is
-`std::vector<uint8_t, std::allocator<uint8_t>>`, fixed at compile time by rosidl,
-so the allocator cannot be replaced from above — the only place left to intervene
-is `malloc`.
-
-**`rmw_rose_cpp/`** is thin. Publish flattens a small message master into a slot
-and records large payloads as absolute arena references, which the kernel pins;
-take either rebuilds an owned message (one copy) or, on the loaned path, hands the
-reader a pointer to a genuine C++ object living in the arena (no copy).
-
-## Build
+Kernel module and heap hook:
 
 ```sh
-cd kernel && make             # -> rose_core.ko and rose_dmatest.ko
-sudo rmmod rose_core 2>/dev/null; sudo insmod rose_core.ko
+cd kernel && make                 # -> rose_core.ko (and rose_dmatest.ko, an IOMMU probe)
+sudo insmod rose_core.ko
 sudo chmod 666 /dev/rose
-dmesg | grep "ROSE: loaded"
-
-cd ../heaphook && make        # -> librose_heaphook.so
+dmesg | grep "ROSE: loaded"       # ROSE: loaded [/dev/rose] max_nodes=256 ... arena=256MB
+cd ../heaphook && make            # -> librose_heaphook.so
 ```
 
-Expect `ROSE: loaded [/dev/rose] max_nodes=256 max_topics=1024
-base=0x500000000000 stride=0x100000000 arena=256MB`. Reloading requires every
-process holding `/dev/rose` to exit first, so stop the workload before `rmmod`.
-
-`make` also builds `rose_dmatest.ko`, the IOMMU probe module; it is only loaded
-when you run that probe. Other kernel-side targets:
-
-| target | builds |
-|---|---|
-| `make tests` | `test_dmabuf`, `test_multirel`, `test_owner`, `test_query`, `test_types`, `test_fence`, `test_graph`, `test_reader_export`, `test_watch` (ioctl-level checks, run with `sudo`) |
-| `make bench` | `bench_dmabuf`, `bench_v4l2` |
-| `make dmatest` | the modules plus `rose_dmatest_tool` |
-| `make POISON=1` | `rose_core.ko` with every freed payload page filled with `0x5A`, so a stale reader fails deterministically. Debug only; `run_stress_poison.sh` builds it itself. |
-
-In `heaphook/`, `make test_heaphook test_multinode` builds the two standalone hook checks.
-
-Then the rmw package, from a colcon workspace whose `src/` contains or symlinks
-`rmw_rose_cpp`. `RMW_IMPLEMENTATION` must **not** be set at build time —
-`rmw_implementation_cmake` resolves it during configure and fails on unregistered
-implementations; ROSE is loaded via `dlopen` at runtime instead.
-`scripts/rebuild.sh` does this correctly.
+The rmw package, from a colcon workspace whose `src/` contains or symlinks
+`rmw_rose_cpp`. `RMW_IMPLEMENTATION` must not be set while building:
+`rmw_implementation_cmake` resolves it at configure time and fails on
+implementations it does not know; ROSE is loaded with `dlopen` at run time.
 
 ```sh
-colcon build --packages-select rmw_rose_cpp
+cd /path/to/ros2_ws
+ln -s /path/to/ROSE/rmw_rose_cpp src/rmw_rose_cpp
+env -u RMW_IMPLEMENTATION bash -c 'source /opt/ros/jazzy/setup.bash && colcon build --packages-select rmw_rose_cpp'
 ```
 
-Verified against Linux 6.8. Every kernel symbol an out-of-tree module uses is a
-version dependency; the ones ROSE relies on, and the constraint each carries, are
-listed at the top of `kernel/rose_core.c`.
+Check the module from user space without any ROS 2 process:
+
+```sh
+cd kernel && make tests
+sudo ./test_query          # ABI signature and geometry agree with the header
+sudo ./test_dmabuf         # dma-buf export and import (udmabuf stands in for a device)
+sudo ./test_types          # a second message type on a topic is refused
+sudo ./test_multirel ./test_owner ./test_graph ./test_watch ./test_reader_export
+```
+
+Reloading the module requires every process holding `/dev/rose` to exit first.
 
 ## Run
 
 ```sh
+source /path/to/ros2_ws/install/setup.bash
 export RMW_IMPLEMENTATION=rmw_rose_cpp
-export ROSE_TOPICS=/your/big/topic:/another/one
-export LD_PRELOAD=/path/to/librose_heaphook.so
-export ROS_DISABLE_LOANED_MESSAGES=0   # zero-copy receive; read the caveat below
+export ROSE_TOPICS=/sensing/lidar/top/pointcloud:/sensing/camera/image_raw
+export LD_PRELOAD=/path/to/ROSE/heaphook/librose_heaphook.so
+export ROS_DISABLE_LOANED_MESSAGES=0      # zero-copy receive; see Caveats
+ros2 run <your_package> <your_node>
 ```
 
-`ROSE_TOPICS` is a colon-separated list of fully qualified topic names. Anything
-not listed goes to the delegate. `ROSE_ROUTE_DEBUG=1` prints one line per routing
-*miss* — `[rose-route] MISS topic='<name>' env='<ROSE_TOPICS>'` on stderr, for
-every topic that is created but not in the list — which is the fastest way to
-catch a name that does not match. Hits print nothing, and nothing is printed at
-all while `ROSE_TOPICS` is unset.
+| variable | default | meaning |
+|---|---|---|
+| `ROSE_TOPICS` | unset | colon-separated fully qualified topic names on the kernel data plane; everything else goes to the delegate |
+| `ROSE_ROUTE_DEBUG` | unset | print one line per topic that is created but not in `ROSE_TOPICS` |
+| `ROS_DISABLE_LOANED_MESSAGES` | 1 | set to 0 for the loaned (zero-copy) take; read by rclcpp, not by ROSE |
+| `ROSE_SIZE_THRESHOLD` | 64 KiB | allocations at or above this size are routed into the band by the heap hook |
 
-Every environment variable the rmw and the heap hook read:
-
-| variable | read by | default | meaning |
-|---|---|---|---|
-| `ROSE_TOPICS` | rmw | unset (nothing routed) | colon-separated fully qualified topic names that use the kernel data plane; everything else goes to the delegate. |
-| `ROSE_ROUTE_DEBUG` | rmw | unset | if set, print a `[rose-route] MISS ...` line on stderr for each topic not in `ROSE_TOPICS`. |
-| `ROS_DISABLE_LOANED_MESSAGES` | rclcpp (not the rmw) | 1 | set to 0 to enable the loaned (zero-copy) take path. See Caveats. |
-| `ROSE_SIZE_THRESHOLD` | heap hook | `ROSE_P2_SIZE_THRESHOLD` (64 KiB) | bytes; allocations at or above it are routed to the arena. Values below 64 are ignored. Read once, when the rmw attaches the hook. |
-| `ROSE_SEG_SIZE` | rmw | per type: fixed struct size + 64 KiB | bytes; overrides the per-slot variable-part hint given to the kernel at topic creation, for all topics. It also sizes the carve window a loaned message resizes into. |
-| `ROSE_DIRECT_WAIT` | rmw | 1 | diagnostic/A-B switch. 0 selects the older bridge wait path instead of blocking directly on the eventfds. |
-| `ROSE_DELEGATE_POLL_MS` | rmw | 20 (minimum 1) | diagnostic/A-B switch. Cap on the wait timeout while delegate entities (services, clients, events, non-ROSE subscriptions) exist, since their readiness is only harvested between polls. Not applied when there are none. |
-| `ROSE_WAIT_DEBUG` | rmw | unset | diagnostic. If set, print one `[rose_wait] ...` block on stderr with the entity counts seen by the first wait, i.e. why the direct path was or was not taken. |
-| `ROSE_SINGLE_IMAGE` | rmw | 1 | diagnostic/A-B switch. 0 writes both the flattened and the loanable image into every slot instead of one. |
-| `ROSE_PUB_RELEASE` | rmw | 1 | diagnostic/A-B switch. 0 drops the publisher's slot ownership with a separate `ROSE_FREE_SLOT` after `ROSE_PUBLISH_P2` instead of folding it into the publish. |
-
-Module parameters, all with working defaults:
+Module parameters that matter in practice (`/sys/module/rose_core/parameters/`):
 
 | parameter | default | meaning |
 |---|---|---|
-| `arena_mb` | 256 | per-node arena size in MB, 1..3072. Read-only after load. This reserves address space, not memory: pages are faulted in on use. Every in-flight message of a node shares it: depth x message size x the readers still holding older messages must fit. |
-| `alloc_nextfit` | N | allocate slots with a forward-only next-fit hint instead of first-fit. |
-| `contig_kb` | 0 (off) | slots at least this large (KB) get physically contiguous backing, for importers that cannot scatter (videobuf2 dma-contig). Unnecessary behind an IOMMU and costly on the dma path; enable only for a device that needs it. |
-| `contig_max_order` | 6 | largest page order used for contiguous slot backing. |
-| `huge_mb` | 64 | huge-page zone per node (MB, 0 = off). Repeated slots of at least `huge_min_kb` are placed at the top of the payload area, backed by 2 MB runs and mapped with one PMD each, in every process that reads them. Address space until populated; needs an even `arena_mb`. |
-| `huge_min_kb` | 2048 | slots at least this large are candidates for the huge zone. |
-| `huge_after` | 4 | large allocations a node makes before its zone is populated (by a worker, never on the publish path). |
-| `huge_slots_total` / `huge_fallback_total` | — | read-only counters: slots served from a huge zone, and large slots that had to take 4 KB pages (zone unpopulated or full). |
-| `huge_faults_total` / `huge_kb_total` | — | read-only counters: arena faults answered with a 2 MB PMD, and memory populated into huge zones (KiB). |
-| `quarantine_mb` | 64 | freed payload held per node before reuse, so a reader holding a stale pointer keeps seeing consistent bytes. 0 disables. |
-| `retain_mb` | 32 | payload retained per TRANSIENT_LOCAL topic for late joiners. 0 disables durability. |
-| `pfn_map` | Y | map arena pages as pfns with write-notify. `N` selects the older page-backed path, which cannot enforce durability or export `dma-buf`. |
-| `stale_detect` | N | encode a generation in payload addresses so a stale read faults instead of returning another message's bytes. **Experimental** — it also refuses some legitimate reads. |
-| `retain_broken_total` | — | read-only counter: times a publisher overwrote a message it still owed a late joiner. |
-| `retain_evicted_total` | — | read-only counter: retained messages released to stay within `retain_mb`. |
-| `retain_refused_total` | — | read-only counter: retentions declined because a payload is already retained by too many messages. |
-| `arena_kb_total` | — | read-only: kernel memory actually allocated to node arenas (KiB). Not visible in any process's PSS, so report it alongside. |
-| `lapped_total` | — | read-only counter: messages a lagging subscriber never received because the topic ring wrapped past it. This is the cost of best-effort delivery, made visible. |
+| `arena_mb` | 256 | per-node payload area in MB (address space; pages are faulted in on use) |
+| `quarantine_mb` | 1 | freed payload held before reuse, so a stale reader sees consistent bytes |
+| `retain_mb` | 32 | payload retained per TRANSIENT_LOCAL topic for late joiners |
+| `contig_kb`, `contig_max_order`, `contig_dma` | 0, 6, N | physically contiguous slots for dma-contig importers without an IOMMU (see below) |
+| `huge_mb` | 64 | 2 MB-page zone per node for large repeated slots; 0 disables |
+| `lapped_total`, `retain_broken_total`, `arena_kb_total` | read-only | messages a lagging subscriber missed, retained snapshots a publisher overwrote, kernel memory in arenas |
 
-Read the counters at `/sys/module/rose_core/parameters/`. There is no other
-statistics interface yet; behaviour is otherwise observed with `dmesg` and with
-`bpftrace` on the ioctl boundary.
+### Handing topic memory to a device
 
-### Optional: hand topic memory to a device
+`ROSE_EXPORT_DMABUF` wraps a slot in a dma-buf. Queue that fd to a V4L2 capture
+device in `V4L2_MEMORY_DMABUF` mode and the driver writes frames into topic
+memory; publishing hands the slot over with no copy. `kernel/bench_v4l2.c` is the
+complete example (both the copy path and the DMA path, against any `/dev/videoN`).
 
-`ROSE_EXPORT_DMABUF` wraps an allocated slot in a `dma-buf` and returns its fd.
-Give that fd to a device — a V4L2 capture node in `V4L2_MEMORY_DMABUF` mode, a
-GPU, an FPGA — and it DMAs straight into topic memory, which the publisher then
-publishes as-is. `ROSE_IMPORT_DMABUF` is the mirror, for when the device owns the
-allocation: its pages are attached into a window at the top of the node's band and
-given an ordinary slot. The exported fd pins the slot, so the kernel will not
-reclaim memory a device may still be writing.
-
-Import needs the exporter's scatterlist to carry `struct page`s — udmabuf, the
-dma-heap system heap, shmem-backed GEM, most videobuf2 planes. Device memory with
-no `struct page` is refused with `-EOPNOTSUPP` rather than mapped wrongly.
-
-The export path is the primary one, and it closes without a CPU in the loop.
-Once a loaned message's slot has been handed to a device, the device's
-completion arrives as a `sync_file`; `rose_attach_fence(publisher, msg, fd)`
-(resolved with `dlsym`, like the export call) attaches it to the loan, and the
-ordinary `publish(std::move(loaned))` then goes through `ROSE_PUBLISH_FENCED`:
-the kernel validates the request immediately and publishes the slot the moment
-the fence signals, waking subscribers from a worker. A fence that signals an
-error or does not signal within a second drops that message and releases the
-slot, with one line in `dmesg`.
-
-Import is the fallback for a device that insists on owning its buffers, and it
-has one entry point: `rose_adopt_dmabuf(publisher, msg, &msg->data, fd, size)`
-imports the device's dma-buf into the publisher's band and points that vector
-member of a loaned message at the pages, so the ordinary
-`publish(std::move(loaned))` references them without a copy and the kernel
-takes over the buffer's lifetime with the publish. The vector must still be
-empty and must not be resized afterwards, and the device must not write into
-the buffer again until the message has been consumed. The last argument, a
-release eventfd, is how the application knows: `ROSE_SLOT_WATCH` arms it and
-the kernel writes 1 to it once, when the slot is reclaimed - every subscriber
-has returned the message, retention has let go, no device fd holds it, and the
-import has been handed back to the exporter. Requeue the driver's buffer only
-after that and a buffer ring is safe with no depth heuristic. `test/rose_tl_test`'s
-`adopt_talker` does this with udmabuf standing in for the device (`--pool=N`
-reuses a ring of N buffers on that signal), and `tl_listener` verifies every
-byte.
-
-The other direction, a device that *consumes* messages, needs no copy into a
-device input buffer either: `rose_export_taken_dmabuf(subscription, msg)` on a
-message received through the loaned take returns a read-only dma-buf of its
-payload, wherever the publisher put it (its own slot, a referenced slot, or a
-buffer it adopted). Hand that fd to an accelerator as its input and it reads
-the message where it lies. The kernel pins the payload until the device closes
-the fd, so the loan may be returned first, and a slow device holds the
-publisher's arena exactly as a slow reader would. `export_listener` in
-`test/rose_tl_test` does this and verifies the bytes through the dma-buf. With
-the publisher side this closes the chain: sensor DMA into a slot, a fence
-publishing it, an accelerator reading it in place and DMAing its result into
-the next slot - the CPU touches metadata only.
-
-All four entry points (`rose_export_loaned_dmabuf`, `rose_attach_fence`,
-`rose_adopt_dmabuf`, `rose_export_taken_dmabuf`) are resolved at run time so a node still runs on any other
-rmw. `rmw_implementation` loads the rmw with `RTLD_LOCAL`, so `dlsym(RTLD_DEFAULT,
-...)` does not find them: take a handle on the already-loaded library first,
-`dlopen("librmw_rose_cpp.so", RTLD_NOW | RTLD_NOLOAD)`, and `dlsym` on that.
-
-## Verify
-
-`rose_pc_test` below, and the `rose_test` package (`blob_talker`/`blob_listener`)
-that `run_soak_1mb.sh` and `run_stress_poison.sh` drive, live in the colcon
-workspace (`/root/rose_ws/src`, or `$ROSE_WS`), not in this repository. Only
-`rose_tl_test` and its `rose_msgs` dependency are in `test/`.
+Drivers that use videobuf2 dma-contig (Raspberry Pi unicam, many CSI receivers)
+need the whole buffer in one physical run, and devices without an IOMMU often
+reach only part of memory. Load the module with
 
 ```sh
-# 3 MB PointCloud2 round-trip: nested Header and its Time, the PointField
-# sequence, the data vector, and both string representations. Expect fail=0.
-ros2 run rose_pc_test pc_listener &
-ros2 run rose_pc_test pc_talker
-
-# TRANSIENT_LOCAL durability: a subscriber started after the publisher goes quiet
-# must still receive the retained history, byte-exactly.
-ros2 run rose_tl_test tl_talker --depth=5 --count=8 &
-sleep 6
-ros2 run rose_tl_test tl_listener --depth=10 --secs=5
-
-# The import path: adopt_talker publishes the same messages with the payload
-# adopted from a udmabuf (a device-owned buffer), no copy anywhere. Needs
-# loans on for the publisher. Expect the same byte-exact verification.
-ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test adopt_talker --depth=5 --count=4 &
-sleep 3
-ros2 run rose_tl_test tl_listener --depth=10 --secs=3
-
-# The same with a device ring of 6 buffers reused on the release signal: with
-# depth 5, buffer i is written again only after message i has been evicted from
-# retention. Expect "N buffer reuses after release" and no timeout.
-ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test adopt_talker --depth=5 --count=12 --pool=6
-
-# A subscriber handing each message to a device: export_listener exports the
-# taken payload as a dma-buf and verifies the bytes through it. Works against
-# either talker. Needs loans on for the subscriber.
-ROS_DISABLE_LOANED_MESSAGES=0 ros2 run rose_tl_test export_listener --depth=10 --secs=3
-
-# With --rewrite the publisher overwrites what it still owes the late joiner.
-# The subscriber must then receive NOTHING rather than anything corrupt, and
-# retain_broken_total must rise.
-ros2 run rose_tl_test tl_talker --depth=5 --count=8 --rewrite &
-
-# ioctl-level checks, no ROS 2 processes involved
-cd kernel && make tests
-
-# dma-buf export and import, both directions. Uses udmabuf as a foreign
-# exporter, so no hardware is needed.
-sudo ./test_dmabuf
-
-# Publisher/topic relationships beyond 1:1 — one publisher on many topics, many
-# publishers on one topic, and a payload shared by messages on two topics.
-sudo ./test_multirel
-
-# A second fd must not be able to destroy another fd's node, unsubscribe its
-# subscription, or return a slot on a topic it does not subscribe to.
-sudo ./test_owner
-
-# The loaded module's ABI signature and geometry agree with this header and
-# with its module parameters.
-sudo ./test_query
-
-# The first endpoint on a topic fixes its type; a second type is refused with
-# EPROTO and told what the topic carries.
-sudo ./test_types
-
-# A publish behind a dma_fence lands when the fence signals, an already
-# signalled fence publishes at once, a fence that never signals drops the
-# message at the timeout and releases the slot. Uses sw_sync (debugfs).
-sudo ./test_fence
+sudo insmod rose_core.ko contig_kb=2048 contig_max_order=10 contig_dma=1
 ```
 
-`run_soak_1mb.sh` and `run_stress_poison.sh` exercise sustained publishing under
-page reuse; the stress script builds the `POISON=1` module itself before loading
-it. Both take the workspace and module locations from `ROSE_WS`, `ROSE_ROOT`,
-`ROSE_KDIR` and `ROSE_HEAPHOOK` when set.
+so slots of 2 MB and above are backed by a single run allocated from ZONE_DMA.
 
-If the rmw stub signatures drift from the installed distribution, regenerate
-`rmw_stubs.cpp` against the real headers. The script searches the header
-directory recursively, so either `include/rmw` or `include/rmw/rmw` works, and it
-skips every function already defined in the hand-written `rmw_*.cpp` files:
+From a node, four entry points cover the rest of the device story and are
+resolved at run time so the node still runs on any other rmw:
+`rose_export_loaned_dmabuf` (a loaned message's slot as a dma-buf for a device
+to fill), `rose_attach_fence` (publish when the device's `sync_file` signals),
+`rose_adopt_dmabuf` (a device-owned buffer becomes the payload of a loaned
+message), `rose_export_taken_dmabuf` (a received message as a read-only dma-buf
+for an accelerator). Because `rmw_implementation` loads the rmw with
+`RTLD_LOCAL`, resolve them through
+`dlopen("librmw_rose_cpp.so", RTLD_NOW | RTLD_NOLOAD)` and `dlsym` on that handle.
 
-```sh
-python3 scripts/gen_stubs.py /opt/ros/jazzy/include/rmw rmw_rose_cpp/src/rmw_stubs.cpp
-```
+## Evaluation
+
+Setup: Xeon E5-2696 v4 (2.2 GHz, 44 cores), 128 GB, Ubuntu 24.04, Linux 6.8,
+ROS 2 Jazzy. Frames come from the `vivid` virtual camera through the V4L2 API at
+30 fps; latency is measured from the driver returning the frame (`VIDIOC_DQBUF`)
+to the subscriber callback. Every arm is the same binary with
+`RMW_IMPLEMENTATION` changed, except Agnocast, which uses its own API. About
+1,060 frames per configuration after warm-up. Figures are regenerated from the
+paper's data.
+
+### Where the time goes without ROSE
+
+Share of end-to-end latency taken by the device-to-message copy (red), the
+transport (borrow and publish) and delivery, for six transports. The copy the
+zero-copy transports cannot remove is 70 to 95 percent of their total at 2160p.
+
+![share of end-to-end latency per stage, 1080p and 2160p](figures/motivation_breakdown.png)
+
+### End-to-end latency against frame size
+
+One camera, one subscriber. Fixed-size `uint8[N]` messages (top) use DDS loans;
+`sensor_msgs/Image` (bottom) is a variable-size type, which DDS and iceoryx2
+cannot loan, so they run the copy path. ROSE stays at 85 to 96 µs from 0.6 MB
+to 15.8 MB; the closest other arm at 2160p is 56x slower.
+
+![latency vs frame size, fixed-size messages](figures/w4a_fixed.png)
+
+![latency vs frame size, sensor_msgs/Image](figures/w4a_image.png)
+
+### Topologies
+
+1080p `sensor_msgs/Image`, eight endpoints: one camera to eight subscribers,
+eight cameras to one subscriber, eight cameras on eight topics between one
+publisher and one subscriber process. Boxes are the 10th to 90th percentile,
+whiskers min and max, dots the median. ROSE medians are 123, 20 and 23 µs; the
+fastest other arm is 5.5x, 58x and 107x slower.
+
+![latency per topology](figures/w4d_topology.png)
+
+### Breakdown with ROSE
+
+The same stages as the motivation figure, in absolute microseconds, with ROSE
+added. The device-to-message stage does not exist on ROSE's DMA path; what
+remains is the cost of exporting the slot, 31 µs at 1080p and 51 µs at 2160p,
+which does not scale with the frame because no bytes move.
+
+![end-to-end latency breakdown including ROSE](figures/w6_breakdown.png)
+
+### A real camera on a robot
+
+Raspberry Pi 4 (TurtleBot 3, 4 GB, Ubuntu 24.04, `6.8.0-1048-raspi`), IMX219
+over CSI-2 through the `unicam` driver, 1080p raw10 frames of 2.59 MB, 200
+frames, `kernel/bench_v4l2` with `contig_kb=2048 contig_max_order=10 contig_dma=1`:
+
+| path | e2e p50 | e2e p99 | max |
+|---|---|---|---|
+| driver buffer, copy into the message slot | 5,489 µs | 9,616 µs | 9,618 µs |
+| driver DMA into the message slot (ROSE) | 15.3 µs | 34.5 µs | 82.3 µs |
 
 ## Caveats
 
-Load-bearing for anyone running this.
-
-- **Subscriber-side zero-copy is not the default.** The owned take path rebuilds
-  the message, which copies the whole payload; only the loaned path hands back a
-  pointer into the arena. That needs `ROS_DISABLE_LOANED_MESSAGES=0`, and see the
-  next point for when it is safe.
-- **Loaned take assumes the subscriber does not retain the message.** rclcpp
-  returns the loan when the callback returns, which is why ROS 2 disables loans by
-  default. A node that parks the message for later — Autoware's concatenate node
-  does, until all its input clouds arrive — reads memory whose loan is already
-  back. The quarantine bounds the window; it does not close it. Leave
-  `ROS_DISABLE_LOANED_MESSAGES` unset for anything load-bearing.
-- **One message type per topic, enforced.** Every endpoint sends the kernel its
-  ROS type name and a hash of its introspection layout; the first fixes the
-  topic's identity and a later endpoint that differs is refused (`EPROTO`, with
-  the topic's type in the error). This is what makes reading another process's
-  bytes through a pointer safe. It also refuses a C-typesupport (rclpy) endpoint
-  against a C++ one on the same topic, because their memory layouts differ.
-- **QoS is depth and durability only.** The ring is per topic and shared by
-  every publisher on it: the first endpoint fixes the depth (1..1024, 0 = 16),
-  and a subscriber that falls more than the depth behind skips what the ring
-  overwrote (`lapped_total` counts it). KEEP_ALL becomes KEEP_LAST at the ring
-  maximum of 1024. RELIABLE is downgraded to best-effort and
-  KEEP_ALL to KEEP_LAST with the requested depth. Each downgrade logs a warning
-  once per endpoint when the publisher or subscription is created, and
-  `rmw_qos_profile_check_compatible` reports `WARNING` (never `ERROR`) for a
-  RELIABLE subscription and for a TRANSIENT_LOCAL subscription against a
-  VOLATILE publisher.
-- **Durability is a pin, and a publisher can break it.** Retention costs no copy
-  because the pages simply are not reclaimed, but a publisher that rewrites a
-  retained buffer in place destroys the snapshot. That is detected and counted
-  (`retain_broken_total`), and the affected message is withheld rather than
-  delivered corrupt — a late joiner gets fewer messages, never wrong ones.
-- **No DDS bridge.** Every participant on a routed topic must run `rmw_rose_cpp`
-  with the same `ROSE_TOPICS`; a plain DDS subscriber receives nothing. There is
-  no per-endpoint coexistence.
-- **Graph queries merge the delegate's view with the kernel's.** Every node has a
-  delegate twin, so `ros2 node list` works; `ros2 topic list -t` shows ROSE
-  topics with their type, and `ros2 topic info` counts the kernel's publishers
-  and subscribers, because the rmw appends `ROSE_GET_TOPICS` to what DDS
-  discovery reports. `ros2 topic echo` / `hz` on a ROSE topic carrying a C++
-  type still fails: the Python CLI brings the C typesupport, whose layout the
-  type check refuses (see above), and a ROSE topic cannot be read without the
-  matching layout.
-- **Same host only.** Services, clients and remote transport stay with the
-  delegate. Serialization is never supported on ROSE-native topics, by design.
+- **Loaned take assumes the subscriber does not keep the message.** rclcpp
+  returns the loan when the callback returns (which is why ROS 2 disables loans
+  by default). A node that stores the message past the callback reads memory
+  whose loan is already back. Leave `ROS_DISABLE_LOANED_MESSAGES` unset for
+  such nodes; the owned take copies once and is always safe.
+- **One message type per topic.** The first endpoint fixes the type; a later
+  endpoint with a different layout is refused with `EPROTO`. This also refuses
+  the Python CLI (`ros2 topic echo`) on a topic carrying a C++ type, because the
+  C typesupport has a different layout.
+- **QoS is depth and durability.** The ring is per topic and shared by its
+  publishers (depth 1..1024). RELIABLE is served best-effort and KEEP_ALL as
+  KEEP_LAST at the ring maximum; each downgrade is logged once per endpoint.
+- **Same host, no DDS bridge.** Every participant on a routed topic must run
+  `rmw_rose_cpp` with the same `ROSE_TOPICS`. Services, clients and remote
+  transport go to the delegate.
 - **Out-of-tree kernel module**, so kernel-version dependent.
 
-## Measurements
+## Repository layout
 
-Figures that justify defaults are collected here rather than in code comments.
+```
+kernel/        rose_core.c, rose_ioctl.h (the kernel/userspace contract), Makefile
+               test_*.c   ioctl-level checks (make tests)
+               bench_*.c  device DMA benches (make bench): bench_v4l2 for any V4L2 device
+               rose_dmatest*  a probe that maps a dma-buf through a PCIe device behind an IOMMU
+heaphook/      rose_heaphook.c, the LD_PRELOAD interposer, and its standalone tests
+rmw_rose_cpp/  the rmw implementation (ament_cmake package); rmw_stubs.cpp is generated
+figures/       the evaluation figures above
+```
 
-All figures below were taken on the development host (Linux 6.8, Autoware
-sensing workloads or the synthetic talker/listener pairs in `test/`) while the
-corresponding default was chosen; they are the origin of the default, not an
-evaluation. Sections refer to the parameter or design choice they justify.
-
-### Kernel defaults
-
-- **`contig_kb` off.** With contiguous backing on, a 1080p camera workload
-  measured a dma p50 of 799 us at `contig_kb=1024` against 175 us off, about
-  4x, because the per-frame ALLOC does high-order allocation. Off, dma latency
-  is flat across frame size.
-- **`quarantine_mb = 1`.** The window delays page reuse, so a fixed-size
-  payload lands on cold pages when it is large: at 64 MB, 36.6 newly faulted
-  pages per publish and p50 360.6 us; at 1 MB, 0.6 pages and 195.6 us. Fully
-  off measured slightly worse (200.8 us) and leaves no margin for a reader
-  descheduled between dropping its barrier and reading.
-- **First-fit allocation (`alloc_nextfit=N`).** Next-fit's forward-only hint
-  first-touches every arena page: 130,556 faults over 400 messages on a 1 MB
-  payload, with a p99-p50 spread of 691 us against 100 us for first-fit.
-- **TAKE re-arms the eventfd only while `retain_count > 0`.** Re-arming on
-  every take costs an extra wakeup and a full executor wait-set pass, measured
-  at 1.3-1.8x p50 on the owned-take path.
-- **`ROSE_P2_SIZE_THRESHOLD = 64 KB`.** Under Autoware with the threshold at
-  1 KB, 37k ALLOC + 37k FREE ioctls per 20 s cost 199 ms of kernel time against
-  3.6 ms for the pointcloud work itself. Lidar payloads run 118 KB to 3 MB, so
-  64 KB keeps all of them arena-resident while dropping about 98% of the ioctl
-  traffic.
-- **`ROSE_P2_PUB_RELEASE` (FREE folded into PUBLISH).** A 1 KB message cost
-  16.9 us of kernel time across about 5.2 ioctls; halving the arena (and the
-  slot table the allocator scans) moved alloc only from 4.01 to 3.68 us, so the
-  cost is the syscall round trip, about 3.3 us a call, and the only lever is
-  fewer calls.
-- **`ROSE_DMABUF_SUBRANGE`.** Exporting a whole slot to a V4L2 device let it
-  overwrite the loanable header and land the payload 32 bytes early: a 1080p
-  capture published 12 frames the subscriber rejected.
-
-### rmw design choices
-
-- **Direct wait path over the bridge.** The bridge hop cost 32-64 us from
-  publish to the bridge thread's wake and 64-128 us from bridge to take, about
-  200 us end to end for a 1 KB message.
-- **An all-ROSE wait set never occurs.** Every rclcpp node carries six parameter
-  services; a typical wait set showed `services=7 deleg_subs=1`, which is why
-  the direct path is chosen by rate, not by composition.
-- **`ROSE_DELEGATE_POLL_MS = 20`.** A first guess of 2 ms raised CPU from 1.6%
-  to 3.7%. Sweeping 2/5/10/20/50 ms gave p50 133/126/112/106/114 us at
-  3.7/2.0/1.5/1.4/1.3% CPU; the bridge path sat at 170 us and 1.6%.
-- **Harvest the delegate only when needed.** Harvesting every round cost
-  1.8% -> 3.4% CPU on a 1 KB stream.
-- **One poll() over all eventfds.** On a 50-topic 1 KB workload the process
-  made 2,898,619 syscalls, 2,504,300 of them poll (86%) against 100,112
-  data-plane ioctls (3.5%); CycloneDDS over iceoryx made 211,786 in total.
-- **drain_wakeup reads once.** A drain loop's second read was always EAGAIN:
-  104,002 reads for 50,000 messages on the same workload.
-- **One image per slot (`ROSE_SINGLE_IMAGE`).** Slot size drives subscriber
-  page faults: 130.8 faults per message against 2.6 for the variable-size case.
-- **Loans for fixed `uint8[N]` shapes.** rmw_publish took 256-512 us for the
-  fixed shape against 32-64 us for the variable one.
-- **Skip init_function on a borrowed buffer.** Zeroing a `uint8[1048576]`
-  message raised CPU from 6.9% to 8.8%.
-- **Lazy band mapping.** One Autoware run reached node id 113; mapping every
-  node's band at creation had committed about 29 GB.
-
-### Huge-page zone (`huge_mb`)
-
-Design, the full set of measurements (including the paper's W4a/W4d cells and
-an Autoware run, where end-to-end latency does not move) and the resulting
-recommendation are in [docs/hugepage.md](docs/hugepage.md).
-
-The test talker/listener pair (3 MB PointCloud2, TRANSIENT_LOCAL depth 5,
-30 messages at 10 Hz, `perf stat` over each whole process including startup),
-`huge_mb=0` against the default 64, one run each after a warm-up run:
-
-| process | pages | minor faults | dTLB load / store misses | task clock |
-|---|---|---|---|---|
-| talker | 4 KB | 48,081 | 310 k / 450 k | 204 ms |
-| talker | 2 MB | 8,197 | 180 k / 58 k | 141 ms |
-| listener, owned take | 4 KB | 9,625 | 397 k / 159 k | 183 ms |
-| listener, owned take | 2 MB | 4,263 | 262 k / 94 k | 173 ms |
-| listener, loaned take | 4 KB | 7,326 | 301 k / 31 k | 159 ms |
-| listener, loaned take | 2 MB | 2,727 | 263 k / 33 k | 160 ms |
-
-The publisher writes every page of every frame, so it pays the translation
-cost in full and gets the full saving: 83% fewer faults, 87% fewer dTLB store
-misses, about 30% less CPU. The reader's remaining faults and dTLB load misses
-are mostly process start-up (the loaned-take rows put the arena's share at a
-few thousand faults and a few tens of thousands of misses); its faults still
-halve. 26 of the 30 slots came from the zone: the first four went to 4 KB pages
-while the worker populated it, one fell back. 64 PMD mappings served what
-would have been about 26 x 768 x 2 PTE faults.
-
-Where the time goes, per 3 MB message (`lat_talker`/`lat_listener`, 20 Hz, 80
-messages, first 5 skipped, both processes pinned to one NUMA node; p50, us):
-
-| QoS | pages | fill (publisher writes the frame) | publish() | publish -> callback, owned take | publish -> callback, loaned take |
-|---|---|---|---|---|---|
-| volatile | 4 KB | 430 | 10 | 674 | 238 |
-| volatile | 2 MB | 378 | 10 | 633 | 256 |
-| TRANSIENT_LOCAL | 4 KB | 2,550 | 48 | 666 | 198 |
-| TRANSIENT_LOCAL | 2 MB | 415 | 19 | 670 | 306 |
-
-Two things follow. First, huge pages pay when mappings are torn down, not in
-steady state: a volatile topic reuses its depth x size working set with the
-PTEs left in place, so neither configuration faults after warm-up and the
-rows agree; a TRANSIENT_LOCAL topic write-protects every published slot, so
-the publisher re-faults 768 pages per frame with 4 KB pages and 2 with 2 MB
-pages, and its per-frame cost drops from 2.6 ms to 0.43 ms. The same applies
-to any pattern that maps fresh pages: a new subscriber, a slot the ring has
-not reused, process start. Second, publish-to-callback latency does not move,
-because the stamp is taken after the fill and that path (wake, take, and for
-the owned take a 3 MB copy) has no page walks left to remove; the reader's
-in-place read of 3 MB is about 100 us either way.
-
-One trap, found on this two-socket host: the zone's pages must be allocated on
-the publisher's NUMA node (the worker does so), otherwise a huge-backed slot
-reads and writes remotely and comes out slower than 4 KB pages allocated in
-the faulting context. On the single-socket boards ROSE targets this does not
-arise.
-
-### Heap hook
-
-- **Equality lands in the arena.** With allocations of exactly the threshold
-  going to libc, publish copied the payload inline and showed a dip at exactly
-  64 KB: 282 us against 183 us at 256 KB.
-- **Carve-window registry of 64 entries.** A capture loop holds cameras x
-  driver buffers at once; the sizing case was 16 cameras x 4 buffers.
-
-### dma-buf through a real device
-
-- `vivid` is a platform device with no IOMMU group, so its DMA goes through
-  swiotlb, whose single-mapping limit is 256 KB; a 2 MB segment was rejected
-  outright. vb2 dma-contig wants one chunk for the whole buffer: order 10 for a
-  4 MB frame, order 12 for 15.8 MB, both beyond the buddy allocator. This is
-  why `rose_dmatest` exists.
+`rose_ioctl.h` has one source of truth in `kernel/`; the rmw package and the heap
+hook include that same file, and `ROSE_QUERY` verifies at start-up that the
+loaded module was built from the same contract.

@@ -43,7 +43,7 @@ add_library(rmw_rose_cpp SHARED
   src/rmw_serialization.cpp
   src/rose_delegate.cpp
   src/rose_bridge.cpp
-  # generated: UNSUPPORTED stubs for everything else (scripts/gen_stubs.py)
+  # generated: UNSUPPORTED stubs for every rmw entry point not defined above
   src/rmw_stubs.cpp
 )
 
