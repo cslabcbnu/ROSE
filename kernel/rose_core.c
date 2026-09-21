@@ -787,6 +787,9 @@ static int rose_init_node_arena(struct rose_node *n)
 	/* One page pointer per payload page, filled in on first touch. 512 KB of
 	 * pointers for a 256 MB arena. */
 	n->page_cap = n->lut_pages;
+	/* The node struct is cleared on creation, so the run list is (re)initialised
+	 * here, with the page table it describes, not once at module load. */
+	INIT_LIST_HEAD(&n->cma_runs);
 	n->pages = kvcalloc(n->page_cap, sizeof(*n->pages), GFP_KERNEL);
 	if (!n->pages) {
 		bitmap_free(n->imap);
