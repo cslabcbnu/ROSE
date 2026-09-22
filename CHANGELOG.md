@@ -1,0 +1,108 @@
+# Changelog
+
+## Unreleased (main after v1.1)
+
+Measured on a real robot for the first time: a TurtleBot 3 (Raspberry Pi 4,
+IMX219 camera through the `unicam` CSI-2 driver, `bcm2835-isp`). Everything
+needed to get there is in the kernel module; the bench nodes and harness live in
+the bench workspace outside this repository.
+
+### Kernel
+- **Contiguous slots from CMA (`contig_cma`).** The buddy allocator stops at
+  4 MB; an 8 MP raw frame is 10 MB. With `contig_cma=1` a contiguous slot is one
+  run from `dma_alloc_pages()` on the module's device, which on boards like the
+  Pi draws from the CMA area placed inside every peripheral's DMA window. Runs are
+  tracked per node and returned whole at teardown.
+- **Recycled slots skip the contiguous populate.** Arena pages stay installed for
+  the node's lifetime, so a range populated once is still one run; the populate
+  used to allocate and zero a fresh 4 MB run on every ALLOC and throw it away.
+  On the Pi this was 1.9 ms per frame; the dma cell is 0.31 ms without it.
+- **Single run per slot, ZONE_DMA option.** The contiguous populate takes the
+  smallest order that covers the slot (a 633-page frame was 512 + 121 pages, which
+  dma-contig refuses) and `contig_dma=1` allocates from ZONE_DMA for devices with a
+  narrow DMA mask and no IOMMU.
+
+### Evaluation (README)
+- The paper's camera sweep repeated on the IMX219 at four raw10 frame sizes
+  (0.38 to 10.2 MB) against Agnocast, CycloneDDS+SHM, FastDDS, FastDDS/UDP and
+  CycloneDDS: ROSE's dma path stays at about 0.3 ms at every size, the copy paths
+  scale with the frame, the closest arm is 67x slower at 10 MB.
+- A device pipeline, camera to hardware ISP to consumer, with the ISP reading a
+  received message in place and writing the next message's slot: 8.0 ms end to end
+  including the ISP's 6.3 ms, against 28 to 62 ms for the copy pipelines.
+- README rebuilt around the paper's figures; design notes, helper scripts and the
+  durability test package moved out of the tree.
+
+## v1.1 (2026-09-22)
+
+Everything the WiP paper (v1.0-paper) left open on the device side, plus the
+audit that followed it. 29 commits, 69 files, about +5,200 / -1,200 lines.
+
+### Correctness and safety
+- **fd ownership enforced** on `DESTROY_NODE`, `UNSUBSCRIBE` and `RETURN_SLOT`: a
+  foreign fd can no longer destroy another process's node or return its slots.
+- **One message type per topic**, enforced in the kernel: every endpoint sends its
+  type name and a hash of its introspection layout; a later endpoint that differs
+  is refused with `EPROTO` naming the topic's type. Also refuses a C-typesupport
+  (rclpy) endpoint against a C++ one, whose layout differs.
+- **`ROSE_QUERY` and an ABI signature.** The module reports a hash of every ioctl
+  command value and band constant plus its geometry and enabled features; the rmw
+  refuses to start on a mismatch instead of misreading the arena.
+- `publisher_gid` identifies the publishing node; `ROSE_TAKE_P2` failures are
+  reported instead of swallowed; a duplicated subscription-registry insert and a
+  16-byte-element vector copy bug fixed; `calloc` follows `malloc`'s threshold in
+  the heap hook; `ROSE_SYSTEM_END` is the arena bound everywhere.
+
+### Device DMA (the export axis)
+- **`ROSE_PUBLISH_FENCED`**: publish a loaned slot when a `dma_fence` (sync_file)
+  signals, from a kernel worker, with no application thread in the path; a fence
+  that errors or times out drops the message and releases the slot.
+- **Subscriber-side export** (`ROSE_DMABUF_READER`, `rose_export_taken_dmabuf`):
+  a received message as a read-only dma-buf, wherever the publisher put it, so an
+  accelerator consumes it in place. The kernel pins the payload until the device
+  closes the fd.
+- **Import path** (`rose_adopt_dmabuf`, `ROSE_P2_PUB_RELEASE_REFS`): a
+  device-owned dma-buf becomes the payload of a loaned message without a copy.
+- **`ROSE_SLOT_WATCH`**: an eventfd that fires once when a slot is reclaimed, so a
+  device buffer ring can be requeued deterministically.
+- **Contiguous slots** for videobuf2 dma-contig importers (`contig_kb`,
+  `contig_max_order`), later completed by the CMA work above.
+
+### QoS, capacity, graph
+- Slot LUT widened to 32 bits (`arena_mb` valid from 1 to 3072), `KEEP_ALL`
+  served as `KEEP_LAST` at the 1024 ring maximum, depth 0 mapped to 16, and a
+  `lapped_total` counter for messages a lagging subscriber missed.
+- QoS downgrades warned once per endpoint; `rmw_qos_profile_check_compatible`
+  answers honestly; type names filled in.
+- `ROSE_GET_TOPICS` merged into the delegate's graph view, so `ros2 topic list -t`
+  and `ros2 topic info` see ROSE topics with their types and counts; graph queries
+  answered through the delegate.
+
+### Huge-page zone (`huge_mb`)
+- Repeated large slots backed by 2 MB runs and mapped with one PMD per process,
+  populated by a worker on the publisher's NUMA node. Measured: it removes the
+  publisher's re-fault cost under TRANSIENT_LOCAL retention (fill 2.55 ms to
+  0.42 ms per 3 MB frame) and start-up faults, and does not change end-to-end
+  latency in the paper's experiments or in Autoware. Kept as a retention and
+  warm-up mechanism.
+
+### Housekeeping
+- Comment pass over kernel, rmw, heap hook and tests: comments describe the code
+  as it is; history and measurement figures moved to the README.
+- `rmw_stubs.cpp` is a pure generated file; `make tests`, `make bench`,
+  `make POISON=1` targets; kernel-level tests for ownership, `ROSE_QUERY`, type
+  identity, fences (sw_sync), graph, reader export, slot watch, lapping, huge
+  zone.
+- Design notes written during this cycle (huge-page verdict, RDMA review, kernel
+  dispatch proposal and reading list) were moved out of the tree with v1.1's
+  README rebuild; they are kept alongside the bench workspace.
+
+## v1.0-paper (2026-09-10)
+
+The version measured in *Work-in-Progress: Extending ROS 2 Zero-Copy
+Communication from Device Driver* (RTSS 2026, Brief Presentations): kernel-owned
+node arenas with fixed virtual bands, page-bitmap slot allocation and a page to
+slot LUT, per-topic publish rings, the hybrid rmw with the FastDDS delegate, the
+`LD_PRELOAD` heap hook for unsized types, TRANSIENT_LOCAL retention as a page pin
+with in-place-rewrite detection, and dma-buf export of a slot to a V4L2 device
+with unbounded-payload loans and dma-buf cache maintenance.
