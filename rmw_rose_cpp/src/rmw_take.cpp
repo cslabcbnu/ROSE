@@ -9,6 +9,7 @@
 
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
+#include "rose_trace.hpp"
 
 #include "rmw_rose_cpp/identifier.hpp"
 #include "rmw_rose_cpp/rose_types.hpp"
@@ -110,6 +111,7 @@ rmw_ret_t take_impl(
   tm.topic_id = (uint32_t)info->topic.topic_id;
   tm.sub_id   = (uint32_t)info->sub_id;
 
+  const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
   if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
     // "Nothing new" is rc 0 with taken == 0. A negative rc is a real failure:
     // bad topic or sub id, a subscription this fd does not own, EFAULT.
@@ -118,6 +120,10 @@ rmw_ret_t take_impl(
   }
   if (!tm.taken) {
     return RMW_RET_OK;   // nothing available
+  }
+  if (t_take_call) {
+    rose_trace::rec_at(rose_trace::TAKE_CALL, t_take_call, tm.topic_id, tm.seq);
+    rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
   }
 
   // The message master lives in the source node's arena; map it on first
@@ -223,12 +229,17 @@ rmw_ret_t take_loaned_impl(
   tm.topic_id = (uint32_t)info->topic.topic_id;
   tm.sub_id   = (uint32_t)info->sub_id;
 
+  const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
   if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
     RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
     return RMW_RET_ERROR;
   }
   if (!tm.taken) {
     return RMW_RET_OK;   // nothing available
+  }
+  if (t_take_call) {
+    rose_trace::rec_at(rose_trace::TAKE_CALL, t_take_call, tm.topic_id, tm.seq);
+    rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
   }
 
   auto return_slot = [&]() {
