@@ -236,6 +236,36 @@ uncached on this SoC: the best copy-based arm is 66x slower at 10 MB and burns
 28 percent of the CPU against 1 to 3 for ROSE. Frame integrity was verified with
 the harness's content hash (`CHECK=1`): no mismatches.
 
+### A device pipeline: camera, ISP, consumer
+
+Same board. The camera's raw frame is published as a `sensor_msgs/Image`; a
+second node hands it to the Pi's hardware ISP (`bcm2835-isp`, a V4L2 mem2mem
+device) and publishes the processed 1080p YUYV frame (4.1 MB) as a fixed-size
+message; a third node consumes it. Latency is camera `DQBUF` to the consumer's
+callback, so it spans both hops and the ISP's own processing time (6.3 ms,
+identical in every arm). 300 frames per run, three runs pooled, µs.
+
+| pipeline | p50 | p99 | ISP node: hand-in / ISP / hand-out (median) |
+|---|---|---|---|
+| ROSE, dma-buf chain (camera DMAs into a slot, ISP reads it in place and writes the next slot) | 8,021 | 9,379 | 939 / 6,325 / 114 |
+| ROSE, copies (driver buffer → message, message → ISP buffer, ISP buffer → message) | 28,229 | 29,645 | 1,931 / 6,510 / 13,209 |
+| FastDDS, copies | 36,119 | 38,035 | 1,312 / 6,517 / 15,791 |
+| CycloneDDS+SHM, copies | 38,206 | 40,248 | 1,366 / 6,527 / 10,628 |
+| CycloneDDS, copies | 61,766 | 64,612 | 1,487 / 6,522 / 26,180 |
+
+Take the ISP out and the chain costs 1.7 ms end to end on ROSE against 22 to
+55 ms on the copy pipelines. Of ROSE's 1.7 ms, about 0.9 ms is handing the
+received message to the ISP (`rose_export_taken_dmabuf` plus the driver's
+`QBUF`, which on this cache-incoherent SoC includes cleaning 2.6 MB of cache
+for the device), and 0.1 ms is publishing the ISP's output slot. Handing the
+ISP's 4 MB output out through a copy costs 10 to 26 ms on the other arms,
+because the ISP's own buffers are mapped uncached and the transport copies the
+frame again on publish. In the ROSE chain the CPU never reads or writes a pixel.
+
+The camera and consumer nodes are the paper's bench nodes; the ISP node
+(`isp_node`: subscriber-side export in, loaned export out) lives in the same
+bench workspace, outside this repository.
+
 ## Caveats
 
 - **Loaned take assumes the subscriber does not keep the message.** rclcpp
