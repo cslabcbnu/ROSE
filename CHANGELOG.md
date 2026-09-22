@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (main after v1.1)
+## v1.2 (2026-09-22)
 
 Measured on a real robot for the first time: a TurtleBot 3 (Raspberry Pi 4,
 IMX219 camera through the `unicam` CSI-2 driver, `bcm2835-isp`). Everything
