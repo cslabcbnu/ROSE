@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (main after v1.2)
+
+### Kernel
+- **Device fit at attach.** The first time a device without an IOMMU attaches to
+  a slot exported from a node, the kernel records the device and, if the slot's
+  pages are not one run inside the device's DMA mask, re-backs the slot with a
+  run from the DMA API for that device (copying the contents and dropping the
+  owner's PTEs); the node's later slots of 64 KB and up are allocated for that
+  device from the start. On the Raspberry Pi this replaces `contig_kb`,
+  `contig_cma`, `contig_max_order` and `contig_dma`, which stay as a manual
+  override. An explicit "bind device fd" ioctl was tried first and dropped:
+  resolving a V4L2 fd to its DMA device needs `video_devdata()`, which
+  `symbol_get()` no longer serves for non-GPL exports since Linux 6.6.
+
 ## v1.2 (2026-09-22)
 
 Measured on a real robot for the first time: a TurtleBot 3 (Raspberry Pi 4,
