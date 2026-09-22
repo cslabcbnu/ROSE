@@ -61,6 +61,12 @@ bool RoseDelegate::load()
   ROSE_DLG_LOAD(create_wait_set,   "rmw_create_wait_set");
   ROSE_DLG_LOAD(destroy_wait_set,  "rmw_destroy_wait_set");
   ROSE_DLG_LOAD(wait,              "rmw_wait");
+  ROSE_DLG_LOAD(subscription_set_on_new_message_callback,
+    "rmw_subscription_set_on_new_message_callback");
+  ROSE_DLG_LOAD(service_set_on_new_request_callback,
+    "rmw_service_set_on_new_request_callback");
+  ROSE_DLG_LOAD(client_set_on_new_response_callback,
+    "rmw_client_set_on_new_response_callback");
   ROSE_DLG_LOAD(create_service,    "rmw_create_service");
   ROSE_DLG_LOAD(destroy_service,   "rmw_destroy_service");
   ROSE_DLG_LOAD(create_client,     "rmw_create_client");

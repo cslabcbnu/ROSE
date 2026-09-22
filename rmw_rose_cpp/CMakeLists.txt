@@ -28,6 +28,7 @@ add_library(rmw_rose_cpp SHARED
   src/rmw_node.cpp
   src/rmw_guard_condition.cpp
   src/rmw_wait.cpp
+  src/rmw_event_callbacks.cpp
   src/rmw_gid.cpp
   src/rmw_qos.cpp
   src/rmw_features.cpp

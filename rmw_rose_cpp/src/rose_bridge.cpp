@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "rmw_rose_cpp/rose_delegate.hpp"
+#include "rose_trace.hpp"
 
 namespace
 {
@@ -27,10 +28,21 @@ struct Bridge
   std::once_flag started;
   std::atomic<bool> stop{false};
 
-  // eventfd -> guard condition. Guarded by mtx. The epoll loop reads it only
-  // after being woken via ctlfd, so no lock is held across epoll_wait.
+  // eventfd -> guard condition, plus the optional on-new-message callback that
+  // replaces the guard condition while set. Guarded by mtx. The epoll loop
+  // takes it only after epoll_wait returns, so no lock is held while blocked.
+  // A callback runs WITH mtx held: it is rclcpp's enqueue-and-notify, and the
+  // lock is what makes clearing it (rmw_subscription_set_on_new_message_callback
+  // with null, just before the subscription is destroyed) a barrier against a
+  // call in flight on this thread.
+  struct Entry
+  {
+    rmw_guard_condition_t * gc = nullptr;
+    rmw_event_callback_t cb = nullptr;
+    const void * user_data = nullptr;
+  };
   std::mutex mtx;
-  std::unordered_map<int, rmw_guard_condition_t *> maps;
+  std::unordered_map<int, Entry> maps;
 
   /* Stop and join the thread here as well as in rose_bridge_shutdown(), because
    * destroying a joinable std::thread calls std::terminate - and an application
@@ -91,14 +103,29 @@ void bridge_loop()
         while (read(b.ctlfd, &drain, sizeof(drain)) == (ssize_t)sizeof(drain)) {}
         continue;
       }
-      // A ROSE eventfd fired. Trigger its guard condition — do NOT read() it;
-      // rmw_take owns the drain. Look up under lock (short critical section).
+      // A ROSE eventfd fired. With an on-new-message callback set, read the
+      // count (one read zeroes it; the kernel adds 1 per message) and hand it to
+      // the callback -- the events executor takes exactly that many times.
+      // Otherwise trigger the guard condition and do NOT read(): rmw_take owns
+      // the drain on the wait-set path.
       rmw_guard_condition_t * gc = nullptr;
       {
         std::lock_guard<std::mutex> lk(b.mtx);
         auto it = b.maps.find(fd);
         if (it != b.maps.end()) {
-          gc = it->second;
+          if (it->second.cb) {
+            uint64_t v = 0;
+            ssize_t rn;
+            do {
+              rn = ::read(fd, &v, sizeof(v));
+            } while (rn < 0 && errno == EINTR);
+            if (rn == (ssize_t)sizeof(v) && v > 0) {
+              rose_trace::rec(rose_trace::WAIT_RET, 0, 0);   // woken: a user thread is running
+              it->second.cb(it->second.user_data, (size_t)v);
+            }
+            continue;
+          }
+          gc = it->second.gc;
         }
       }
       if (gc) {
@@ -144,7 +171,7 @@ bool rose_bridge_register(int eventfd_fd, rmw_guard_condition_t * gc)
   }
   {
     std::lock_guard<std::mutex> lk(b.mtx);
-    b.maps[eventfd_fd] = gc;
+    b.maps[eventfd_fd].gc = gc;
   }
   struct epoll_event ev;
   ev.events = EPOLLIN | EPOLLET;         // edge-triggered: fire once per 0->1
@@ -170,6 +197,32 @@ void rose_bridge_unregister(int eventfd_fd)
     b.maps.erase(eventfd_fd);
   }
   kick(b);
+}
+
+bool rose_bridge_set_callback(int eventfd_fd, rmw_event_callback_t callback, const void * user_data)
+{
+  Bridge & b = bridge();
+  std::lock_guard<std::mutex> lk(b.mtx);
+  auto it = b.maps.find(eventfd_fd);
+  if (it == b.maps.end()) {
+    return false;
+  }
+  it->second.cb = callback;
+  it->second.user_data = callback ? user_data : nullptr;
+  if (callback) {
+    // Messages that arrived before the callback existed: the executor has no
+    // other way to learn about them, so report them now. The read also resets
+    // the count, so the next publish is a fresh edge for the bridge thread.
+    uint64_t v = 0;
+    ssize_t rn;
+    do {
+      rn = ::read(eventfd_fd, &v, sizeof(v));
+    } while (rn < 0 && errno == EINTR);
+    if (rn == (ssize_t)sizeof(v) && v > 0) {
+      callback(user_data, (size_t)v);
+    }
+  }
+  return true;
 }
 
 void rose_bridge_shutdown()

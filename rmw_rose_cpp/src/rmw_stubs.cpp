@@ -5,7 +5,7 @@
 // hand-written rmw_*.cpp files is skipped).
 //
 // Stub definitions for the rmw entry points ROSE does not implement: events and
-// on-new callbacks, dynamic types, content filters, network flow, log severity,
+// QoS events, dynamic types, content filters, network flow, log severity,
 // take_sequence, and the graph queries scoped by node or topic. An rmw
 // implementation must define every function it owns or the shared library
 // fails to link; each stub returns RMW_RET_UNSUPPORTED (or the type's null
@@ -25,15 +25,6 @@
 
 extern "C"
 {
-
-rmw_ret_t
-rmw_client_set_on_new_response_callback(rmw_client_t * client, rmw_event_callback_t callback, const void * user_data)
-{
-  (void)client;
-  (void)callback;
-  (void)user_data;
-  return RMW_RET_UNSUPPORTED;
-}
 
 rmw_ret_t
 rmw_count_clients(const rmw_node_t * node, const char * service_name, size_t * count)
@@ -198,15 +189,6 @@ rmw_serialization_support_init(const char * serialization_lib_name, rcutils_allo
 }
 
 rmw_ret_t
-rmw_service_set_on_new_request_callback(rmw_service_t * service, rmw_event_callback_t callback, const void * user_data)
-{
-  (void)service;
-  (void)callback;
-  (void)user_data;
-  return RMW_RET_UNSUPPORTED;
-}
-
-rmw_ret_t
 rmw_set_log_severity(rmw_log_severity_t severity)
 {
   (void)severity;
@@ -245,15 +227,6 @@ rmw_subscription_set_content_filter(rmw_subscription_t * subscription, const rmw
 {
   (void)subscription;
   (void)options;
-  return RMW_RET_UNSUPPORTED;
-}
-
-rmw_ret_t
-rmw_subscription_set_on_new_message_callback(rmw_subscription_t * subscription, rmw_event_callback_t callback, const void * user_data)
-{
-  (void)subscription;
-  (void)callback;
-  (void)user_data;
   return RMW_RET_UNSUPPORTED;
 }
 

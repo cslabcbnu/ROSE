@@ -2,6 +2,20 @@
 
 ## Unreleased (main after v1.2)
 
+### rmw
+- **On-new callbacks**, so rclcpp's `EventsExecutor` runs on ROSE:
+  `rmw_subscription_set_on_new_message_callback` is served by the bridge thread,
+  which already sits in epoll on every ROSE subscription eventfd; while a callback
+  is set it reads the eventfd's count and calls back with it instead of triggering
+  the guard condition. Service, client and delegate-subscription callbacks go to
+  the delegate. Measured on x86 (vivid 1080p, dma path): publish-to-callback
+  119 → 61 µs, the executor stage 71 → 13 µs and flat from 0 to 64 subscriptions
+  where the wait-set executor grows to 99 µs.
+- **rmw trace** (`ROSE_TRACE_FILE`): per-message timestamps around the publish
+  ioctl, the wake and the take, keyed by the kernel sequence number, so
+  publish-to-callback latency can be split into publish / wake / executor / take /
+  dispatch. Off unless set.
+
 ### Kernel
 - **Device fit at attach.** The first time a device without an IOMMU attaches to
   a slot exported from a node, the kernel records the device and, if the slot's
