@@ -45,6 +45,7 @@
 
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
+#include "rose_trace.hpp"
 
 #include "rmw_rose_cpp/rose_context.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
@@ -249,6 +250,9 @@ rmw_wait(
       if (pr < 0) {
         RMW_SET_ERROR_MSG("rose direct wait: ppoll failed");
         return RMW_RET_ERROR;
+      }
+      if (pr > 0) {
+        rose_trace::rec(rose_trace::WAIT_RET, 0, 0);   // woken: the thread is running again
       }
 
       bool any_ready = false;

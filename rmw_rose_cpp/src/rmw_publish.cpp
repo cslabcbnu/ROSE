@@ -13,6 +13,7 @@
 
 #include "rmw/error_handling.h"
 #include "rmw/rmw.h"
+#include "rose_trace.hpp"
 
 #include "rmw_rose_cpp/identifier.hpp"
 #include "rmw_rose_cpp/rose_types.hpp"
@@ -271,12 +272,17 @@ rmw_publish(
     pm.flags |= ROSE_P2_PUB_RELEASE;
   }
 
+  const uint64_t t_pub_call = rose_trace::enabled() ? rose_trace::now() : 0;
   if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
     release_slot();
     RMW_SET_ERROR_MSG("ROSE_PUBLISH_P2 failed");
     return RMW_RET_ERROR;
   }
   info->seq = pm.seq;
+  if (t_pub_call) {
+    rose_trace::rec_at(rose_trace::PUB_CALL, t_pub_call, pm.topic_id, pm.seq);
+    rose_trace::rec(rose_trace::PUB_RET, pm.topic_id, pm.seq);
+  }
 
   if (!fold_release) {
     release_slot();       // ROSE_PUB_RELEASE=0: separate FREE_SLOT syscall
@@ -705,8 +711,15 @@ rmw_publish_loaned_message(
       return refuse("ROSE_PUBLISH_FENCED failed (publish_loaned)");
     }
     close(loan.fence_fd);
-  } else if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
-    return refuse("ROSE_PUBLISH_P2 failed (publish_loaned)");
+  } else {
+    const uint64_t t_pub_call = rose_trace::enabled() ? rose_trace::now() : 0;
+    if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
+      return refuse("ROSE_PUBLISH_P2 failed (publish_loaned)");
+    }
+    if (t_pub_call) {
+      rose_trace::rec_at(rose_trace::PUB_CALL, t_pub_call, pm.topic_id, pm.seq);
+      rose_trace::rec(rose_trace::PUB_RET, pm.topic_id, pm.seq);
+    }
   }
   /* Only on success. Every refusal above leaves the window open, because the caller
    * still holds the message and will return it -- and return runs the destructors, whose
