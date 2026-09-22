@@ -26,6 +26,12 @@ rmw_subscription_set_on_new_message_callback(
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
   if (subscription->implementation_identifier == rose_delegate().identifier) {
+    // A delegate entity always carries a callback: the executor's while it has
+    // one, otherwise ours, which feeds the direct wait path (rose_delegate.hpp).
+    if (!callback) {
+      rose_delegate_arm_subscription(subscription);
+      return RMW_RET_OK;
+    }
     return rose_delegate().subscription_set_on_new_message_callback(
       subscription, callback, user_data);
   }
@@ -46,6 +52,10 @@ rmw_service_set_on_new_request_callback(
   rmw_service_t * service, rmw_event_callback_t callback, const void * user_data)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
+  if (!callback) {
+    rose_delegate_arm_service(service);
+    return RMW_RET_OK;
+  }
   return rose_delegate().service_set_on_new_request_callback(service, callback, user_data);
 }
 
@@ -54,6 +64,10 @@ rmw_client_set_on_new_response_callback(
   rmw_client_t * client, rmw_event_callback_t callback, const void * user_data)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(client, RMW_RET_INVALID_ARGUMENT);
+  if (!callback) {
+    rose_delegate_arm_client(client);
+    return RMW_RET_OK;
+  }
   return rose_delegate().client_set_on_new_response_callback(client, callback, user_data);
 }
 

@@ -2,12 +2,64 @@
 #include "rmw_rose_cpp/rose_delegate.hpp"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 #include "rmw/error_handling.h"
 
 RoseDelegate & rose_delegate()
 {
   static RoseDelegate d;
   return d;
+}
+
+int rose_delegate_ready_efd()
+{
+  // NONBLOCK so the drain in rmw_wait cannot block; no EFD_SEMAPHORE so any
+  // number of delegate arrivals collapse into one readable event.
+  static const int efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  return efd;
+}
+
+void rose_delegate_ready_cb(const void * user_data, size_t count)
+{
+  (void)user_data;
+  (void)count;
+  const int efd = rose_delegate_ready_efd();
+  if (efd < 0) {
+    return;
+  }
+  const uint64_t one = 1;
+  ssize_t n;
+  do {
+    n = ::write(efd, &one, sizeof(one));
+  } while (n < 0 && errno == EINTR);
+}
+
+void rose_delegate_arm_subscription(rmw_subscription_t * sub)
+{
+  if (sub && rose_delegate().subscription_set_on_new_message_callback) {
+    (void)rose_delegate().subscription_set_on_new_message_callback(
+      sub, rose_delegate_ready_cb, nullptr);
+  }
+}
+
+void rose_delegate_arm_service(rmw_service_t * service)
+{
+  if (service && rose_delegate().service_set_on_new_request_callback) {
+    (void)rose_delegate().service_set_on_new_request_callback(
+      service, rose_delegate_ready_cb, nullptr);
+  }
+}
+
+void rose_delegate_arm_client(rmw_client_t * client)
+{
+  if (client && rose_delegate().client_set_on_new_response_callback) {
+    (void)rose_delegate().client_set_on_new_response_callback(
+      client, rose_delegate_ready_cb, nullptr);
+  }
 }
 
 // Keep the symbol name and the member in one line so the table cannot drift.

@@ -6,10 +6,12 @@
 // subscription eventfds plus the guard-condition eventfds (every guard
 // condition carries one; see rmw_guard_condition.cpp), so the kernel wakes the
 // executor thread itself with no intermediate thread. Delegate entities in the
-// same wait set (parameter services, /parameter_events, non-routed topics) are
-// harvested with a zero-timeout delegate wait at a bounded interval; the split
-// is by rate, as explained at the code. Taken whenever every guard condition
-// in the set is pollable and ROSE_DIRECT_WAIT is not 0.
+// same wait set (parameter services, /parameter_events, non-routed topics)
+// announce themselves through one more eventfd, written by the delegate's own
+// on-new callbacks (rose_delegate.hpp), and are harvested with a zero-timeout
+// delegate wait only when it fires; no delegate call sits on a ROSE wakeup.
+// Taken whenever every guard condition in the set is pollable and
+// ROSE_DIRECT_WAIT is not 0.
 //
 // FALLBACK: the bridge (rose_bridge.*). A single fastrtps wait set does all the
 // blocking, and ROSE subscription readiness reaches it through per-sub
@@ -117,26 +119,27 @@ rmw_wait(
   //
   // A wait set is practically never entirely ROSE: rclcpp gives every node its
   // parameter services plus /parameter_events, so delegate entities are always
-  // present. The split is therefore by RATE, not by presence. The ROSE
-  // subscriptions carry data and are latency-critical; the delegate entities
-  // are parameter services and their event topic, which fire at configuration
-  // time. The executor blocks directly on the ROSE eventfds and guard-condition
-  // eventfds, and delegate readiness is harvested with a zero-timeout delegate
-  // wait at a bounded interval -- wakeups on the hot path cost one scheduler
-  // dispatch instead of two, and the cold path pays a bounded delay instead.
+  // present. The executor blocks directly on the ROSE eventfds and the
+  // guard-condition eventfds, plus ONE more descriptor: the delegate-ready
+  // eventfd (rose_delegate.hpp), which every delegate subscription, service
+  // and client writes through the delegate's own on-new callback. Delegate
+  // readiness is then harvested with a zero-timeout delegate wait only when
+  // that descriptor fires, or on an idle round.
   //
-  // That delay is the honest cost of this design: a delegate entity becoming
-  // ready while we sit in ppoll is not noticed until the poll returns, so the
-  // timeout is capped at ROSE_DELEGATE_POLL_MS whenever delegate entities are
-  // present. Parameter traffic tolerates it; a service CLIENT waiting on a
-  // response does pay it, which is why it is a named, tunable bound rather than
-  // a hidden one. With no delegate entities the cap is not applied at all and
-  // the caller's timeout is used unchanged.
+  // It used to be harvested on a timer instead (every ROSE_DELEGATE_POLL_MS,
+  // default 20 ms). At camera rates the timer had always expired by the next
+  // frame, so the zero-timeout fastrtps wait ran on nearly every ROSE wakeup:
+  // 60 us on x86 and 100 us on the Pi, growing with the number of delegate
+  // entities -- larger than the ROSE message's own path, and misattributed to
+  // the executor until it was traced. The timer remains only as a safety net
+  // (default 1000 ms) for a delegate arrival whose callback was lost, e.g. the
+  // eventfd drained by another wait set in the same process.
   const bool have_delegate_entities =
     !deleg_orig.empty() ||
     (services && services->service_count) ||
     (clients && clients->client_count) ||
     (events && events->event_count);
+  const int ready_efd = have_delegate_entities ? rose_delegate_ready_efd() : -1;
 
   // ROSE_DIRECT_WAIT (A/B switch, default 1): 0 disables the direct path so the
   // bridge fallback below is taken for every wait. Kept so the two paths can be
@@ -146,13 +149,13 @@ rmw_wait(
       return !e || e[0] != '0';
     }();
 
-  // ROSE_DELEGATE_POLL_MS (tuning switch, default 20): how often the direct path
-  // harvests delegate readiness, and hence the worst-case delay a delegate
-  // entity sees. A short interval puts a delegate wait call on the data path
-  // for no latency gain; a long one only defers delegate work. Clamped to >= 1.
+  // ROSE_DELEGATE_POLL_MS (safety net, default 1000): the longest the direct
+  // path goes without harvesting delegate readiness when the ready eventfd has
+  // not fired. Delegate arrivals normally wake the poll through that eventfd,
+  // so this only bounds the delay after a lost callback. Clamped to >= 1.
   static const long delegate_poll_ns = []() {
       const char * e = ::getenv("ROSE_DELEGATE_POLL_MS");
-      long ms = e ? ::strtol(e, nullptr, 10) : 20;
+      long ms = e ? ::strtol(e, nullptr, 10) : 1000;
       if (ms < 1) {ms = 1;}
       return ms * 1000000L;
     }();
@@ -209,7 +212,8 @@ rmw_wait(
     }
 
     if (all_gc_pollable) {
-      std::vector<struct pollfd> pfds(rose_slots.size() + n_gc);
+      const size_t n_ready = ready_efd >= 0 ? 1 : 0;
+      std::vector<struct pollfd> pfds(rose_slots.size() + n_gc + n_ready);
       for (size_t k = 0; k < rose_slots.size(); ++k) {
         pfds[k].fd = rose_slots[k].info->eventfd;
         pfds[k].events = POLLIN;
@@ -219,6 +223,11 @@ rmw_wait(
         pfds[rose_slots.size() + i].fd = gc_efds[i];
         pfds[rose_slots.size() + i].events = POLLIN;
         pfds[rose_slots.size() + i].revents = 0;
+      }
+      if (n_ready) {
+        pfds.back().fd = ready_efd;
+        pfds.back().events = POLLIN;
+        pfds.back().revents = 0;
       }
 
       // ppoll, not poll: rmw_time_t is nanoseconds and poll's timeout is whole
@@ -232,8 +241,8 @@ rmw_wait(
         tsp = &ts;
       }
       if (have_delegate_entities) {
-        // Cap at the delegate poll interval. Also applies when the caller asked
-        // to block forever, which is the usual case for an executor.
+        // Cap at the safety interval. Also applies when the caller asked to
+        // block forever, which is the usual case for an executor.
         const long long cap = delegate_poll_ns;
         const long long want = tsp
           ? (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec
@@ -300,25 +309,21 @@ rmw_wait(
       // and the caller's guard-condition array must NOT be handed over -- it was
       // just resolved by the ppoll, and letting fastrtps null entries in it would
       // discard that result.
-      // Harvest the delegate only when it can matter, not on every wakeup: doing
-      // it every round puts a full fastrtps wait call on the data path and costs
-      // CPU for no latency gain. A round that delivered ROSE data does not need
-      // it: the next idle round, or the interval below, picks the delegate up.
-      static thread_local struct timespec last_harvest = {0, 0};
+      // Harvest only when the delegate said something arrived (the ready eventfd
+      // fired; drain it, one read clears the counter) or on an idle round (the
+      // safety net). A round that only delivered ROSE data never enters the
+      // delegate, so the fastrtps wait call stays off the data path.
       bool harvest = false;
       if (have_delegate_entities) {
         if (pr == 0) {
-          harvest = true;             // idle round: nothing else to do anyway
-        } else {
-          struct timespec now;
-          ::clock_gettime(CLOCK_MONOTONIC, &now);
-          const long long dt =
-            (long long)(now.tv_sec - last_harvest.tv_sec) * 1000000000LL +
-            (now.tv_nsec - last_harvest.tv_nsec);
-          if (dt >= delegate_poll_ns) {
-            harvest = true;
-            last_harvest = now;
-          }
+          harvest = true;
+        } else if (n_ready && (pfds.back().revents & POLLIN)) {
+          uint64_t v;
+          ssize_t rn;
+          do {
+            rn = ::read(ready_efd, &v, sizeof(v));
+          } while (rn < 0 && errno == EINTR);
+          harvest = true;
         }
       }
 
