@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased (main after v1.2)
+## v1.3 (2026-09-22)
+
+The release that looked for a kernel-side executor and found a delegate call on
+the data path instead. A per-message trace through the rmw split publish-to-
+callback into stages; the largest stage turned out to be the hybrid rmw polling
+FastDDS on every ROSE wakeup, not rclcpp. With that gone, publish-to-callback on
+the dma path is 13 µs on x86 and 88 µs on the Pi, flat in the number of
+subscriptions, and both rclcpp executors run on ROSE. Also: devices without an
+IOMMU are fitted at attach time, with no module parameters.
 
 ### rmw: no delegate call on a ROSE wakeup
 - **The delegate is no longer polled from the wait path.** The direct wait used

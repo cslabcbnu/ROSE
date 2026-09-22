@@ -36,7 +36,10 @@ on it; nothing above `rmw` changes.
   it where it lies.
 - **Hybrid rmw.** Topics listed in `ROSE_TOPICS` use the kernel data plane.
   Everything else (other topics, services, discovery, the node graph) is
-  delegated to `rmw_fastrtps_cpp`.
+  delegated to `rmw_fastrtps_cpp`, and the delegate is never called on a ROSE
+  message's path: the executor blocks on ROSE's own descriptors, and delegate
+  entities announce themselves through their own callbacks. Both rclcpp
+  executors (wait-set and `EventsExecutor`) run on ROSE.
 - **Safety at the pointer boundary.** One message type per topic, enforced by a
   layout hash; an ABI signature check between module and rmw at start-up;
   TRANSIENT_LOCAL retention implemented as a page pin, with in-place rewrites
@@ -105,6 +108,8 @@ ros2 run <your_package> <your_node>
 | `ROSE_ROUTE_DEBUG` | unset | print one line per topic that is created but not in `ROSE_TOPICS` |
 | `ROS_DISABLE_LOANED_MESSAGES` | 1 | set to 0 for the loaned (zero-copy) take; read by rclcpp, not by ROSE |
 | `ROSE_SIZE_THRESHOLD` | 64 KiB | allocations at or above this size are routed into the band by the heap hook |
+| `ROSE_DELEGATE_POLL_MS` | 1000 | safety interval at which a wait set with delegate entities asks the delegate anyway; normally they wake the wait themselves |
+| `ROSE_TRACE_FILE` | unset | write per-message rmw timestamps (publish ioctl, wake, take) to `<file>.<pid>` for latency decomposition |
 
 Module parameters that matter in practice (`/sys/module/rose_core/parameters/`):
 
@@ -279,6 +284,33 @@ frame again on publish. In the ROSE chain the CPU never reads or writes a pixel.
 The camera and consumer nodes are the paper's bench nodes; the ISP node
 (`isp_node`: subscriber-side export in, loaned export out) lives in the same
 bench workspace, outside this repository.
+
+### Where the remaining latency goes
+
+With the copies gone, what is left between publish() and the callback on the
+dma path is the rmw and the executor. `ROSE_TRACE_FILE` records, per message,
+the publish ioctl, the wait's return and the take; with the callback's own
+timestamp that splits the path into publish / wake / executor / take /
+dispatch. Below, the subscriber carries 0 to 64 idle subscriptions and the
+other cores are idle or under `stress-ng`, for rclcpp's wait-set executor
+(solid) and its `EventsExecutor` (hatched); medians per stage, total p99.9 as a
+tick or a number. x86 is measured with deep idle states off (their exit alone
+is 40 µs); the Pi has none.
+
+![publish to callback decomposed by stage, both executors, x86 and Pi](figures/executor_decomposition.png)
+
+The first version of this measurement showed a stage between the wake and the
+take taking 60 to 73 percent of the path and growing with the subscription
+count, and the `EventsExecutor` not paying it. That stage was not rclcpp: it
+was this rmw's wait path asking FastDDS, on a timer, whether a parameter
+service had a request, which at camera rates happened on every wakeup. Since
+v1.3 delegate entities wake the wait through their own callbacks and the
+timer is a safety net, and the figure above is the result: 13 µs on x86 and
+88 µs on the Pi with the wait-set executor, flat in the number of
+subscriptions; rclcpp's own wait-set work is 3 to 5 µs on x86 and 23 to 29 µs
+on the Pi, and the `EventsExecutor` adds a thread hand-over (7 and 44 µs)
+instead. On the Pi the remaining stages are the wake (31 µs) and the two
+ioctls (publish 18, take 9).
 
 ## Caveats
 
