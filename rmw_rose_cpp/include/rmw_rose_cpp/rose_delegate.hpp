@@ -91,6 +91,15 @@ struct RoseDelegate
   decltype(&rmw_client_response_subscription_get_actual_qos)
     client_response_subscription_get_actual_qos = nullptr;
   decltype(&rmw_node_get_graph_guard_condition) node_get_graph_guard_condition = nullptr;
+
+  // on-new callbacks (rclcpp EventsExecutor): delegate handles get the
+  // delegate's; ROSE subscriptions are served by the bridge (rose_bridge.hpp).
+  decltype(&rmw_subscription_set_on_new_message_callback)
+    subscription_set_on_new_message_callback = nullptr;
+  decltype(&rmw_service_set_on_new_request_callback)
+    service_set_on_new_request_callback = nullptr;
+  decltype(&rmw_client_set_on_new_response_callback)
+    client_set_on_new_response_callback = nullptr;
   decltype(&rmw_take)                               take = nullptr;
   decltype(&rmw_subscription_count_matched_publishers)
     subscription_count_matched_publishers = nullptr;

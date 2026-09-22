@@ -34,6 +34,16 @@ bool rose_bridge_register(int eventfd, rmw_guard_condition_t * gc);
 // Remove a subscription's eventfd from the bridge (subscription teardown).
 void rose_bridge_unregister(int eventfd);
 
+// The on-new-message path (rmw_subscription_set_on_new_message_callback, used
+// by rclcpp's EventsExecutor). While a callback is set on a registered eventfd,
+// the bridge thread DOES read the eventfd when it fires and calls
+// callback(user_data, count) with the count it read, instead of triggering the
+// guard condition; the executor that set it never waits on this subscription,
+// so nothing else depends on the eventfd staying readable. Setting a callback
+// while messages are already pending reports them at once. A null callback
+// restores the guard-condition behaviour.
+bool rose_bridge_set_callback(int eventfd, rmw_event_callback_t callback, const void * user_data);
+
 void rose_bridge_shutdown();
 
 #endif  // RMW_ROSE_CPP__ROSE_BRIDGE_HPP_
