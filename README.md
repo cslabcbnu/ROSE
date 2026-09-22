@@ -202,7 +202,10 @@ The same sweep on a TurtleBot 3: Raspberry Pi 4 (4 GB, Ubuntu 24.04,
 `unicam` driver, raw10 Bayer frames at the sensor's four modes. Module loaded
 with `contig_kb=256 contig_cma=1` (unicam is a dma-contig driver, so a frame
 must be one physical run; the 10 MB frame needs CMA). 150 frames per run, three
-runs pooled, p50 (p99) in µs. Agnocast and iceoryx2 were not built for arm64.
+runs pooled, p50 (p99) in µs. Agnocast 2.3.5 was built for arm64 on the board;
+iceoryx2 was not.
+
+![latency vs frame size on the TurtleBot, fixed-size messages](figures/pi_w4a_fixed.png)
 
 `uint8[N]` frames (every arm can loan):
 
@@ -211,10 +214,13 @@ runs pooled, p50 (p99) in µs. Agnocast and iceoryx2 were not built for arm64.
 | ROSE dma | 257 (342) | 265 (349) | 264 (354) | 275 (358) |
 | ROSE loan | 949 (1,121) | 4,691 (5,202) | 4,768 (5,216) | 18,053 (18,593) |
 | ROSE copy | 1,197 (1,491) | 8,245 (8,767) | 8,335 (8,938) | 31,602 (32,928) |
+| Agnocast loan | 976 (1,111) | 5,461 (5,918) | 5,477 (5,976) | 21,263 (22,029) |
 | CycloneDDS+SHM loan | 964 (1,203) | 4,802 (5,466) | 4,891 (5,501) | 18,331 (18,798) |
 | FastDDS loan | 1,547 (1,880) | 7,736 (8,533) | 7,783 (8,485) | 28,832 (30,752) |
 | FastDDS (UDP) loan | 1,989 (2,532) | 10,705 (11,915) | 10,645 (11,816) | 41,862 (44,904) |
 | CycloneDDS copy | 3,295 (3,709) | 20,650 (22,147) | 21,090 (22,222) | 99,170 (102,999) |
+
+![latency vs frame size on the TurtleBot, sensor_msgs/Image](figures/pi_w4a_image.png)
 
 `sensor_msgs/Image` (the DDS arms cannot loan an unsized type):
 
@@ -223,6 +229,7 @@ runs pooled, p50 (p99) in µs. Agnocast and iceoryx2 were not built for arm64.
 | ROSE dma | 310 (389) | 319 (409) | 318 (439) | 319 (416) |
 | ROSE loan | 1,101 (1,349) | 5,527 (6,154) | 5,628 (6,176) | 21,480 (22,305) |
 | ROSE copy | 984 (1,140) | 6,004 (6,388) | 6,084 (6,431) | 23,109 (23,675) |
+| Agnocast loan | 998 (1,149) | 5,434 (5,969) | 5,542 (6,155) | 21,340 (22,658) |
 | FastDDS copy | 2,182 (2,645) | 11,629 (12,687) | 11,653 (12,643) | 43,676 (46,331) |
 | FastDDS (UDP) copy | 2,633 (3,246) | 14,179 (15,546) | 14,767 (15,902) | 55,311 (58,259) |
 | CycloneDDS+SHM copy | 2,867 (3,240) | 18,670 (19,437) | 18,623 (19,371) | 81,907 (84,685) |
@@ -233,8 +240,11 @@ the rclcpp and rmw path on this CPU (the same frames measured with a raw ioctl
 subscriber, `kernel/bench_v4l2`, arrive in 15 µs). Every copy path scales with
 the frame, and more steeply than on x86, because V4L2 driver buffers are mapped
 uncached on this SoC: the best copy-based arm is 66x slower at 10 MB and burns
-28 percent of the CPU against 1 to 3 for ROSE. Frame integrity was verified with
-the harness's content hash (`CHECK=1`): no mismatches.
+28 percent of the CPU against 1 to 3 for ROSE. Agnocast's loan sits on top of
+ROSE's loan at every size, as on x86: the two differ only in where the message
+memory lives, and both still pay the copy out of the driver buffer that the dma
+path does not. Frame integrity was verified with the harness's content hash
+(`CHECK=1`): no mismatches.
 
 ### A device pipeline: camera, ISP, consumer
 
@@ -252,6 +262,8 @@ identical in every arm). 300 frames per run, three runs pooled, µs.
 | FastDDS, copies | 36,119 | 38,035 | 1,312 / 6,517 / 15,791 |
 | CycloneDDS+SHM, copies | 38,206 | 40,248 | 1,366 / 6,527 / 10,628 |
 | CycloneDDS, copies | 61,766 | 64,612 | 1,487 / 6,522 / 26,180 |
+
+![camera to ISP to consumer latency breakdown](figures/pi_chain_breakdown.png)
 
 Take the ISP out and the chain costs 1.7 ms end to end on ROSE against 22 to
 55 ms on the copy pipelines. Of ROSE's 1.7 ms, about 0.9 ms is handing the
