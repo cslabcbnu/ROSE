@@ -2,19 +2,42 @@
 
 ## Unreleased (main after v1.2)
 
-### rmw
+### rmw: no delegate call on a ROSE wakeup
+- **The delegate is no longer polled from the wait path.** The direct wait used
+  to ask the delegate (a zero-timeout fastrtps wait) whether any parameter
+  service or delegate subscription was ready every `ROSE_DELEGATE_POLL_MS`
+  (20 ms). At camera rates that expired before every frame, so the fastrtps wait
+  ran on nearly every ROSE wakeup: 60 µs on x86 and 100 µs on the Pi, growing
+  with the number of delegate entities, and larger than the ROSE message's own
+  path. It was first misread as rclcpp's wait-set cost (see the executor study
+  below). Now every delegate subscription, service and client carries the
+  delegate's own on-new callback, which writes one process-wide eventfd; the
+  direct wait polls that descriptor beside the ROSE eventfds and enters the
+  delegate only when it fires. The timer remains as a 1 s safety net.
+  Publish-to-callback on the dma path with the SingleThreadedExecutor, medians,
+  0 to 64 idle subscriptions: x86 (deep idle states off) 71–95 µs → 13–14 µs;
+  Pi 171–253 µs → 88–97 µs idle and 254–409 µs → 129–144 µs under load, with
+  the load tail (p99.9) down from 3–5 ms to 0.3–3 ms. The stage that remains
+  on the Pi is the wake (31 µs) and the ioctls (publish 18, take 9).
 - **On-new callbacks**, so rclcpp's `EventsExecutor` runs on ROSE:
   `rmw_subscription_set_on_new_message_callback` is served by the bridge thread,
   which already sits in epoll on every ROSE subscription eventfd; while a callback
   is set it reads the eventfd's count and calls back with it instead of triggering
-  the guard condition. Service, client and delegate-subscription callbacks go to
-  the delegate. Measured on x86 (vivid 1080p, dma path): publish-to-callback
-  119 → 61 µs, the executor stage 71 → 13 µs and flat from 0 to 64 subscriptions
-  where the wait-set executor grows to 99 µs.
+  the guard condition. Service, client and delegate-subscription callbacks are
+  forwarded to the delegate, and clearing one re-installs the wait path's.
 - **rmw trace** (`ROSE_TRACE_FILE`): per-message timestamps around the publish
   ioctl, the wake and the take, keyed by the kernel sequence number, so
   publish-to-callback latency can be split into publish / wake / executor / take /
   dispatch. Off unless set.
+- **Executor study** (figures/v1.3 in the bench workspace). What the trace first
+  showed was a stage between the wake and the take taking 60–73 % of the path
+  and growing with the subscription count; the EventsExecutor, which never calls
+  `rmw_wait`, did not pay it. Raising `ROSE_DELEGATE_POLL_MS` showed that stage
+  to be the delegate poll above, not rclcpp: rclcpp's own wait-set work is
+  3–4 µs on x86 and 21–29 µs on the Pi from 0 to 64 subscriptions, and the
+  EventsExecutor's thread hand-over costs 7 µs on x86 and 44 µs on the Pi. With
+  the poll gone the two executors are within that of each other, and a kernel
+  dispatcher has no latency case left to make; the study is closed.
 
 ### Kernel
 - **Device fit at attach.** The first time a device without an IOMMU attaches to

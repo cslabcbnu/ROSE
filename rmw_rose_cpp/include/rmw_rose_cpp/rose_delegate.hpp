@@ -126,6 +126,32 @@ struct RoseDelegate
 
 RoseDelegate & rose_delegate();   // process-wide singleton
 
+// ── delegate readiness without polling ──
+//
+// A wait set is practically never entirely ROSE: rclcpp gives every node its
+// parameter services plus /parameter_events, and those are the delegate's. The
+// direct wait path (rmw_wait.cpp) blocks on ROSE descriptors, so it needs a
+// descriptor that becomes readable when a DELEGATE entity has something. That
+// is this eventfd: every delegate subscription, service and client gets the
+// delegate's own on-new callback pointed at rose_delegate_ready_cb, which
+// writes the eventfd; rmw_wait polls it beside the ROSE eventfds and asks the
+// delegate (zero-timeout wait) only when it fires. Before this the direct path
+// asked the delegate on a timer, and that zero-timeout fastrtps wait ran on
+// nearly every ROSE wakeup at camera rates -- 60 us on x86, 100 us on the Pi,
+// more than the ROSE message itself.
+//
+// One eventfd per process, not per wait set: a level-like counter that one
+// read clears. Two executors with delegate entities in one process would share
+// it; the one that does not win the drain is picked up by its own safety
+// harvest (ROSE_DELEGATE_POLL_MS). rclcpp's EventsExecutor installing its own
+// callback on a delegate entity replaces ours, which is right: that entity is
+// then served by events, not by a wait set; clearing it re-installs ours.
+int rose_delegate_ready_efd();              // -1 if it could not be created
+void rose_delegate_ready_cb(const void * user_data, size_t count);
+void rose_delegate_arm_subscription(rmw_subscription_t * sub);
+void rose_delegate_arm_service(rmw_service_t * service);
+void rose_delegate_arm_client(rmw_client_t * client);
+
 // Process-wide registry of ROSE-routed subscription info pointers. rmw_wait
 // receives bare data pointers with no identifier; membership here is the only
 // safe way to tell a ROSE sub from a delegate sub WITHOUT dereferencing (a

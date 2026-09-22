@@ -54,8 +54,12 @@ rmw_create_subscription(
       RMW_SET_ERROR_MSG("rose node has no delegate twin");
       return nullptr;
     }
-    return rose_delegate().create_subscription(
+    rmw_subscription_t * dsub = rose_delegate().create_subscription(
       ni->fts_node, type_support, topic_name, qos_policies, subscription_options);
+    // Its arrivals must reach the direct wait path without polling the
+    // delegate (rose_delegate.hpp).
+    rose_delegate_arm_subscription(dsub);
+    return dsub;
   }
 
   auto node_info = static_cast<RoseNodeInfo *>(node->data);

@@ -43,7 +43,9 @@ rmw_create_service(
   if (!fn) {
     return nullptr;
   }
-  return rose_delegate().create_service(fn, type_support, service_name, qos_profile);
+  rmw_service_t * s = rose_delegate().create_service(fn, type_support, service_name, qos_profile);
+  rose_delegate_arm_service(s);   // requests reach the direct wait path without polling
+  return s;
 }
 
 rmw_ret_t
@@ -68,7 +70,9 @@ rmw_create_client(
   if (!fn) {
     return nullptr;
   }
-  return rose_delegate().create_client(fn, type_support, service_name, qos_profile);
+  rmw_client_t * c = rose_delegate().create_client(fn, type_support, service_name, qos_profile);
+  rose_delegate_arm_client(c);   // responses reach the direct wait path without polling
+  return c;
 }
 
 rmw_ret_t
