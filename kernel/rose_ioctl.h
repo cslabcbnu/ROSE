@@ -161,6 +161,8 @@ struct rose_topic_info {
 #define ROSE_FEAT_READER_EXPORT (1u << 10) /* ROSE_DMABUF_READER export */
 #define ROSE_FEAT_SLOT_WATCH    (1u << 11) /* ROSE_SLOT_WATCH available */
 #define ROSE_FEAT_HUGE          (1u << 12) /* huge-page zone (huge_mb > 0) */
+#define ROSE_FEAT_DEVICE_FIT    (1u << 13) /* exported slots are re-backed to suit the
+                                            * importing device (learned at attach) */
 
 struct rose_query {
 	__u32 abi_signature;    /* out: rose_abi_signature() of the module's header */

@@ -45,6 +45,7 @@
 #include <linux/sched/mm.h>
 #include <linux/pfn_t.h>
 #include <linux/huge_mm.h>
+#include <linux/iommu.h>        /* device_iommu_mapped(): does the importer scatter? */
 
 #include "rose_ioctl.h"
 
@@ -208,11 +209,20 @@ struct rose_node {
 	struct work_struct huge_work;
 	bool   huge_work_queued;
 
-	/* Contiguous runs taken from the DMA allocator (CMA) with contig_cma=1.
+	/* Contiguous runs taken from the DMA API (contig_cma=1, or a bound device).
 	 * Their pages sit in pages[] like any other, but they must be returned as
-	 * one unit with dma_free_pages(), so the teardown frees them from this
-	 * list first and skips their indices in the per-page loop. */
+	 * one unit with dma_free_pages() on the device they were allocated for, so
+	 * the teardown frees them from this list first and skips their indices in
+	 * the per-page loop. */
 	struct list_head cma_runs;
+
+	/* The DMA device this node's slots are exported to, learned the first time
+	 * one of its dma-bufs is attached by a device without an IOMMU. From then on
+	 * every slot of at least dma_min_kb is allocated through the DMA API for
+	 * that device, so it lies inside the device's reach and is one physical run.
+	 * Referenced while set (and by each run allocated for it). */
+	struct device *dma_dev;
+	u32    dma_min_kb;
 
 	struct rose_slot *slots;
 	u32    slot_cap;
@@ -401,6 +411,7 @@ MODULE_PARM_DESC(contig_cma,
 
 struct rose_cma_run {
 	struct list_head list;
+	struct device *dev;      /* allocated for and freed on this device (referenced) */
 	struct page *page;
 	dma_addr_t handle;
 	size_t size;
@@ -667,10 +678,15 @@ static void rose_free_node_arena(struct rose_node *n)
 
 			for (k = 0; k < run->nr && run->idx + k < n->page_cap; k++)
 				n->pages[run->idx + k] = NULL;
-			dma_free_pages(g_device, run->size, run->page, run->handle,
+			dma_free_pages(run->dev, run->size, run->page, run->handle,
 				       DMA_BIDIRECTIONAL);
+			put_device(run->dev);
 			list_del(&run->list);
 			kfree(run);
+		}
+		if (n->dma_dev) {
+			put_device(n->dma_dev);
+			n->dma_dev = NULL;
 		}
 		atomic_long_sub(atomic_read(&n->pages_live), &g_arena_pages);
 		for (pi = 0; pi < n->page_cap; pi++) {
@@ -899,7 +915,7 @@ static struct page *rose_payload_page(struct rose_node *n, unsigned long pg)
  * cannot be installed around its pages); on any failure the slot is left to the
  * lazy path, which costs contiguity, never the message. */
 static void rose_populate_cma(struct rose_node *n, unsigned long idx,
-			      unsigned long nr)
+			      unsigned long nr, struct device *dev)
 {
 	size_t size = (size_t)nr << PAGE_SHIFT;
 	struct rose_cma_run *run;
@@ -907,16 +923,26 @@ static void rose_populate_cma(struct rose_node *n, unsigned long idx,
 	struct page *page;
 	unsigned long k;
 
-	if (!g_device || idx + nr > n->page_cap)
+	if (!dev || idx + nr > n->page_cap)
+		return;
+	/* A recycled range is still the run it was given; nothing to do. */
+	for (k = 0; k < nr; k++)
+		if (!READ_ONCE(n->pages[idx + k]))
+			break;
+	if (k == nr)
 		return;
 	run = kzalloc(sizeof(*run), GFP_KERNEL);
 	if (!run)
 		return;
-	page = dma_alloc_pages(g_device, size, &handle, DMA_BIDIRECTIONAL,
+	/* The DMA API picks pages the device can reach - below its mask, from the
+	 * platform's CMA area when there is no IOMMU - and returns them as one run,
+	 * zeroed. The mapping it also sets up is not used (the importer maps the
+	 * dma-buf itself) and is torn down with the run. */
+	page = dma_alloc_pages(dev, size, &handle, DMA_BIDIRECTIONAL,
 			       GFP_KERNEL | __GFP_NOWARN);
 	if (!page) {
-		pr_warn_once("ROSE: contig_cma: dma_alloc_pages(%zu) failed; is a CMA area configured?\n",
-			     size);
+		pr_warn_once("ROSE: dma_alloc_pages(%zu) for %s failed; is a CMA area configured?\n",
+			     size, dev_name(dev));
 		kfree(run);
 		return;
 	}
@@ -927,13 +953,14 @@ static void rose_populate_cma(struct rose_node *n, unsigned long idx,
 				atomic_dec(&n->pages_live);
 				atomic_long_dec(&g_arena_pages);
 			}
-			dma_free_pages(g_device, size, page, handle, DMA_BIDIRECTIONAL);
+			dma_free_pages(dev, size, page, handle, DMA_BIDIRECTIONAL);
 			kfree(run);
 			return;
 		}
 		atomic_inc(&n->pages_live);
 		atomic_long_inc(&g_arena_pages);
 	}
+	run->dev = get_device(dev);
 	run->page = page;
 	run->handle = handle;
 	run->size = size;
@@ -963,7 +990,7 @@ static void rose_populate_contig(struct rose_node *n, unsigned long idx,
 	pg = idx;
 
 	if (contig_cma) {
-		rose_populate_cma(n, idx, nr);
+		rose_populate_cma(n, idx, nr, g_device);
 		return;
 	}
 
@@ -1996,8 +2023,12 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 
 	/* Contiguous backing for slots large enough to be handed to a device. Done here
 	 * rather than on fault because the point is the physical layout, and the lazy path
-	 * allocates one page at a time by construction. */
-	if (contig_kb && a.size >= ((u64)contig_kb << 10))
+	 * allocates one page at a time by construction. A device learned at attach
+	 * (n->dma_dev) says exactly what that layout must be; the module parameters are
+	 * the fallback for a node that has not exported to a device yet. */
+	if (n->dma_dev && a.size >= ((u64)n->dma_min_kb << 10))
+		rose_populate_cma(n, idx, nr, n->dma_dev);
+	else if (contig_kb && a.size >= ((u64)contig_kb << 10))
 		rose_populate_contig(n, idx, nr);
 
 	a.slot_id     = sid;
@@ -2753,6 +2784,13 @@ struct rose_dmabuf_priv {
 	void  *kvaddr;          /* lazily built vmap for .vmap; see rose_dmabuf_vmap */
 	u32    vmap_refs;
 
+	/* For re-backing at attach (rose_dmabuf_fit_device): the pages are arena
+	 * pages this exporter may replace (not an adopted import's), and owner_mm
+	 * is the exporting process's address space, whose PTEs must be dropped
+	 * when they are. Held with mmget until release. */
+	bool   arena;
+	struct mm_struct *owner_mm;
+
 	/* Live attachments. begin/end_cpu_access must sync every device mapping of
 	 * this buffer and the dma-buf core keeps no such list, so the exporter does.
 	 *
@@ -2772,12 +2810,139 @@ struct rose_dmabuf_attach {
 	enum dma_data_direction    dir;
 };
 
+/* Can this device take the exported pages as they are? Behind an IOMMU anything
+ * goes: the IOMMU coalesces a scattered list into one IOVA range and reaches all
+ * of memory. Without one the device sees physical addresses, so the range has to
+ * be one run (videobuf2 dma-contig refuses anything else) and lie below the
+ * device's DMA mask (or swiotlb bounces it, and refuses a chunk over 256 KB). */
+static bool rose_range_fits_device(const struct rose_dmabuf_priv *p,
+				   struct device *dev)
+{
+	u64 mask = dma_get_mask(dev);
+	u32 i;
+
+	if (device_iommu_mapped(dev))
+		return true;
+	for (i = 0; i < p->npages; i++) {
+		if (i && p->pages[i] != p->pages[i - 1] + 1)
+			return false;
+		if (page_to_phys(p->pages[i]) + PAGE_SIZE - 1 > mask)
+			return false;
+	}
+	return true;
+}
+
+/* Re-back an exported slot to suit the device that is attaching to it, and
+ * remember the device so the node's later slots are allocated to suit it from
+ * the start (see rose_populate_cma).
+ *
+ * The exporter only learns which device a slot is for at attach, which is after
+ * the slot was allocated and, for a sized payload, after the CPU touched it. So
+ * the first buffer of a capture ring is fixed up here: a run the device can
+ * reach is taken from the DMA API, the current contents are copied over, the
+ * arena's page table and this export are switched to it, the owner's PTEs are
+ * dropped so its next access faults onto the new pages, and the old pages are
+ * freed. Only an unpublished slot is treated this way - a published one is
+ * mapped by subscribers whose PTEs this cannot reach - and only arena pages,
+ * never an adopted import's or a huge-zone chunk's. Anything that stops the
+ * re-backing leaves the export as it was; the importer then decides, as
+ * before. */
+static void rose_dmabuf_fit_device(struct rose_dmabuf_priv *p,
+				   struct device *dev)
+{
+	struct rose_node *n = p->n;
+	size_t size = (size_t)p->npages << PAGE_SHIFT;
+	struct rose_cma_run *run, *r;
+	unsigned long idx, virt_off;
+	dma_addr_t handle;
+	struct page *page;
+	bool blocked = false;
+	u32 i;
+
+	if (!p->arena || !n || !n->valid || !n->pages || device_iommu_mapped(dev))
+		return;
+
+	if (!n->dma_dev) {
+		mutex_lock(&n->lock);
+		if (!n->dma_dev) {
+			n->dma_dev = get_device(dev);
+			n->dma_min_kb = ROSE_P2_SIZE_THRESHOLD >> 10;
+			pr_info("ROSE: node %d exports to %s [dma mask %d bits, no iommu]: slots of %u KB and up will be allocated for it\n",
+				n->id, dev_name(dev), fls64(dma_get_mask(dev)), n->dma_min_kb);
+		}
+		mutex_unlock(&n->lock);
+	}
+	if (rose_range_fits_device(p, dev))
+		return;
+
+	idx = (unsigned long)((p->payload_off - n->payload_off) >> PAGE_SHIFT);
+	if (idx + p->npages > n->page_cap)
+		return;
+	if (n->hmap && idx >= n->huge_zone_start)
+		return;
+	mutex_lock(&n->lock);
+	if (p->slot_id >= n->slot_cap || n->slots[p->slot_id].state != ROSE_S_BORROWED)
+		blocked = true;
+	list_for_each_entry(r, &n->cma_runs, list)
+		if (idx < r->idx + r->nr && r->idx < idx + p->npages)
+			blocked = true;              /* part of a run: cannot be freed page-wise */
+	virt_off = n->slots[p->slot_id].virt_off +
+		   (p->payload_off - n->slots[p->slot_id].payload_off);
+	mutex_unlock(&n->lock);
+	if (blocked)
+		return;
+
+	run = kzalloc(sizeof(*run), GFP_KERNEL);
+	if (!run)
+		return;
+	page = dma_alloc_pages(dev, size, &handle, DMA_BIDIRECTIONAL,
+			       GFP_KERNEL | __GFP_NOWARN);
+	if (!page) {
+		pr_warn_once("ROSE: cannot re-back a %zu-byte slot for %s: dma_alloc_pages failed (no CMA area?)\n",
+			     size, dev_name(dev));
+		kfree(run);
+		return;
+	}
+	for (i = 0; i < p->npages; i++) {
+		void *src = kmap_local_page(p->pages[i]);
+		void *dst = kmap_local_page(page + i);
+
+		memcpy(dst, src, PAGE_SIZE);
+		kunmap_local(dst);
+		kunmap_local(src);
+	}
+	mutex_lock(&n->lock);
+	for (i = 0; i < p->npages; i++)
+		WRITE_ONCE(n->pages[idx + i], page + i);
+	run->dev = get_device(dev);
+	run->page = page;
+	run->handle = handle;
+	run->size = size;
+	run->idx = idx;
+	run->nr = p->npages;
+	list_add(&run->list, &n->cma_runs);
+	mutex_unlock(&n->lock);
+
+	/* The owner's PTEs still point at the old pages. Drop them (no node lock
+	 * held: this takes mmap_lock), then the old pages can go. */
+	if (p->owner_mm)
+		rose_retain_wrprotect(p->owner_mm, n, virt_off, size);
+	for (i = 0; i < p->npages; i++) {
+		__free_page(p->pages[i]);
+		p->pages[i] = page + i;
+	}
+	pr_info("ROSE: slot %u of node %d re-backed for %s (%zu KB, one run)\n",
+		p->slot_id, n->id, dev_name(dev), size >> 10);
+}
+
 static int rose_dmabuf_attach(struct dma_buf *dmabuf,
 			      struct dma_buf_attachment *attach)
 {
 	struct rose_dmabuf_priv *p = dmabuf->priv;
 	struct rose_dmabuf_attach *a;
 	int ret;
+
+	rose_dmabuf_fit_device(p, attach->dev);
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
@@ -3000,6 +3165,8 @@ static void rose_dmabuf_release(struct dma_buf *dmabuf)
 	 * somewhere in attach/detach rather than something to clean up silently. */
 	WARN_ON(!list_empty(&p->attachments));
 	mutex_destroy(&p->lock);
+	if (p->owner_mm)
+		mmput(p->owner_mm);
 	kvfree(p->pages);
 	kfree(p);
 }
@@ -3206,6 +3373,10 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 	p->payload_off = payload_off;
 	p->size = size;
 	p->npages = npages;
+	p->arena = !is_import;
+	p->owner_mm = current->mm;
+	if (p->owner_mm)
+		mmget(p->owner_mm);
 	INIT_LIST_HEAD(&p->attachments);
 	mutex_init(&p->lock);
 
@@ -3478,7 +3649,8 @@ static int rose_query(struct rose_query __user *uarg)
 	q.abi_signature  = rose_abi_signature();
 	q.abi_version    = ROSE_ABI_VERSION;
 	q.features       = ROSE_FEAT_DMABUF_IMPORT | ROSE_FEAT_FENCED_PUBLISH |
-			   ROSE_FEAT_GRAPH | ROSE_FEAT_SLOT_WATCH;
+			   ROSE_FEAT_GRAPH | ROSE_FEAT_SLOT_WATCH |
+			   ROSE_FEAT_DEVICE_FIT;
 	if (pfn_map) {
 		/* The page-backed A/B mode can neither export dma-bufs nor detect
 		 * an in-place rewrite of a retained message. */

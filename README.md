@@ -126,16 +126,16 @@ complete example (both the copy path and the DMA path, against any `/dev/videoN`
 
 Drivers that use videobuf2 dma-contig (Raspberry Pi unicam, many CSI receivers)
 need the whole buffer in one physical run, and devices without an IOMMU often
-reach only part of memory. Load the module with
-
-```sh
-sudo insmod rose_core.ko contig_kb=256 contig_cma=1
-```
-
-so every slot of 256 KB and above is one run taken from the platform's CMA area,
-which such boards place inside their peripherals' DMA window; this works for any
-frame size. Without CMA, `contig_kb=2048 contig_max_order=10 contig_dma=1` takes
-runs of up to 4 MB from ZONE_DMA instead.
+reach only part of memory. ROSE handles this without configuration: when a
+device attaches to an exported slot, the kernel checks whether the device has an
+IOMMU, what its DMA mask is and whether the slot's pages are one run. If the
+slot does not fit, it is re-backed on the spot with a run obtained through the
+DMA API for that device (from the platform's CMA area on such boards), its
+contents copied and the owner's mappings refreshed, and the node remembers the
+device so its later slots of 64 KB and up are allocated to fit from the start.
+`dmesg` reports both steps once per node. The module parameters `contig_kb`,
+`contig_cma`, `contig_max_order` and `contig_dma` remain as a manual override
+for a node that has not exported to a device yet.
 
 From a node, four entry points cover the rest of the device story and are
 resolved at run time so the node still runs on any other rmw:
@@ -199,10 +199,12 @@ which does not scale with the frame because no bytes move.
 
 The same sweep on a TurtleBot 3: Raspberry Pi 4 (4 GB, Ubuntu 24.04,
 `6.8.0-1048-raspi`, four Cortex-A72), IMX219 camera over CSI-2 through the
-`unicam` driver, raw10 Bayer frames at the sensor's four modes. Module loaded
-with `contig_kb=256 contig_cma=1` (unicam is a dma-contig driver, so a frame
-must be one physical run; the 10 MB frame needs CMA). 150 frames per run, three
-runs pooled, p50 (p99) in µs. Agnocast 2.3.5 was built for arm64 on the board;
+`unicam` driver, raw10 Bayer frames at the sensor's four modes. The sweep was
+taken with the module loaded as `contig_kb=256 contig_cma=1` (unicam is a
+dma-contig driver, so a frame must be one physical run; the 10 MB frame needs
+CMA); the attach-time device fit described above has since made those
+parameters unnecessary and reproduces the dma cells with a bare `insmod`. 150
+frames per run, three runs pooled, p50 (p99) in µs. Agnocast 2.3.5 was built for arm64 on the board;
 iceoryx2 was not.
 
 ![latency vs frame size on the TurtleBot, fixed-size messages](figures/pi_w4a_fixed.png)
