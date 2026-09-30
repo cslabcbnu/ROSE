@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Fewer syscalls per message (ABI 2)
+Per message a publisher of a heap-hooked type made four ioctls (ALLOC the
+payload, ALLOC the master, PUBLISH, FREE the payload) and a subscriber two
+plus a read and a ppoll (read the eventfd, TAKE, RETURN). Three folds, each
+behind an environment switch so the shape stays measurable:
+- **TAKE carries the previous return and the eventfd drain**
+  (`ROSE_P2_TAKE_RETURN`, `ROSE_P2_TAKE_DRAIN`; `ROSE_TAKE_FOLD=0` restores
+  the old shape). The slot a reader finished with is parked and handed back
+  on its next TAKE; the kernel reads the subscription's own eventfd under the
+  topic lock, where publish signals, so nothing is lost between drain and
+  ring check. One slot per subscription is held one message longer; flushed
+  on destroy.
+- **ALLOC_SLOTS_P2 and a slot cache in the heap hook** (`ROSE_ALLOC_BATCH`,
+  default 4, 0/1 off). A size a node keeps asking for is fetched four at a
+  time and served from the cache; only never-published slots live there.
+  Costs the first touch of the extra slots once.
+- **Frees ride on the next publish** (`rose_p2_publish.free_offs`,
+  `ROSE_FREE_DEFER=0` off). The hook parks a freed payload's offset and the
+  next PUBLISH of that node frees it in the kernel exactly as FREE_SLOT did.
+  Bounded (16); with no publish to carry them, frees go the old way.
+Counted with strace over 200 messages (x86): publisher ioctls per message
+4 → 4 → 2.5 → 1.5 across the three folds, subscriber 2 → 1 with the read
+gone. Latency (x86, Xeon E5-2696 v4, deep idle off): publish() 7 → 5 µs;
+owned take, 64 KiB, publish-to-callback 29 → 24 µs p50 and 132 → 70 µs p99
+(the RETURN sat before the callback there); the loaned path's 15–17 µs and
+the larger sizes do not move, because a syscall is about a microsecond on
+this host and the copy or the wake dominate. Pi numbers in the results
+notes (`exp6_sensor/results/ioctl_ab_pi_1001`).
+
 ### Huge zone: not for a node that exports to a device
 - **A node bound to a device no longer takes slots from the huge zone.** The
   zone's chunks are ordinary `GFP_KERNEL` memory, and neither the device

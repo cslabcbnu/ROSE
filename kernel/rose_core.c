@@ -295,6 +295,7 @@ struct rose_sub {
 	int    sub_node_id;
 	u32    tail;            /* next seq to read */
 	struct eventfd_ctx *efd;
+	int    efd_fd;          /* the eventfd's descriptor in the owner, for TAKE_DRAIN */
 	struct file *owner;
 };
 
@@ -617,6 +618,8 @@ static u32 rose_import_find(struct rose_node *n, u64 band_off)
 
 static void rose_slot_notify_free(struct rose_slot *s);
 static void rose_huge_populate_work(struct work_struct *w);
+static int rose_do_return(struct file *f, u32 src_node_id, u32 slot_id);
+static int rose_publish_frees(struct file *f, struct rose_p2_publish *p);
 
 static void rose_free_node_arena(struct rose_node *n)
 {
@@ -1503,6 +1506,7 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 		t->subs[sub_slot].tail =
 			t->head - min_t(u32, t->head, t->retain_count);
 	t->subs[sub_slot].efd         = efd;
+	t->subs[sub_slot].efd_fd      = efd ? info.eventfd : -1;
 	t->subs[sub_slot].owner       = f;
 	t->sub_count++;
 	mutex_unlock(&t->lock);
@@ -1867,17 +1871,15 @@ static bool rose_entry_stale(const struct rose_pubentry *e, int topic_id)
 	return false;
 }
 
-static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
+static int rose_alloc_one(struct file *f, struct rose_p2_alloc *ap)
 {
-	struct rose_p2_alloc a;
+	struct rose_p2_alloc a = *ap;
 	struct rose_node *n = NULL;
 	unsigned long idx, nr, limit;
 	u32 sid;
 	int i;
 	bool huge = false;
 
-	if (copy_from_user(&a, uarg, sizeof(a)))
-		return -EFAULT;
 	if (a.size == 0)
 		return -EINVAL;
 
@@ -2045,7 +2047,55 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	a.payload_off = n->slots[sid].virt_off;
 	mutex_unlock(&n->lock);
 
+	*ap = a;
+	return 0;
+}
+
+static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
+{
+	struct rose_p2_alloc a;
+	int ret;
+
+	if (copy_from_user(&a, uarg, sizeof(a)))
+		return -EFAULT;
+	ret = rose_alloc_one(f, &a);
+	if (ret)
+		return ret;
 	if (copy_to_user(uarg, &a, sizeof(a)))
+		return -EFAULT;
+	return 0;
+}
+
+/* ALLOC_SLOTS_P2: the same allocation, count times. One syscall per batch is
+ * the whole point; the per-slot work (bitmap, LUT, device populate) is what it
+ * was, so a batch of eight costs eight allocations and one round trip. */
+static int rose_alloc_slots(struct file *f, struct rose_p2_alloc_batch __user *uarg)
+{
+	struct rose_p2_alloc_batch b;
+	struct rose_p2_alloc a;
+	u32 want, got = 0;
+	int ret = 0;
+
+	if (copy_from_user(&b, uarg, sizeof(b)))
+		return -EFAULT;
+	want = b.count;
+	if (!want || want > ROSE_P2_ALLOC_BATCH)
+		return -EINVAL;
+	while (got < want) {
+		memset(&a, 0, sizeof(a));
+		a.size = b.size;
+		a.node_id = b.node_id;
+		ret = rose_alloc_one(f, &a);
+		if (ret)
+			break;
+		b.slot_id[got] = a.slot_id;
+		b.payload_off[got] = a.payload_off;
+		got++;
+	}
+	if (!got)
+		return ret;
+	b.count = got;
+	if (copy_to_user(uarg, &b, sizeof(b)))
 		return -EFAULT;
 	return 0;
 }
@@ -2295,6 +2345,9 @@ static int rose_publish(struct file *f, struct rose_p2_publish __user *uarg)
 
 	if (copy_from_user(&p, uarg, sizeof(p)))
 		return -EFAULT;
+	ret = rose_publish_frees(f, &p);
+	if (ret)
+		return ret;
 	ret = rose_do_publish(f, &p, current->mm);
 	if (ret)
 		return ret;
@@ -2390,6 +2443,11 @@ static int rose_publish_fenced(struct file *f,
 		return -ENODEV;
 	if (pf.pub.slot_id >= n->slot_cap)
 		return -EINVAL;
+	/* The frees are due now, not when the fence signals. */
+	ret = rose_publish_frees(f, &pf.pub);
+	if (ret)
+		return ret;
+	pf.pub.free_count = 0;
 	mutex_lock(&n->lock);
 	ret = n->slots[pf.pub.slot_id].state == ROSE_S_BORROWED ? 0 : -EINVAL;
 	mutex_unlock(&n->lock);
@@ -2437,6 +2495,32 @@ static int rose_publish_fenced(struct file *f,
 /* TAKE_P2: pull the next unread entry for a subscriber. Returns node/slot/vaddr
  * so userspace can map (if needed) and read. Bumps ref_count, drops unrecv_subs
  * on the master and every slot it pins. */
+/* TAKE_DRAIN: the read() rmw issued before every take, done here instead. The
+ * eventfd is the subscriber's own descriptor (registered at SUBSCRIBE); it is
+ * read through the file so the semantics are the read()'s, and it is done under
+ * the topic lock, where publish signals, so a signal is never lost between the
+ * drain and the ring check. */
+static void rose_sub_drain(struct rose_sub *sub)
+{
+	struct fd fd;
+	struct eventfd_ctx *ctx;
+	u64 v;
+	loff_t pos = 0;
+
+	if (!sub->efd || sub->efd_fd < 0)
+		return;
+	fd = fdget(sub->efd_fd);
+	if (!fd.file)
+		return;
+	ctx = eventfd_ctx_fileget(fd.file);
+	if (!IS_ERR(ctx)) {
+		if (ctx == sub->efd)
+			(void)kernel_read(fd.file, &v, sizeof(v), &pos);
+		eventfd_ctx_put(ctx);
+	}
+	fdput(fd);
+}
+
 static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 {
 	struct rose_p2_take tk;
@@ -2444,9 +2528,17 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	struct rose_sub *sub = NULL;
 	struct rose_pubentry *e;
 	struct rose_node *sn;
- 
+
 	if (copy_from_user(&tk, uarg, sizeof(tk)))
 		return -EFAULT;
+	if (tk.flags & ~(u32)(ROSE_P2_TAKE_RETURN | ROSE_P2_TAKE_DRAIN))
+		return -EINVAL;
+	/* The return of the previous message rides on this take. Done first and
+	 * outside the topic lock, as RETURN_SLOT_P2 does it; its verdict is
+	 * reported, not imposed on the take. */
+	tk.ret_err = 0;
+	if (tk.flags & ROSE_P2_TAKE_RETURN)
+		tk.ret_err = rose_do_return(f, tk.ret_node_id, tk.ret_slot_id);
 	if (tk.topic_id >= MAX_TOPICS)
 		return -EINVAL;
 	t = &g_topics[tk.topic_id];
@@ -2461,7 +2553,10 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 		return -ENODEV;
 	}
 	sub = &t->subs[tk.sub_id];
- 
+
+	if (tk.flags & ROSE_P2_TAKE_DRAIN)
+		rose_sub_drain(sub);
+
 	/* nothing new? */
 	if (sub->tail >= t->head) {
 		mutex_unlock(&t->lock);
@@ -2613,16 +2708,14 @@ static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 
 /* RETURN_SLOT_P2: subscriber done with a taken slot. Drop ref_count; reclaim if
  * the slot was ZOMBIE and counts hit zero. */
-static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
+static int rose_do_return(struct file *f, u32 src_node_id, u32 slot_id)
 {
-	struct rose_p2_return r;
+	struct rose_p2_return r = { .src_node_id = src_node_id, .slot_id = slot_id };
 	struct rose_node *sn;
 	struct rose_topic *t;
 	int tid;
 	u32 j;
 
-	if (copy_from_user(&r, uarg, sizeof(r)))
-		return -EFAULT;
 	if (r.src_node_id >= MAX_NODES)
 		return -EINVAL;
 	sn = &g_nodes[r.src_node_id];
@@ -2666,6 +2759,15 @@ static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
 	return 0;
 }
 
+static int rose_return_slot(struct file *f, struct rose_p2_return __user *uarg)
+{
+	struct rose_p2_return r;
+
+	if (copy_from_user(&r, uarg, sizeof(r)))
+		return -EFAULT;
+	return rose_do_return(f, r.src_node_id, r.slot_id);
+}
+
 /* The slot is FREE: tell whoever asked (SLOT_WATCH), once. Caller holds
  * n->lock; eventfd_signal is safe there. */
 static void rose_slot_notify_free(struct rose_slot *s)
@@ -2707,17 +2809,14 @@ static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s)
 /* FREE_SLOT: the hooked free() hands back a publisher slot. Userspace passes the
  * payload offset and the slot is looked up through the page->slot LUT. Still
  * referenced means ZOMBIE (deferred reclaim); otherwise it is freed here. */
-static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
+static int rose_do_free(struct file *f, struct rose_p2_free *frp)
 {
-	struct rose_p2_free fr;
+	struct rose_p2_free fr = *frp;
 	u64 arena_off;
 	struct rose_node *n = NULL;
 	struct rose_slot *s;
 	u32 sid;
- 
-	if (copy_from_user(&fr, uarg, sizeof(fr)))
-		return -EFAULT;
- 
+
 	n = rose_get_owned_node(f, fr.node_id);
 	if (!n)
 		return -ENODEV;
@@ -2757,9 +2856,42 @@ static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
  
 	fr.slot_id = sid;
 	mutex_unlock(&n->lock);
- 
+	*frp = fr;
+	return 0;
+}
+
+static int rose_free_slot(struct file *f, struct rose_p2_free __user *uarg)
+{
+	struct rose_p2_free fr;
+	int ret;
+
+	if (copy_from_user(&fr, uarg, sizeof(fr)))
+		return -EFAULT;
+	ret = rose_do_free(f, &fr);
+	if (ret)
+		return ret;
 	if (copy_to_user(uarg, &fr, sizeof(fr)))
 		return -EFAULT;
+	return 0;
+}
+
+/* The frees a publish carries (free_offs): each is a FREE_SLOT the hook chose
+ * to defer to the next publish. Done before the publish so the accounting is
+ * the one a separate FREE_SLOT would have seen; a bad offset is skipped, as
+ * FREE_SLOT ignores an address that is not a live slot. */
+static int rose_publish_frees(struct file *f, struct rose_p2_publish *p)
+{
+	struct rose_p2_free fr;
+	u32 i;
+
+	if (p->free_count > ROSE_P2_MAX_FREES || p->_pad)
+		return -EINVAL;
+	for (i = 0; i < p->free_count; i++) {
+		memset(&fr, 0, sizeof(fr));
+		fr.node_id = p->node_id;
+		fr.payload_off = p->free_offs[i];
+		rose_do_free(f, &fr);
+	}
 	return 0;
 }
  
@@ -4202,6 +4334,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_SUBSCRIBE:      return rose_subscribe(f, uarg);
 	case ROSE_UNSUBSCRIBE:    return rose_unsubscribe(f, uarg);
 	case ROSE_ALLOC_SLOT_P2:  return rose_alloc_slot(f, uarg);
+	case ROSE_ALLOC_SLOTS_P2: return rose_alloc_slots(f, uarg);
 	case ROSE_FREE_SLOT:      return rose_free_slot(f, uarg);
 	case ROSE_TOPIC_COUNTS:   return rose_topic_counts(f, uarg);
 	case ROSE_QUERY:          return rose_query(uarg);

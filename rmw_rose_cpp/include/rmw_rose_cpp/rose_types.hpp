@@ -71,6 +71,18 @@ struct RoseSubscriptionInfo {
   };
   std::mutex loans_mutex;
   std::unordered_map<void *, Loan> loans;
+
+  /* The slot this subscription finished with last and has not handed back yet.
+   * With ROSE_TAKE_FOLD (default on) a return rides on the next TAKE instead
+   * of costing its own syscall; one slot per subscription is held at most one
+   * message longer than before. Flushed on destroy. */
+  std::mutex pending_mutex;
+  bool pending_valid = false;
+  uint32_t pending_node = 0;
+  uint32_t pending_slot = 0;
 };
+
+/* Hand back whatever return is still pending (rmw_take.cpp). */
+void rose_flush_pending_return(RoseSubscriptionInfo * info);
 
 #endif  // RMW_ROSE_CPP__ROSE_TYPES_HPP_

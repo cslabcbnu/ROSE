@@ -145,7 +145,7 @@ struct rose_topic_info {
  * build options (POISON). The geometry fields replace constants the rmw would
  * otherwise hard-code.
  * ───────────────────────────────────────────────────────────── */
-#define ROSE_ABI_VERSION        1   /* bump for a semantic change that leaves
+#define ROSE_ABI_VERSION        2   /* bump for a semantic change that leaves
                                      * sizes and ioctl numbers alone */
 
 #define ROSE_FEAT_DMABUF_EXPORT (1u << 0)  /* ROSE_EXPORT_DMABUF works (pfn_map=Y) */
@@ -288,6 +288,20 @@ struct rose_p2_alloc {
 	__u64 payload_off;   /* out: VMA-relative payload start */
 };
 
+/* ALLOC_SLOTS_P2: several slots of one size in one call, so a publisher that
+ * allocates the same size every message (a frame, a message master) pays the
+ * round trip once per batch and hands the rest out from a userspace cache. Each
+ * slot is exactly what ALLOC_SLOT_P2 would have returned; the call stops at the
+ * first failure and reports how many it got (0 got = the failure's errno). */
+#define ROSE_P2_ALLOC_BATCH 8
+struct rose_p2_alloc_batch {
+	__u64 size;                              /* in:  requested bytes, each */
+	__u32 node_id;                           /* in:  target node */
+	__u32 count;                             /* in:  wanted (1..8); out: got */
+	__u32 slot_id[ROSE_P2_ALLOC_BATCH];      /* out */
+	__u64 payload_off[ROSE_P2_ALLOC_BATCH];  /* out */
+};
+
 /* FREE_SLOT: the hooked free hands back a slot by payload offset. The kernel
  * resolves it through the page->slot LUT and checks the reclaim barriers; if any
  * is nonzero the slot goes ZOMBIE and reclaim is deferred. Userspace therefore
@@ -312,6 +326,7 @@ struct rose_p2_free {
  * by FREE_SLOT and mirrors take/return accounting onto it, so a referenced
  * payload always outlives the message that points at it. */
 #define ROSE_P2_MAX_REFS 8
+#define ROSE_P2_MAX_FREES 4   /* deferred frees a publish can carry */
 
 /* ROSE_P2_PUB_RELEASE: the publisher is done with the master slot the moment it
  * is registered, so the FREE_SLOT that would follow is folded into the publish.
@@ -339,11 +354,25 @@ struct rose_p2_publish {
 	__u64 ref_vaddrs[ROSE_P2_MAX_REFS];
 	__u32 ref_count;
 	__u32 seq;           /* out: assigned sequence */
+	/* Frees that were due earlier and rode along: payload offsets (this node)
+	 * of slots the publisher's free() gave up since its last publish. Each is
+	 * handled exactly as FREE_SLOT would have, before the publish. */
+	__u32 free_count;    /* in:  0..ROSE_P2_MAX_FREES */
+	__u32 _pad;          /* zero */
+	__u64 free_offs[ROSE_P2_MAX_FREES];
 };
 
 /* TAKE_P2: subscriber pulls the next entry for a topic from the topic-global
  * table. The kernel returns which node/slot holds it and its absolute vaddr;
  * userspace lazily maps that node's arena then reads directly. */
+/* ROSE_P2_TAKE_RETURN: return (ret_node_id, ret_slot_id) first, exactly as
+ * RETURN_SLOT_P2 would; its result lands in ret_err and does not fail the take.
+ * A reader that is done with message k when it asks for k+1 saves a syscall.
+ * ROSE_P2_TAKE_DRAIN: consume the subscription's eventfd count in the kernel,
+ * under the topic lock, so the read() that preceded every take goes away. */
+#define ROSE_P2_TAKE_RETURN  (1u << 0)
+#define ROSE_P2_TAKE_DRAIN   (1u << 1)
+
 struct rose_p2_take {
 	__u32 topic_id;      /* in:  topic to read */
 	__u32 sub_id;        /* in:  this fd's subscription id (from SUBSCRIBE) */
@@ -353,6 +382,10 @@ struct rose_p2_take {
 	__u64 msg_size;      /* out: logical size */
 	__u32 seq;           /* out: sequence */
 	__u32 taken;         /* out: 1 if a message was returned, else 0 */
+	__u32 flags;         /* in:  ROSE_P2_TAKE_*; 0 = plain take */
+	__u32 ret_node_id;   /* in:  ROSE_P2_TAKE_RETURN: node of the slot to return */
+	__u32 ret_slot_id;   /* in:  ROSE_P2_TAKE_RETURN: that slot */
+	__s32 ret_err;       /* out: that return's result, 0 or -errno */
 };
 
 /* RETURN_SLOT_P2: subscriber signals it is done with a taken slot. Drops
@@ -499,6 +532,7 @@ struct rose_p2_slot_info {
 };
 
 #define ROSE_SLOT_INFO       _IOWR(ROSE_MAGIC, 29, struct rose_p2_slot_info)
+#define ROSE_ALLOC_SLOTS_P2  _IOWR(ROSE_MAGIC, 30, struct rose_p2_alloc_batch)
 
 #define ROSE_EXPORT_DMABUF   _IOWR(ROSE_MAGIC, 27, struct rose_p2_dmabuf)
 #define ROSE_IMPORT_DMABUF   _IOWR(ROSE_MAGIC, 28, struct rose_p2_dmabuf)
@@ -592,6 +626,8 @@ static inline __u32 rose_abi_signature(void)
 	h = rose_abi_mix(h, ROSE_SLOT_WATCH);
 	h = rose_abi_mix(h, ROSE_GET_TOPICS);
 	h = rose_abi_mix(h, ROSE_ALLOC_SLOT_P2);
+	h = rose_abi_mix(h, ROSE_ALLOC_SLOTS_P2);
+	h = rose_abi_mix(h, ROSE_P2_MAX_FREES);
 	h = rose_abi_mix(h, ROSE_FREE_SLOT);
 	h = rose_abi_mix(h, ROSE_PUBLISH_P2);
 	h = rose_abi_mix(h, ROSE_TAKE_P2);

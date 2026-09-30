@@ -33,6 +33,32 @@ extern "C" void rose_heaphook_carve_end(void *) __attribute__((weak));
 extern "C" int rose_heaphook_carve_activate(const void *) __attribute__((weak));
 extern "C" void rose_heaphook_route_suspend(void) __attribute__((weak));
 extern "C" void rose_heaphook_route_resume(void) __attribute__((weak));
+/* Slot cache and deferred frees (ROSE_ALLOC_BATCH, ROSE_FREE_DEFER): a slot of a
+ * size this node keeps asking for comes from a batch the hook fetched earlier,
+ * and the frees the hook parked since the last publish ride on this one. */
+extern "C" int rose_heaphook_alloc_slot(int, size_t, uint32_t *, unsigned long long *) __attribute__((weak));
+extern "C" unsigned rose_heaphook_take_frees(int, unsigned long long *, unsigned) __attribute__((weak));
+
+namespace
+{
+/* ALLOC_SLOT_P2, or the hook's cache when it can serve the size. */
+int rose_alloc_slot(int fd, struct rose_p2_alloc * a)
+{
+  if (rose_heaphook_alloc_slot &&
+    rose_heaphook_alloc_slot((int)a->node_id, (size_t)a->size, &a->slot_id, &a->payload_off) == 0)
+  {
+    return 0;
+  }
+  return ioctl(fd, ROSE_ALLOC_SLOT_P2, a);
+}
+
+/* Attach the frees the hook has parked for this node. */
+void rose_attach_frees(struct rose_p2_publish & pm)
+{
+  pm.free_count = rose_heaphook_take_frees
+    ? rose_heaphook_take_frees((int)pm.node_id, pm.free_offs, ROSE_P2_MAX_FREES) : 0;
+}
+}  // namespace
 
 namespace
 {
@@ -157,7 +183,7 @@ rmw_publish(
   a.size = need;
   a.node_id = (uint32_t)arena_node;
 
-  if (ioctl(fd, ROSE_ALLOC_SLOT_P2, &a) < 0) {
+  if (rose_alloc_slot(fd, &a) < 0) {
     RMW_SET_ERROR_MSG("ROSE_ALLOC_SLOT_P2 failed");
     return RMW_RET_ERROR;
   }
@@ -272,6 +298,7 @@ rmw_publish(
     pm.flags |= ROSE_P2_PUB_RELEASE;
   }
 
+  rose_attach_frees(pm);
   const uint64_t t_pub_call = rose_trace::enabled() ? rose_trace::now() : 0;
   if (ioctl(fd, ROSE_PUBLISH_P2, &pm) < 0) {
     release_slot();
@@ -522,7 +549,7 @@ rmw_borrow_loaned_message(
   memset(&a, 0, sizeof(a));
   a.size = need;
   a.node_id = (uint32_t)arena_node;
-  if (ioctl(fd, ROSE_ALLOC_SLOT_P2, &a) < 0) {
+  if (rose_alloc_slot(fd, &a) < 0) {
     RMW_SET_ERROR_MSG("ROSE_ALLOC_SLOT_P2 failed (borrow)");
     return RMW_RET_ERROR;
   }
@@ -699,6 +726,7 @@ rmw_publish_loaned_message(
     pm.flags |= ROSE_P2_PUB_RELEASE_REFS;
   }
 
+  rose_attach_frees(pm);
   if (loan.fence_fd >= 0) {
     /* rose_attach_fence: the kernel publishes when the device signals and
      * holds its own reference on the fence, so ours closes here. On refusal

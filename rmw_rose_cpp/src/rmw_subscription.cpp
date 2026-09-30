@@ -213,6 +213,7 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
     ti.topic_id = info->topic.topic_id;
     ti.sub_id = info->sub_id;
     if (info->ctx) {
+      rose_flush_pending_return(info);   // a return parked for a take that will not come
       ioctl(info->ctx->rose_fd, ROSE_UNSUBSCRIBE, &ti);
     }
     // Tear down the bridge registration BEFORE closing the eventfd, so the

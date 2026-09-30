@@ -110,6 +110,9 @@ ros2 run <your_package> <your_node>
 | `ROSE_SIZE_THRESHOLD` | 64 KiB | allocations at or above this size are routed into the band by the heap hook |
 | `ROSE_DELEGATE_POLL_MS` | 1000 | safety interval at which a wait set with delegate entities asks the delegate anyway; normally they wake the wait themselves |
 | `ROSE_TRACE_FILE` | unset | write per-message rmw timestamps (publish ioctl, wake, take) to `<file>.<pid>` for latency decomposition |
+| `ROSE_TAKE_FOLD` | 1 | the previous slot's return and the eventfd drain ride on the TAKE ioctl; 0 keeps the read + TAKE + RETURN shape |
+| `ROSE_ALLOC_BATCH` | 4 | slots of one size fetched per ALLOC_SLOTS_P2 and cached in the heap hook; 0 or 1 = one ALLOC per slot |
+| `ROSE_FREE_DEFER` | 1 | the heap hook parks freed payloads and the next publish frees them in the kernel; 0 = one FREE_SLOT per free |
 
 Module parameters that matter in practice (`/sys/module/rose_core/parameters/`):
 

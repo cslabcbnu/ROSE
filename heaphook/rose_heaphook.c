@@ -116,19 +116,138 @@ static inline int in_arena(void *ptr)
 	return p >= ROSE_SYSTEM_BASE && p < ROSE_SYSTEM_END;
 }
 
+/* ── Slot cache ──
+ *
+ * A publisher asks for the same sizes over and over: the frame, the message
+ * master. ROSE_ALLOC_SLOTS_P2 fetches ROSE_ALLOC_BATCH (default 4) of a size at
+ * once and the rest wait here, so the round trip is paid once per batch. Only
+ * never-published slots live here; a published slot has readers the kernel
+ * accounts for, and goes back through it. Exact size match, because the kernel
+ * recorded the size at ALLOC and realloc() asks for it back. ROSE_ALLOC_BATCH=0
+ * or 1 turns the cache off, which keeps the one-ioctl-per-slot shape measurable. */
+#define CACHE_MAX 32
+static struct { int node; uint64_t size; uint32_t slot; uint64_t off; } cache[CACHE_MAX];
+static int cache_n;
+static int alloc_batch = -1;
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int batch_size(void)
+{
+	if (alloc_batch < 0) {
+		const char *e = getenv("ROSE_ALLOC_BATCH");
+		long v = e ? strtol(e, NULL, 0) : 4;
+		alloc_batch = (v < 0) ? 0 : (v > ROSE_P2_ALLOC_BATCH ? ROSE_P2_ALLOC_BATCH : (int)v);
+	}
+	return alloc_batch;
+}
+
+/* One slot of `size` in `node`: from the cache, else a batch is fetched and
+ * the first of it returned. Nonzero means "serve it yourself with ALLOC_SLOT_P2"
+ * (cache off, cache full, or the kernel refused). */
+__attribute__((visibility("default")))
+int rose_heaphook_alloc_slot(int node, size_t size, uint32_t *slot, unsigned long long *off)
+{
+	const int batch = batch_size();
+	struct rose_p2_alloc_batch b;
+	int i, ret = -1;
+
+	if (batch < 2 || rose_fd < 0)
+		return -1;
+	pthread_mutex_lock(&cache_lock);
+	for (i = cache_n - 1; i >= 0; i--) {
+		if (cache[i].node == node && cache[i].size == size) {
+			*slot = cache[i].slot;
+			*off = cache[i].off;
+			cache[i] = cache[--cache_n];
+			ret = 0;
+			goto out;
+		}
+	}
+	if (cache_n + batch - 1 > CACHE_MAX)
+		goto out;
+	memset(&b, 0, sizeof(b));
+	b.size = size;
+	b.node_id = (uint32_t)node;
+	b.count = (uint32_t)batch;
+	if (ioctl(rose_fd, ROSE_ALLOC_SLOTS_P2, &b) != 0 || b.count == 0)
+		goto out;
+	*slot = b.slot_id[0];
+	*off = b.payload_off[0];
+	for (i = 1; i < (int)b.count; i++) {
+		cache[cache_n].node = node;
+		cache[cache_n].size = size;
+		cache[cache_n].slot = b.slot_id[i];
+		cache[cache_n].off = b.payload_off[i];
+		cache_n++;
+	}
+	ret = 0;
+out:
+	pthread_mutex_unlock(&cache_lock);
+	return ret;
+}
+
 /* Ask the kernel for a slot; returns the arena pointer or NULL on failure. */
 static void *arena_alloc(size_t size)
 {
 	struct rose_p2_alloc a;
+	uint32_t slot;
+	unsigned long long off;
 
 	memset(&a, 0, sizeof(a));
 	a.size = size;
 	a.node_id = rose_node_id;
-	if (ioctl(rose_fd, ROSE_ALLOC_SLOT_P2, &a) != 0)
+	if (rose_heaphook_alloc_slot(rose_node_id, size, &slot, &off) == 0) {
+		a.slot_id = slot;
+		a.payload_off = off;
+	} else if (ioctl(rose_fd, ROSE_ALLOC_SLOT_P2, &a) != 0) {
 		return NULL;
+	}
 
 	/* absolute vaddr = node base + payload offset */
 	return (void *)(uintptr_t)(node_base_vaddr + a.payload_off);
+}
+
+/* ── Deferred frees ──
+ *
+ * free() of a published payload used to be one FREE_SLOT each. With
+ * ROSE_FREE_DEFER (default 1) it is parked here and rides on the node's next
+ * publish (rose_p2_publish.free_offs), where the kernel does exactly what
+ * FREE_SLOT did. Bounded: past PEND_MAX, or with no publisher to carry them,
+ * frees go the old way. Slots parked when the process exits are freed with the
+ * fd, as every slot is. */
+#define PEND_MAX 16
+static struct { int node; uint64_t off; } pend[PEND_MAX];
+static int pend_n;
+static int free_defer = -1;
+static pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int defer_enabled(void)
+{
+	if (free_defer < 0) {
+		const char *e = getenv("ROSE_FREE_DEFER");
+		free_defer = !(e && e[0] == '0');
+	}
+	return free_defer;
+}
+
+__attribute__((visibility("default")))
+unsigned rose_heaphook_take_frees(int node, unsigned long long *offs, unsigned max)
+{
+	unsigned got = 0;
+	int i, w = 0;
+
+	if (!pend_n)
+		return 0;
+	pthread_mutex_lock(&pend_lock);
+	for (i = 0; i < pend_n; i++) {
+		if (pend[i].node == node && got < max)
+			offs[got++] = pend[i].off;
+		else
+			pend[w++] = pend[i];
+	}
+	pend_n = w;
+	pthread_mutex_unlock(&pend_lock);
+	return got;
 }
 
 /* How big is this arena allocation? The kernel recorded the size at alloc time
@@ -168,6 +287,17 @@ static void arena_free(void *ptr)
 	memset(&fr, 0, sizeof(fr));
 	fr.payload_off = (uintptr_t)ptr - ROSE_NODE_BASE_VADDR(id);
 	fr.node_id = id;
+	if (defer_enabled() && arena_enabled) {
+		pthread_mutex_lock(&pend_lock);
+		if (pend_n < PEND_MAX) {
+			pend[pend_n].node = (int)id;
+			pend[pend_n].off = fr.payload_off;
+			pend_n++;
+			pthread_mutex_unlock(&pend_lock);
+			return;
+		}
+		pthread_mutex_unlock(&pend_lock);
+	}
 	ioctl(rose_fd, ROSE_FREE_SLOT, &fr);
 }
 

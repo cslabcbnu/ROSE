@@ -4,6 +4,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -41,6 +42,81 @@ void drain_wakeup(int efd)
   uint64_t v;
   (void)!read(efd, &v, sizeof(v));
 }
+
+/* ROSE_TAKE_FOLD (default 1): the drain above and the RETURN_SLOT_P2 that
+ * follows every message ride on the TAKE ioctl (ROSE_P2_TAKE_DRAIN,
+ * ROSE_P2_TAKE_RETURN). 0 keeps the four-syscall shape, so it stays measurable. */
+static bool take_fold_enabled()
+{
+  static const bool v = [] {
+      const char * e = std::getenv("ROSE_TAKE_FOLD");
+      return !(e && e[0] == '0');
+    }();
+  return v;
+}
+
+/* The reader is done with (node, slot). Folded: parked for the next take, unless
+ * one is already parked (several loans returned between takes), in which case
+ * the older one goes back now. Unfolded: RETURN_SLOT_P2, as before. */
+static void release_taken(RoseSubscriptionInfo * info, uint32_t node, uint32_t slot)
+{
+  if (take_fold_enabled()) {
+    std::lock_guard<std::mutex> lk(info->pending_mutex);
+    if (!info->pending_valid) {
+      info->pending_valid = true;
+      info->pending_node = node;
+      info->pending_slot = slot;
+      return;
+    }
+  }
+  struct rose_p2_return rt;
+  memset(&rt, 0, sizeof(rt));
+  rt.src_node_id = node;
+  rt.slot_id = slot;
+  ioctl(info->ctx->rose_fd, ROSE_RETURN_SLOT_P2, &rt);
+}
+
+/* Before a TAKE: attach the parked return and ask for the in-kernel drain, or,
+ * unfolded, drain from here as rmw always did. */
+static void arm_take(RoseSubscriptionInfo * info, struct rose_p2_take & tm)
+{
+  if (!take_fold_enabled()) {
+    drain_wakeup(info->eventfd);
+    return;
+  }
+  tm.flags = ROSE_P2_TAKE_DRAIN;
+  std::lock_guard<std::mutex> lk(info->pending_mutex);
+  if (info->pending_valid) {
+    tm.flags |= ROSE_P2_TAKE_RETURN;
+    tm.ret_node_id = info->pending_node;
+    tm.ret_slot_id = info->pending_slot;
+    info->pending_valid = false;
+  }
+}
+
+}  // namespace
+
+void rose_flush_pending_return(RoseSubscriptionInfo * info)
+{
+  uint32_t node, slot;
+  {
+    std::lock_guard<std::mutex> lk(info->pending_mutex);
+    if (!info->pending_valid) {
+      return;
+    }
+    info->pending_valid = false;
+    node = info->pending_node;
+    slot = info->pending_slot;
+  }
+  struct rose_p2_return rt;
+  memset(&rt, 0, sizeof(rt));
+  rt.src_node_id = node;
+  rt.slot_id = slot;
+  ioctl(info->ctx->rose_fd, ROSE_RETURN_SLOT_P2, &rt);
+}
+
+namespace
+{
 
 /*
  * Make `node_id`'s arena readable in this process (lazy mapping) via the
@@ -104,12 +180,11 @@ rmw_ret_t take_impl(
   }
   const int fd = info->ctx->rose_fd;
 
-  drain_wakeup(info->eventfd);
-
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
   tm.topic_id = (uint32_t)info->topic.topic_id;
   tm.sub_id   = (uint32_t)info->sub_id;
+  arm_take(info, tm);
 
   const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
   if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
@@ -129,11 +204,7 @@ rmw_ret_t take_impl(
   // The message master lives in the source node's arena; map it on first
   // contact with that node.
   if (!ensure_node_mapped(info->ctx, tm.src_node_id)) {
-    struct rose_p2_return rt;
-    memset(&rt, 0, sizeof(rt));
-    rt.src_node_id = tm.src_node_id;
-    rt.slot_id = tm.slot_id;
-    ioctl(fd, ROSE_RETURN_SLOT_P2, &rt);
+    release_taken(info, tm.src_node_id, tm.slot_id);
     RMW_SET_ERROR_MSG("failed to map source node arena");
     return RMW_RET_ERROR;
   }
@@ -169,11 +240,7 @@ rmw_ret_t take_impl(
 
   // Always release the taken slot, success or not; the copy above is the
   // lifetime boundary for this subscriber.
-  struct rose_p2_return rt;
-  memset(&rt, 0, sizeof(rt));
-  rt.src_node_id = tm.src_node_id;
-  rt.slot_id = tm.slot_id;
-  ioctl(fd, ROSE_RETURN_SLOT_P2, &rt);
+  release_taken(info, tm.src_node_id, tm.slot_id);
 
   if (!ok) {
     RMW_SET_ERROR_MSG("restore_message failed");
@@ -222,12 +289,11 @@ rmw_ret_t take_loaned_impl(
   }
   const int fd = info->ctx->rose_fd;
 
-  drain_wakeup(info->eventfd);
-
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
   tm.topic_id = (uint32_t)info->topic.topic_id;
   tm.sub_id   = (uint32_t)info->sub_id;
+  arm_take(info, tm);
 
   const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
   if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
@@ -243,11 +309,7 @@ rmw_ret_t take_loaned_impl(
   }
 
   auto return_slot = [&]() {
-      struct rose_p2_return rt;
-      memset(&rt, 0, sizeof(rt));
-      rt.src_node_id = tm.src_node_id;
-      rt.slot_id = tm.slot_id;
-      ioctl(fd, ROSE_RETURN_SLOT_P2, &rt);
+      release_taken(info, tm.src_node_id, tm.slot_id);
     };
 
   if (!ensure_node_mapped(info->ctx, tm.src_node_id)) {
@@ -459,11 +521,7 @@ rmw_return_loaned_message_from_subscription(
   }
 
   // Unpin the slot: the reader is done, so the publisher's ring may reuse it.
-  struct rose_p2_return rt;
-  memset(&rt, 0, sizeof(rt));
-  rt.src_node_id = loan.src_node_id;
-  rt.slot_id = loan.slot_id;
-  ioctl(info->ctx->rose_fd, ROSE_RETURN_SLOT_P2, &rt);
+  release_taken(info, loan.src_node_id, loan.slot_id);
   return RMW_RET_OK;
 }
 
