@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Huge zone: not for a node that exports to a device
+- **A node bound to a device no longer takes slots from the huge zone.** The
+  zone's chunks are ordinary `GFP_KERNEL` memory, and neither the device
+  populate (`rose_populate_cma`, which skips pages already present) nor the
+  attach-time re-backing (which leaves zone chunks alone) replaces them. On the
+  TurtleBot with `huge_mb=64`, a unicam ring's fifth slot came from the zone,
+  outside the device's 1 GB window and split across two chunks; the driver
+  bounced it through swiotlb ("swiotlb buffer is full (sz: 2088960 bytes)",
+  "Error getting dmabuf scatterlist"), the talker exited and 1 frame of 150
+  arrived. The allocation now checks `n->dma_dev`, which the attach-time fit
+  sets on the first export, so the device's layout wins as the comment there
+  already said it should. Real camera, 1080p raw10, dma, after the fix:
+  `huge_mb=64` p50 196–197 µs and `huge_mb=0` 194 µs, no loss in either; the
+  zone still serves CPU-filled nodes (4.1 MB fill 12.7 → 5.9 ms on the Pi).
+- First measurement of the zone on arm64 (Pi 4): same verdict as x86.
+  Publish-to-callback does not move; TRANSIENT_LOCAL 3 MiB fill 9.4 → 4.1 ms;
+  `test_huge` passes. Steady-state access through a PMD mapping is 10–20 %
+  slower than through PTEs on the Cortex-A72 (cause not isolated), one more
+  reason the zone stays a retention and warm-up mechanism.
+
 ## v1.3 (2026-09-22)
 
 The release that looked for a kernel-side executor and found a delegate call on

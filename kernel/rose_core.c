@@ -1906,8 +1906,16 @@ static int rose_alloc_slot(struct file *f, struct rose_p2_alloc __user *uarg)
 	/* Large and repeated: the huge zone first. Chunk-granular and chunk-
 	 * aligned, and only over chunks the worker has populated, so the publish
 	 * path never does a high-order allocation itself. The first huge_after
-	 * large allocations go to 4 KB pages and queue the population. */
-	if (n->huge_chunks && a.size >= ((u64)huge_min_kb << 10)) {
+	 * large allocations go to 4 KB pages and queue the population.
+	 *
+	 * Not for a node that exports to a device (n->dma_dev): the device decides
+	 * the layout of its slots (rose_populate_cma below), and a zone chunk is
+	 * ordinary GFP_KERNEL memory that neither that populate nor the attach-
+	 * time re-backing will replace. On the Pi a unicam ring's fifth slot came
+	 * from the zone, outside the device's 1 GB window, and the capture died
+	 * in swiotlb. The zone only ever paid off where the CPU fills the slot,
+	 * which a device-written slot is not. */
+	if (n->huge_chunks && !n->dma_dev && a.size >= ((u64)huge_min_kb << 10)) {
 		n->large_allocs++;
 		if (n->large_allocs >= huge_after) {
 			unsigned long hnr = ALIGN(a.size, PMD_SIZE) >> PAGE_SHIFT;
