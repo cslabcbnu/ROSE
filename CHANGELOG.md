@@ -28,8 +28,11 @@ gone. Latency (x86, Xeon E5-2696 v4, deep idle off): publish() 7 → 5 µs;
 owned take, 64 KiB, publish-to-callback 29 → 24 µs p50 and 132 → 70 µs p99
 (the RETURN sat before the callback there); the loaned path's 15–17 µs and
 the larger sizes do not move, because a syscall is about a microsecond on
-this host and the copy or the wake dominate. Pi numbers in the results
-notes (`exp6_sensor/results/ioctl_ab_pi_1001`).
+this host and the copy or the wake dominate. On the Pi 4, where a syscall
+costs more, 64 KiB with all three folds (three repeats): publish() 32 → 24 µs,
+owned take publish-to-callback 109 → 101 µs p50, loaned 83 → 79 µs; larger
+sizes are inside their run-to-run noise. The cache's extra slots cost
+2–3 k first-touch faults once at 3 MiB.
 
 ### Huge zone: not for a node that exports to a device
 - **A node bound to a device no longer takes slots from the huge zone.** The
