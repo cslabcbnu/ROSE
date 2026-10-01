@@ -80,7 +80,12 @@ rmw_create_subscription(
     return nullptr;
   }
 
-  int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  /* EFD_SEMAPHORE: the kernel adds one per message and a read takes ONE, so
+   * the counter is the backlog. rclcpp takes one message per wake; with a
+   * plain eventfd the drain zeroed the counter and a backlog that formed once
+   * (a slow first frame at 100 Hz) kept the reader one message behind for
+   * good, since the kernel re-signals only for retained topics. */
+  int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE);
   if (efd < 0) {
     RMW_SET_ERROR_MSG("failed to create subscription eventfd");
     return nullptr;

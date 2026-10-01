@@ -114,14 +114,18 @@ void bridge_loop()
         auto it = b.maps.find(fd);
         if (it != b.maps.end()) {
           if (it->second.cb) {
-            uint64_t v = 0;
-            ssize_t rn;
-            do {
-              rn = ::read(fd, &v, sizeof(v));
-            } while (rn < 0 && errno == EINTR);
-            if (rn == (ssize_t)sizeof(v) && v > 0) {
+            // The eventfd is a semaphore: each read takes one, so drain it in a
+            // loop and hand the callback the total (the executor takes that many).
+            uint64_t total = 0, v = 0;
+            for (;;) {
+              const ssize_t rn = ::read(fd, &v, sizeof(v));
+              if (rn == (ssize_t)sizeof(v)) {total += v; continue;}
+              if (rn < 0 && errno == EINTR) {continue;}
+              break;
+            }
+            if (total > 0) {
               rose_trace::rec(rose_trace::WAIT_RET, 0, 0);   // woken: a user thread is running
-              it->second.cb(it->second.user_data, (size_t)v);
+              it->second.cb(it->second.user_data, (size_t)total);
             }
             continue;
           }
@@ -215,9 +219,14 @@ bool rose_bridge_set_callback(int eventfd_fd, rmw_event_callback_t callback, con
     // the count, so the next publish is a fresh edge for the bridge thread.
     uint64_t v = 0;
     ssize_t rn;
-    do {
+    uint64_t total = 0;
+    for (;;) {
       rn = ::read(eventfd_fd, &v, sizeof(v));
-    } while (rn < 0 && errno == EINTR);
+      if (rn == (ssize_t)sizeof(v)) {total += v; continue;}
+      if (rn < 0 && errno == EINTR) {continue;}
+      break;
+    }
+    v = total; rn = total ? (ssize_t)sizeof(v) : -1;
     if (rn == (ssize_t)sizeof(v) && v > 0) {
       callback(user_data, (size_t)v);
     }

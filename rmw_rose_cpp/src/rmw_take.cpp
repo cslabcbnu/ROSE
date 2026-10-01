@@ -56,6 +56,23 @@ static bool take_fold_enabled()
   return v;
 }
 
+/* Bridge wait path only: its epoll is edge-triggered and the bridge thread does
+ * not read the eventfd, so with a backlog there is no new edge after the first
+ * message. After a take, if the (semaphore) eventfd still has a count, put it
+ * back and trigger the bridge guard condition so the executor comes round
+ * again. Costs syscalls only while a backlog exists, on the fallback path. */
+static void bridge_backlog_nudge(RoseSubscriptionInfo * info)
+{
+  if (rose_direct_wait_enabled() || !info->bridge_gc || info->eventfd < 0) {
+    return;
+  }
+  uint64_t v = 0;
+  if (::read(info->eventfd, &v, sizeof(v)) == (ssize_t)sizeof(v)) {
+    (void)!::write(info->eventfd, &v, sizeof(v));
+    rose_delegate().trigger_guard_condition(info->bridge_gc);
+  }
+}
+
 /* The reader is done with (node, slot). Folded: parked for the next take, unless
  * one is already parked (several loans returned between takes), in which case
  * the older one goes back now. Unfolded: RETURN_SLOT_P2, as before. */
@@ -251,6 +268,7 @@ rmw_ret_t take_impl(
       rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
     }
   }
+  bridge_backlog_nudge(info);
 
   // The message master lives in the source node's arena; map it on first
   // contact with that node.
@@ -360,6 +378,7 @@ rmw_ret_t take_loaned_impl(
       rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
     }
   }
+  bridge_backlog_nudge(info);
 
   auto return_slot = [&]() {
       release_taken(info, tm.src_node_id, tm.slot_id);

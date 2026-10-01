@@ -2595,14 +2595,13 @@ static void rose_take_locked(struct rose_topic *t, struct rose_sub *sub,
 		mutex_unlock(&sn->lock);
 	}
 
-	/* Re-arm so a late joiner replaying retained history does not collect one
-	 * message per publish - it has no incoming traffic to ride on, and rmw
-	 * drains the eventfd completely on take.
-	 *
-	 * Gated on retain_count: an ordinary backlog does not need this, and paying
-	 * it there costs an extra wakeup and a full executor wait-set pass per take,
-	 * a measurable share of owned-take latency. */
-	if (t->retain_count && sub->tail < t->head && sub->efd)
+	/* Re-arm while more is waiting. A reader takes one message per wake and
+	 * rmw used to zero the eventfd on take, so a backlog that formed once (a
+	 * slow first frame at 100 Hz) left the reader one message behind for good
+	 * - every take returned the entry before the one just published. The
+	 * extra signal costs a wakeup only while a backlog exists, which is when
+	 * it is needed; the rmw's eventfd is now a semaphore as well. */
+	if (sub->tail < t->head && sub->efd && !sub->ucmd)
 		rose_eventfd_signal(sub->efd);
 }
 

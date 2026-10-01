@@ -76,6 +76,15 @@ void rose_poll_forget(int efd)
   g_gc_fired.erase(efd);
 }
 
+bool rose_direct_wait_enabled()
+{
+  static const bool v = []() {
+      const char * e = ::getenv("ROSE_DIRECT_WAIT");
+      return !e || e[0] != '0';
+    }();
+  return v;
+}
+
 bool rose_uring_setup(RoseContextImpl * ctx)
 {
   std::lock_guard<std::mutex> ul(ctx->uring_mutex);

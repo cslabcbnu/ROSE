@@ -92,6 +92,8 @@ struct RoseSubscriptionInfo {
   alignas(64) struct rose_p2_take uring_result {};
 };
 
+/* rmw_wait.cpp: whether the direct (ppoll) wait path is in use. */
+bool rose_direct_wait_enabled();
 /* Hand back whatever return is still pending (rmw_take.cpp). */
 void rose_flush_pending_return(RoseSubscriptionInfo * info);
 /* Move the parked return into a take request's RETURN fields (rmw_take.cpp). */
