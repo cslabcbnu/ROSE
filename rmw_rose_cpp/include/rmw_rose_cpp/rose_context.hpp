@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "rmw/init.h"
 #include "rmw/init_options.h"
 
 #include "rmw_rose_cpp/rose_ioctl.h"
+#include "rmw_rose_cpp/rose_uring.hpp"
 
 // A foreign node arena this process has mapped (subscriber-side lazy mapping).
 // Arenas live at fixed per-node vaddr bands, identical in every process, so
@@ -37,6 +39,22 @@ struct RoseContextImpl {
   rmw_init_options_t fts_options;   // fallback rmw's own options/context
   rmw_context_t      fts_context;
   rmw_guard_condition_t * bridge_guard = nullptr;
+
+  /* ROSE_WAIT_URING: the direct wait as one io_uring_enter. The ring carries
+   * the asynchronous takes (ROSE_URING_TAKE, one per subscription in flight)
+   * and one POLL_ADD per guard-condition / delegate eventfd in flight. Set up
+   * on first use; uring_mutex serialises waits and reaps on it. */
+  RoseUring uring;
+  bool uring_failed = false;
+  std::mutex uring_mutex;
+  std::mutex poll_mutex;                              // the two below
+  std::unordered_map<int, uint64_t> poll_inflight;    // eventfd -> user_data of its armed poll
+  std::unordered_set<int> gc_fired;                   // eventfds whose poll completed, not yet reported
+  uint32_t poll_gen = 0;
 };
+
+/* rmw_wait.cpp */
+bool rose_uring_setup(RoseContextImpl * ctx);
+void rose_uring_reap(RoseContextImpl * ctx);          // caller holds uring_mutex
 
 #endif  // RMW_ROSE_CPP__ROSE_CONTEXT_HPP_

@@ -79,6 +79,16 @@ rmw_destroy_guard_condition(rmw_guard_condition_t * guard_condition)
   int efd = rose_gc_efd(guard_condition->data);
   rose_gc_unregister(guard_condition->data);
   if (efd >= 0) {
+    /* A poll the uring wait armed on it stays with the old file and completes
+     * later under a user_data nobody matches; forgetting the fd here is what
+     * lets a new guard condition that reuses the number arm its own. */
+    auto ctx = guard_condition->context
+      ? reinterpret_cast<RoseContextImpl *>(guard_condition->context->impl) : nullptr;
+    if (ctx) {
+      std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+      ctx->poll_inflight.erase(efd);
+      ctx->gc_fired.erase(efd);
+    }
     ::close(efd);
   }
   return rose_delegate().destroy_guard_condition(guard_condition);

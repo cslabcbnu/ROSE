@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <time.h>
 #include <cstring>
 #include <mutex>
 
@@ -96,6 +97,54 @@ static void arm_take(RoseSubscriptionInfo * info, struct rose_p2_take & tm)
 
 }  // namespace
 
+void rose_take_attach_return(RoseSubscriptionInfo * info, struct rose_p2_take & tm)
+{
+  std::lock_guard<std::mutex> lk(info->pending_mutex);
+  if (info->pending_valid) {
+    tm.flags |= ROSE_P2_TAKE_RETURN;
+    tm.ret_node_id = info->pending_node;
+    tm.ret_slot_id = info->pending_slot;
+    info->pending_valid = false;
+  }
+}
+
+/* The message an asynchronous take delivered, if one is stashed. */
+static bool take_stashed(RoseSubscriptionInfo * info, struct rose_p2_take & tm)
+{
+  if (!info->uring_ready) {
+    return false;
+  }
+  tm = info->uring_result;
+  info->uring_ready = false;
+  return true;
+}
+
+void rose_uring_forget(RoseSubscriptionInfo * info)
+{
+  RoseContextImpl * ctx = info->ctx;
+  if (info->uring_ready) {
+    /* Delivered, never consumed: the slot is pinned for us. */
+    struct rose_p2_return rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.src_node_id = info->uring_result.src_node_id;
+    rt.slot_id = info->uring_result.slot_id;
+    ioctl(ctx->rose_fd, ROSE_RETURN_SLOT_P2, &rt);
+    info->uring_ready = false;
+  }
+  if (!info->uring_inflight || !ctx->uring.ok()) {
+    return;
+  }
+  /* UNSUBSCRIBE (done by the caller) completed the parked take with
+   * -ECANCELED; reap until that completion is seen, so no CQE ever names this
+   * subscription after it is freed. */
+  std::lock_guard<std::mutex> ul(ctx->uring_mutex);
+  for (int tries = 0; info->uring_inflight && tries < 50; ++tries) {
+    struct timespec ts{0, 20000000};
+    ctx->uring.enter(1, &ts);
+    rose_uring_reap(ctx);
+  }
+}
+
 void rose_flush_pending_return(RoseSubscriptionInfo * info)
 {
   uint32_t node, slot;
@@ -182,23 +231,25 @@ rmw_ret_t take_impl(
 
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
-  tm.topic_id = (uint32_t)info->topic.topic_id;
-  tm.sub_id   = (uint32_t)info->sub_id;
-  arm_take(info, tm);
+  if (!take_stashed(info, tm)) {
+    tm.topic_id = (uint32_t)info->topic.topic_id;
+    tm.sub_id   = (uint32_t)info->sub_id;
+    arm_take(info, tm);
 
-  const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
-  if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
-    // "Nothing new" is rc 0 with taken == 0. A negative rc is a real failure:
-    // bad topic or sub id, a subscription this fd does not own, EFAULT.
-    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
-    return RMW_RET_ERROR;
-  }
-  if (!tm.taken) {
-    return RMW_RET_OK;   // nothing available
-  }
-  if (t_take_call) {
-    rose_trace::rec_at(rose_trace::TAKE_CALL, t_take_call, tm.topic_id, tm.seq);
-    rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
+    const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
+    if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
+      // "Nothing new" is rc 0 with taken == 0. A negative rc is a real failure:
+      // bad topic or sub id, a subscription this fd does not own, EFAULT.
+      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
+      return RMW_RET_ERROR;
+    }
+    if (!tm.taken) {
+      return RMW_RET_OK;   // nothing available
+    }
+    if (t_take_call) {
+      rose_trace::rec_at(rose_trace::TAKE_CALL, t_take_call, tm.topic_id, tm.seq);
+      rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
+    }
   }
 
   // The message master lives in the source node's arena; map it on first
@@ -291,21 +342,23 @@ rmw_ret_t take_loaned_impl(
 
   struct rose_p2_take tm;
   memset(&tm, 0, sizeof(tm));
-  tm.topic_id = (uint32_t)info->topic.topic_id;
-  tm.sub_id   = (uint32_t)info->sub_id;
-  arm_take(info, tm);
+  if (!take_stashed(info, tm)) {
+    tm.topic_id = (uint32_t)info->topic.topic_id;
+    tm.sub_id   = (uint32_t)info->sub_id;
+    arm_take(info, tm);
 
-  const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
-  if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
-    RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
-    return RMW_RET_ERROR;
-  }
-  if (!tm.taken) {
-    return RMW_RET_OK;   // nothing available
-  }
-  if (t_take_call) {
-    rose_trace::rec_at(rose_trace::TAKE_CALL, t_take_call, tm.topic_id, tm.seq);
-    rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
+    const uint64_t t_take_call = rose_trace::enabled() ? rose_trace::now() : 0;
+    if (ioctl(fd, ROSE_TAKE_P2, &tm) < 0) {
+      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("ROSE_TAKE_P2 failed: %s", strerror(errno));
+      return RMW_RET_ERROR;
+    }
+    if (!tm.taken) {
+      return RMW_RET_OK;   // nothing available
+    }
+    if (t_take_call) {
+      rose_trace::rec_at(rose_trace::TAKE_CALL, t_take_call, tm.topic_id, tm.seq);
+      rose_trace::rec(rose_trace::TAKE_RET, tm.topic_id, tm.seq);
+    }
   }
 
   auto return_slot = [&]() {

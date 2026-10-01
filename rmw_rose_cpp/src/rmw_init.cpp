@@ -226,6 +226,7 @@ rmw_context_fini(rmw_context_t * context)
   RMW_CHECK_ARGUMENT_FOR_NULL(context, RMW_RET_INVALID_ARGUMENT);
   auto impl = reinterpret_cast<RoseContextImpl *>(context->impl);
   if (impl) {
+    impl->uring.fini();
     rose_delegate().context_fini(&impl->fts_context);
     rose_delegate().init_options_fini(&impl->fts_options);
   }

@@ -215,6 +215,7 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
     if (info->ctx) {
       rose_flush_pending_return(info);   // a return parked for a take that will not come
       ioctl(info->ctx->rose_fd, ROSE_UNSUBSCRIBE, &ti);
+      rose_uring_forget(info);           // its asynchronous take, cancelled by the above
     }
     // Tear down the bridge registration BEFORE closing the eventfd, so the
     // bridge thread can never epoll a closed fd.

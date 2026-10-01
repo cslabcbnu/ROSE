@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### io_uring: the take as a kernel-side wait (ABI 3)
+`/dev/rose` gains `uring_cmd`. `ROSE_URING_TAKE` is a TAKE_P2 that waits in
+the kernel: if a message is there it is taken at once; otherwise the command
+is parked on the subscription and the publish that delivers the next message
+performs the take, writes the result into the reader's buffer (a page pinned
+at issue, so this works from the publisher's context) and completes the CQE.
+The reader's eventfd is not signalled for that message. Cancelled on
+UNSUBSCRIBE and on ring exit; completions are issued outside the topic lock,
+because the issue path holds the ring's lock while it takes ours.
+
+With `ROSE_WAIT_URING=1` the rmw's direct wait becomes one `io_uring_enter`:
+an asynchronous take per ROSE subscription (carrying the previous slot's
+return), a `POLL_ADD` per guard-condition and delegate eventfd, then the wait.
+A completed take is stashed in its subscription and `rmw_take` consumes it
+without a syscall. The ring is a raw one (`rose_uring.hpp`, SQE128), so there
+is no liburing dependency. Counted with strace on x86 over 200 messages: the
+reader's TAKE ioctls go from 200 to 0 and ppoll from 205 to 0, replaced by
+255 `io_uring_enter` calls (one per message plus the idle rounds); the
+publisher's publish() grows by about 3 µs on x86, since it now performs the
+reader's take and posts the completion. Latency figures in the results notes
+(`exp6_sensor/results/ioctl_ab_{x86,pi}_1001u`).
+
 ### Fewer syscalls per message (ABI 2)
 Per message a publisher of a heap-hooked type made four ioctls (ALLOC the
 payload, ALLOC the master, PUBLISH, FREE the payload) and a subscriber two

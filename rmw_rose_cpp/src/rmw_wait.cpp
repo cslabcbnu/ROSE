@@ -43,6 +43,8 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "rmw/error_handling.h"
@@ -52,6 +54,48 @@
 #include "rmw_rose_cpp/rose_context.hpp"
 #include "rmw_rose_cpp/rose_delegate.hpp"
 #include "rmw_rose_cpp/rose_types.hpp"
+
+/* user_data of a POLL_ADD: tag | generation | eventfd. Takes carry the
+ * subscription pointer, which never has the top bit set. */
+static constexpr uint64_t kPollTag = 1ULL << 63;
+
+bool rose_uring_setup(RoseContextImpl * ctx)
+{
+  std::lock_guard<std::mutex> ul(ctx->uring_mutex);
+  if (!ctx->uring.ok() && !ctx->uring_failed) {
+    if (!ctx->uring.init(256)) {
+      ctx->uring_failed = true;
+      fprintf(stderr, "[rose_wait] io_uring setup failed (%s): using ppoll\n", strerror(errno));
+    }
+  }
+  return ctx->uring.ok();
+}
+
+void rose_uring_reap(RoseContextImpl * ctx)
+{
+  struct io_uring_cqe cqe;
+  while (ctx->uring.next(&cqe)) {
+    if (cqe.user_data & kPollTag) {
+      const int efd = (int)(uint32_t)(cqe.user_data & 0xffffffffu);
+      std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+      auto it = ctx->poll_inflight.find(efd);
+      if (it != ctx->poll_inflight.end() && it->second == cqe.user_data) {
+        ctx->poll_inflight.erase(it);
+        if (cqe.res >= 0) {
+          ctx->gc_fired.insert(efd);
+        }
+      }
+    } else {
+      auto info = reinterpret_cast<RoseSubscriptionInfo *>((uintptr_t)cqe.user_data);
+      if (info && rose_is_registered_sub(info)) {
+        info->uring_inflight = false;
+        if (cqe.res == 0) {
+          info->uring_ready = true;
+        }
+      }
+    }
+  }
+}
 
 extern "C"
 {
@@ -160,6 +204,15 @@ rmw_wait(
       return ms * 1000000L;
     }();
 
+  // ROSE_WAIT_URING (default 0): the direct wait as one io_uring_enter, with
+  // the takes done in the kernel as the messages arrive (ROSE_URING_TAKE).
+  // Needs a module that has it; otherwise the ring setup fails and ppoll is
+  // used as before.
+  static const bool uring_wait_enabled = []() {
+      const char * e = ::getenv("ROSE_WAIT_URING");
+      return e && e[0] == '1';
+    }();
+
   // ROSE_WAIT_DEBUG (diagnostic, off by default): print the wait set's
   // composition once, so it is visible WHY the direct path was refused.
   static const bool wait_dbg = ::getenv("ROSE_WAIT_DEBUG") != nullptr;
@@ -213,22 +266,6 @@ rmw_wait(
 
     if (all_gc_pollable) {
       const size_t n_ready = ready_efd >= 0 ? 1 : 0;
-      std::vector<struct pollfd> pfds(rose_slots.size() + n_gc + n_ready);
-      for (size_t k = 0; k < rose_slots.size(); ++k) {
-        pfds[k].fd = rose_slots[k].info->eventfd;
-        pfds[k].events = POLLIN;
-        pfds[k].revents = 0;
-      }
-      for (size_t i = 0; i < n_gc; ++i) {
-        pfds[rose_slots.size() + i].fd = gc_efds[i];
-        pfds[rose_slots.size() + i].events = POLLIN;
-        pfds[rose_slots.size() + i].revents = 0;
-      }
-      if (n_ready) {
-        pfds.back().fd = ready_efd;
-        pfds.back().events = POLLIN;
-        pfds.back().revents = 0;
-      }
 
       // ppoll, not poll: rmw_time_t is nanoseconds and poll's timeout is whole
       // milliseconds, so a sub-millisecond wait would truncate to 0 and turn a
@@ -252,28 +289,172 @@ rmw_wait(
         ts.tv_nsec = (long)(use % 1000000000LL);
         tsp = &ts;
       }
-      int pr;
-      do {
-        pr = ::ppoll(pfds.data(), (nfds_t)pfds.size(), tsp, nullptr);
-      } while (pr < 0 && errno == EINTR);
-      if (pr < 0) {
-        RMW_SET_ERROR_MSG("rose direct wait: ppoll failed");
-        return RMW_RET_ERROR;
-      }
-      if (pr > 0) {
-        rose_trace::rec(rose_trace::WAIT_RET, 0, 0);   // woken: the thread is running again
+
+      // What either wait reports: which subscriptions have a message, which
+      // guard conditions fired, whether the delegate-ready eventfd fired, and
+      // whether the wait ran out.
+      std::vector<char> sub_ready(rose_slots.size(), 0);
+      std::vector<char> gc_fired(n_gc, 0);
+      bool ready_fired = false;
+      bool timed_out = false;
+
+      RoseContextImpl * ctx = rose_slots[0].info->ctx;
+      if (uring_wait_enabled && rose_uring_setup(ctx)) {
+        // ── io_uring: one io_uring_enter submits an asynchronous take per
+        // subscription (ROSE_URING_TAKE, parked in the kernel until a message
+        // is published to it, carrying the previous slot's return) and a
+        // POLL_ADD per eventfd, then waits for the first completion. A take
+        // that completes is stashed in its subscription for rmw_take, so a
+        // message costs the reader this one syscall. ──
+        std::lock_guard<std::mutex> ul(ctx->uring_mutex);
+        RoseUring & ring = ctx->uring;
+        bool armed_all = true;
+        bool any_now = false;
+        for (size_t k = 0; k < rose_slots.size(); ++k) {
+          RoseSubscriptionInfo * info = rose_slots[k].info;
+          if (info->uring_ready) {
+            any_now = true;
+            continue;
+          }
+          if (info->uring_inflight) {
+            continue;
+          }
+          struct io_uring_sqe * sqe = ring.get_sqe();
+          if (!sqe) {
+            armed_all = false;
+            break;
+          }
+          sqe->opcode = IORING_OP_URING_CMD;
+          sqe->fd = ctx->rose_fd;
+          sqe->cmd_op = ROSE_URING_TAKE;
+          sqe->addr = (uint64_t)(uintptr_t)&info->uring_result;
+          sqe->user_data = (uint64_t)(uintptr_t)info;
+          struct rose_p2_take tk;
+          memset(&tk, 0, sizeof(tk));
+          tk.topic_id = (uint32_t)info->topic.topic_id;
+          tk.sub_id = (uint32_t)info->sub_id;
+          rose_take_attach_return(info, tk);
+          memcpy(sqe->cmd, &tk, sizeof(tk));
+          info->uring_inflight = true;
+        }
+        auto arm_poll = [&](int efd) -> bool {
+            std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+            if (ctx->poll_inflight.count(efd)) {
+              return true;   // still armed from an earlier wait
+            }
+            struct io_uring_sqe * sqe = ring.get_sqe();
+            if (!sqe) {
+              return false;
+            }
+            const uint64_t ud = kPollTag |
+              ((uint64_t)(++ctx->poll_gen & 0x7fffffffu) << 32) | (uint32_t)efd;
+            sqe->opcode = IORING_OP_POLL_ADD;
+            sqe->fd = efd;
+            sqe->poll32_events = POLLIN;
+            sqe->user_data = ud;
+            ctx->poll_inflight[efd] = ud;
+            return true;
+          };
+        for (size_t i = 0; i < n_gc && armed_all; ++i) {
+          armed_all = arm_poll(gc_efds[i]);
+        }
+        if (n_ready && armed_all) {
+          armed_all = arm_poll(ready_efd);
+        }
+        if (!armed_all) {
+          RMW_SET_ERROR_MSG("rose uring wait: submission ring full");
+          return RMW_RET_ERROR;
+        }
+        // Fires reaped by someone else (a subscription's destroy) are owed to
+        // this wait.
+        {
+          std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+          for (size_t i = 0; i < n_gc; ++i) {
+            if (ctx->gc_fired.erase(gc_efds[i])) {
+              gc_fired[i] = 1;
+              any_now = true;
+            }
+          }
+          if (n_ready && ctx->gc_fired.erase(ready_efd)) {
+            ready_fired = true;
+            any_now = true;
+          }
+        }
+        struct timespec zero{0, 0};
+        const int r = ring.enter(1, any_now ? &zero : tsp);
+        if (r < 0 && errno != ETIME) {
+          RMW_SET_ERROR_MSG("rose uring wait: io_uring_enter failed");
+          return RMW_RET_ERROR;
+        }
+        timed_out = !any_now && r < 0 && errno == ETIME;
+        rose_uring_reap(ctx);
+        for (size_t k = 0; k < rose_slots.size(); ++k) {
+          sub_ready[k] = rose_slots[k].info->uring_ready ? 1 : 0;
+        }
+        {
+          std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+          for (size_t i = 0; i < n_gc; ++i) {
+            if (ctx->gc_fired.erase(gc_efds[i])) {
+              gc_fired[i] = 1;
+            }
+          }
+          if (n_ready && ctx->gc_fired.erase(ready_efd)) {
+            ready_fired = true;
+          }
+        }
+        if (!timed_out) {
+          rose_trace::rec(rose_trace::WAIT_RET, 0, 0);   // woken: the thread is running again
+        }
+      } else {
+        // ── ppoll over the subscription eventfds, the guard-condition eventfds
+        // and the delegate-ready eventfd ──
+        std::vector<struct pollfd> pfds(rose_slots.size() + n_gc + n_ready);
+        for (size_t k = 0; k < rose_slots.size(); ++k) {
+          pfds[k].fd = rose_slots[k].info->eventfd;
+          pfds[k].events = POLLIN;
+          pfds[k].revents = 0;
+        }
+        for (size_t i = 0; i < n_gc; ++i) {
+          pfds[rose_slots.size() + i].fd = gc_efds[i];
+          pfds[rose_slots.size() + i].events = POLLIN;
+          pfds[rose_slots.size() + i].revents = 0;
+        }
+        if (n_ready) {
+          pfds.back().fd = ready_efd;
+          pfds.back().events = POLLIN;
+          pfds.back().revents = 0;
+        }
+        int pr;
+        do {
+          pr = ::ppoll(pfds.data(), (nfds_t)pfds.size(), tsp, nullptr);
+        } while (pr < 0 && errno == EINTR);
+        if (pr < 0) {
+          RMW_SET_ERROR_MSG("rose direct wait: ppoll failed");
+          return RMW_RET_ERROR;
+        }
+        if (pr > 0) {
+          rose_trace::rec(rose_trace::WAIT_RET, 0, 0);   // woken: the thread is running again
+        }
+        timed_out = (pr == 0);
+        for (size_t k = 0; k < rose_slots.size(); ++k) {
+          sub_ready[k] = (pfds[k].revents & POLLIN) ? 1 : 0;
+        }
+        for (size_t i = 0; i < n_gc; ++i) {
+          gc_fired[i] = (pfds[rose_slots.size() + i].revents & POLLIN) ? 1 : 0;
+        }
+        ready_fired = n_ready && (pfds.back().revents & POLLIN);
       }
 
       bool any_ready = false;
 
       // Subscriptions: readiness only, never drained here -- rmw_take clears the
-      // eventfd, exactly as on the bridge path.
+      // eventfd (or consumes the stashed asynchronous take).
       if (subscriptions && orig_sub_count) {
         for (size_t i = 0; i < orig_sub_count; ++i) {
           subscriptions->subscribers[i] = nullptr;
         }
         for (size_t k = 0; k < rose_slots.size(); ++k) {
-          if (pfds[k].revents & POLLIN) {
+          if (sub_ready[k]) {
             subscriptions->subscribers[rose_slots[k].orig_idx] =
               static_cast<void *>(rose_slots[k].info);
             any_ready = true;
@@ -292,7 +473,7 @@ rmw_wait(
       // wakeups as "re-check your work", so a spurious one is safe -- whereas
       // dropping a real one would hang.
       for (size_t i = 0; i < n_gc; ++i) {
-        if (pfds[rose_slots.size() + i].revents & POLLIN) {
+        if (gc_fired[i]) {
           uint64_t v;
           ssize_t rn;
           do {
@@ -307,7 +488,7 @@ rmw_wait(
       // Harvest delegate readiness without blocking. The arrays are already in
       // delegate shape for subscriptions (ROSE subs were compacted out above),
       // and the caller's guard-condition array must NOT be handed over -- it was
-      // just resolved by the ppoll, and letting fastrtps null entries in it would
+      // just resolved by the wait, and letting fastrtps null entries in it would
       // discard that result.
       // Harvest only when the delegate said something arrived (the ready eventfd
       // fired; drain it, one read clears the counter) or on an idle round (the
@@ -315,9 +496,9 @@ rmw_wait(
       // delegate, so the fastrtps wait call stays off the data path.
       bool harvest = false;
       if (have_delegate_entities) {
-        if (pr == 0) {
+        if (timed_out) {
           harvest = true;
-        } else if (n_ready && (pfds.back().revents & POLLIN)) {
+        } else if (ready_fired) {
           uint64_t v;
           ssize_t rn;
           do {

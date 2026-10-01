@@ -80,9 +80,23 @@ struct RoseSubscriptionInfo {
   bool pending_valid = false;
   uint32_t pending_node = 0;
   uint32_t pending_slot = 0;
+
+  /* ROSE_WAIT_URING: the asynchronous take. uring_inflight while a
+   * ROSE_URING_TAKE for this subscription is parked in the kernel; when it
+   * completes, uring_result holds what TAKE_P2 would have returned and
+   * uring_ready says rmw_take may consume it without a syscall. The result
+   * buffer is written from the publisher's context through a pinned page, so
+   * it must not cross a page: 64-byte aligned, 48 bytes long. */
+  bool uring_inflight = false;
+  bool uring_ready = false;
+  alignas(64) struct rose_p2_take uring_result {};
 };
 
 /* Hand back whatever return is still pending (rmw_take.cpp). */
 void rose_flush_pending_return(RoseSubscriptionInfo * info);
+/* Move the parked return into a take request's RETURN fields (rmw_take.cpp). */
+void rose_take_attach_return(RoseSubscriptionInfo * info, struct rose_p2_take & tm);
+/* Before the subscription goes: cancel its parked take, return a stashed one. */
+void rose_uring_forget(RoseSubscriptionInfo * info);
 
 #endif  // RMW_ROSE_CPP__ROSE_TYPES_HPP_

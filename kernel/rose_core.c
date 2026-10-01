@@ -46,6 +46,13 @@
 #include <linux/pfn_t.h>
 #include <linux/huge_mm.h>
 #include <linux/iommu.h>        /* device_iommu_mapped(): does the importer scatter? */
+#include <linux/io_uring/cmd.h>  /* uring_cmd: the asynchronous take */
+#include <linux/highmem.h>
+
+/* The command's 32 inline bytes, typed. (Later kernels name this
+ * io_uring_cmd_to_pdu; 6.8 only has the field.) */
+#define rose_cmd_pdu(cmd, type) \
+	({ BUILD_BUG_ON(sizeof(type) > sizeof((cmd)->pdu)); (type *)(cmd)->pdu; })
 
 #include "rose_ioctl.h"
 
@@ -297,6 +304,17 @@ struct rose_sub {
 	struct eventfd_ctx *efd;
 	int    efd_fd;          /* the eventfd's descriptor in the owner, for TAKE_DRAIN */
 	struct file *owner;
+	struct io_uring_cmd *ucmd;   /* an asynchronous take waiting for a message */
+};
+
+/* What an outstanding ROSE_URING_TAKE remembers, in the command's pdu: where to
+ * write the result (a pinned user page, so it can be filled from the publisher's
+ * context) and which subscription it belongs to. */
+struct rose_uring_take {
+	struct page *page;
+	u32 off;        /* of the struct rose_p2_take within the page */
+	u32 topic_id;
+	u32 sub_id;
 };
 
 struct rose_topic {
@@ -619,6 +637,9 @@ static u32 rose_import_find(struct rose_node *n, u64 band_off)
 static void rose_slot_notify_free(struct rose_slot *s);
 static void rose_huge_populate_work(struct work_struct *w);
 static int rose_do_return(struct file *f, u32 src_node_id, u32 slot_id);
+static struct io_uring_cmd *rose_uring_detach(struct rose_topic *t, struct rose_sub *sub);
+static int rose_uring_deliver(struct rose_topic *t, struct io_uring_cmd **done, int max);
+static void rose_uring_cancel_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags);
 static int rose_publish_frees(struct file *f, struct rose_p2_publish *p);
 
 static void rose_free_node_arena(struct rose_node *n)
@@ -1537,6 +1558,7 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 {
 	struct rose_topic_info info;
 	struct rose_topic *t;
+	struct io_uring_cmd *ucmd = NULL;
 	int ret = 0;
 
 	if (copy_from_user(&info, uinfo, sizeof(info)))
@@ -1555,6 +1577,7 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 		/* Same rule as TAKE: a subscription belongs to the fd that made it. */
 		ret = -EPERM;
 	} else {
+		ucmd = rose_uring_detach(t, &t->subs[info.sub_id]);
 		if (t->subs[info.sub_id].efd)
 			eventfd_ctx_put(t->subs[info.sub_id].efd);
 		t->subs[info.sub_id].valid = false;
@@ -1562,6 +1585,10 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 		t->sub_count--;
 	}
 	mutex_unlock(&t->lock);
+	/* Outside the topic lock: completing takes the ring's lock, which the
+	 * issue path holds while it takes ours. */
+	if (ucmd)
+		rose_uring_cancel_cmd(ucmd, IO_URING_F_UNLOCKED);
 	return ret;
 }
 
@@ -2134,6 +2161,8 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	n = rose_get_owned_node(f, p.node_id);
 	if (!n)
 		return -ENODEV;
+	struct io_uring_cmd *udone[ROSE_MAX_SUBS];
+	int udone_n = 0;
 
 	if (p.slot_id >= n->slot_cap)
 		return -EINVAL;
@@ -2314,13 +2343,19 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	if (retain_n)
 		rose_retain_trim(t);
 
-	/* wake every subscriber */
+	/* Readers waiting in the kernel (ROSE_URING_TAKE) get the message now;
+	 * the rest are woken through their eventfds. */
+	udone_n = rose_uring_deliver(t, udone, ROSE_MAX_SUBS);
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
-		if (t->subs[i].valid && t->subs[i].efd)
+		if (t->subs[i].valid && t->subs[i].efd && !t->subs[i].ucmd)
 			rose_eventfd_signal(t->subs[i].efd);
 	}
- 
+
 	mutex_unlock(&t->lock);
+
+	/* Completions take the ring's lock, so they wait for ours to be dropped. */
+	for (i = 0; i < udone_n; i++)
+		io_uring_cmd_done(udone[i], 0, 0, IO_URING_F_UNLOCKED);
 
 	/* Both locks are down, so it is safe to take mmap_lock. Revoking write
 	 * access here is what turns retention from a hope into a checkable
@@ -2521,13 +2556,247 @@ static void rose_sub_drain(struct rose_sub *sub)
 	fdput(fd);
 }
 
+/* The read itself, with the entry at sub->tail known to be live: hand it to the
+ * reader, pin the slot and everything it references. Caller holds t->lock. */
+static void rose_take_locked(struct rose_topic *t, struct rose_sub *sub,
+			     struct rose_p2_take *tk)
+{
+	struct rose_pubentry *e = &t->entries[sub->tail % t->entry_cap];
+	struct rose_node *sn;
+
+	sub->tail++;
+
+	tk->src_node_id = e->node_id;
+	tk->slot_id     = e->slot_id;
+	tk->vaddr       = e->vaddr;
+	tk->msg_size    = e->msg_size;
+	tk->seq         = e->seq;
+	tk->taken       = 1;
+
+	sn = &g_nodes[e->node_id];
+	if (sn->valid && e->slot_id < sn->slot_cap) {
+		struct rose_slot *ms;
+		u32 j;
+
+		mutex_lock(&sn->lock);
+		ms = &sn->slots[e->slot_id];
+		atomic_inc(&ms->ref_count);
+		if (ms->unrecv_subs > 0)
+			ms->unrecv_subs--;
+		for (j = 0; j < ms->ref_cnt; j++) {
+			struct rose_slot *rs = &sn->slots[ms->ref_slots[j]];
+
+			atomic_inc(&rs->ref_count);
+			if (rs->unrecv_subs > 0)
+				rs->unrecv_subs--;
+		}
+		mutex_unlock(&sn->lock);
+	}
+
+	/* Re-arm so a late joiner replaying retained history does not collect one
+	 * message per publish - it has no incoming traffic to ride on, and rmw
+	 * drains the eventfd completely on take.
+	 *
+	 * Gated on retain_count: an ordinary backlog does not need this, and paying
+	 * it there costs an extra wakeup and a full executor wait-set pass per take,
+	 * a measurable share of owned-take latency. */
+	if (t->retain_count && sub->tail < t->head && sub->efd)
+		rose_eventfd_signal(sub->efd);
+}
+
+/* Skip entries that no longer carry the bytes they were published with (see
+ * rose_take) and say whether one is left to read. Caller holds t->lock. */
+static bool rose_take_available(struct rose_topic *t, struct rose_sub *sub)
+{
+	struct rose_pubentry *e;
+
+	if (t->head - sub->tail > t->entry_cap)
+		sub->tail = t->head - t->entry_cap;
+	while (sub->tail < t->head) {
+		e = &t->entries[sub->tail % t->entry_cap];
+		if (e->valid && !(e->retained && rose_entry_stale(e, t->id)))
+			return true;
+		sub->tail++;
+	}
+	return false;
+}
+
+/* ── io_uring: the asynchronous take ──
+ *
+ * ROSE_URING_TAKE is TAKE_P2 that waits in the kernel: if nothing is there the
+ * command is parked on the subscription and the publish that delivers the next
+ * message performs the take, writes the result into the caller's buffer (a page
+ * pinned at issue, so this works from the publisher's context) and completes
+ * the CQE. The reader's wait is then one io_uring_enter, and the wake is the
+ * CQE's task work, not an eventfd signal and a poll return.
+ *
+ * Lock order: the issue path holds the ring's uring_lock and takes t->lock;
+ * so nothing that holds t->lock may complete a command (which takes
+ * uring_lock) - commands are detached under t->lock and completed after. */
+static void rose_uring_finish(struct io_uring_cmd *cmd, const struct rose_p2_take *tk,
+			      int res, unsigned int issue_flags)
+{
+	struct rose_uring_take *u = rose_cmd_pdu(cmd, struct rose_uring_take);
+	void *k;
+
+	if (tk) {
+		k = kmap_local_page(u->page);
+		memcpy(k + u->off, tk, sizeof(*tk));
+		kunmap_local(k);
+	}
+	unpin_user_pages_dirty_lock(&u->page, 1, true);
+	io_uring_cmd_done(cmd, res, 0, issue_flags);
+}
+
+/* Take the parked command off its subscription. Caller holds t->lock. */
+static struct io_uring_cmd *rose_uring_detach(struct rose_topic *t, struct rose_sub *sub)
+{
+	struct io_uring_cmd *cmd = sub->ucmd;
+
+	sub->ucmd = NULL;
+	return cmd;
+}
+
+static void rose_uring_cancel_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
+{
+	rose_uring_finish(cmd, NULL, -ECANCELED, issue_flags);
+}
+
+/* A message was just published on t (t->lock held, no node lock): perform the
+ * takes parked on its subscriptions. Returns the commands to complete once the
+ * caller has dropped t->lock. */
+static int rose_uring_deliver(struct rose_topic *t, struct io_uring_cmd **done, int max)
+{
+	int i, n = 0;
+
+	for (i = 0; i < ROSE_MAX_SUBS && n < max; i++) {
+		struct rose_sub *sub = &t->subs[i];
+		struct rose_uring_take *u;
+		struct rose_p2_take tk;
+		void *k;
+
+		if (!sub->valid || !sub->ucmd)
+			continue;
+		if (!rose_take_available(t, sub))
+			continue;
+		u = rose_cmd_pdu(sub->ucmd, struct rose_uring_take);
+		memset(&tk, 0, sizeof(tk));
+		tk.topic_id = u->topic_id;
+		tk.sub_id = u->sub_id;
+		rose_take_locked(t, sub, &tk);
+		k = kmap_local_page(u->page);
+		memcpy(k + u->off, &tk, sizeof(tk));
+		kunmap_local(k);
+		done[n++] = rose_uring_detach(t, sub);
+	}
+	return n;
+}
+
+static int rose_uring_take(struct io_uring_cmd *cmd, unsigned int issue_flags)
+{
+	struct file *f = cmd->file;
+	struct rose_uring_take *u = rose_cmd_pdu(cmd, struct rose_uring_take);
+	struct rose_p2_take tk;
+	struct rose_topic *t;
+	struct rose_sub *sub;
+	struct page *page;
+	u64 uaddr;
+	int ret;
+
+	if (!(issue_flags & IO_URING_F_SQE128))
+		return -EINVAL;
+	memcpy(&tk, io_uring_sqe_cmd(cmd->sqe), sizeof(tk));
+	uaddr = READ_ONCE(cmd->sqe->addr);
+	if (!uaddr || (uaddr & ~PAGE_MASK) + sizeof(tk) > PAGE_SIZE)
+		return -EINVAL;
+	if (tk.flags & ~(u32)(ROSE_P2_TAKE_RETURN | ROSE_P2_TAKE_DRAIN))
+		return -EINVAL;
+	tk.ret_err = 0;
+	if (tk.flags & ROSE_P2_TAKE_RETURN)
+		tk.ret_err = rose_do_return(f, tk.ret_node_id, tk.ret_slot_id);
+	if (tk.topic_id >= MAX_TOPICS)
+		return -EINVAL;
+	t = &g_topics[tk.topic_id];
+	if (!t->valid)
+		return -EINVAL;
+
+	/* Pinned before the lock (it may sleep), released if not needed. */
+	ret = pin_user_pages_fast(uaddr & PAGE_MASK, 1, FOLL_WRITE | FOLL_LONGTERM, &page);
+	if (ret != 1)
+		return ret < 0 ? ret : -EFAULT;
+
+	mutex_lock(&t->lock);
+	if (tk.sub_id >= ROSE_MAX_SUBS ||
+	    !t->subs[tk.sub_id].valid || t->subs[tk.sub_id].owner != f) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	sub = &t->subs[tk.sub_id];
+	if (sub->ucmd) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	if (tk.flags & ROSE_P2_TAKE_DRAIN)
+		rose_sub_drain(sub);
+	if (rose_take_available(t, sub)) {
+		rose_take_locked(t, sub, &tk);
+		mutex_unlock(&t->lock);
+		unpin_user_pages(&page, 1);
+		return copy_to_user((void __user *)(uintptr_t)uaddr, &tk, sizeof(tk)) ? -EFAULT : 0;
+	}
+	/* Nothing yet: park. */
+	u->page = page;
+	u->off = (u32)(uaddr & ~PAGE_MASK);
+	u->topic_id = tk.topic_id;
+	u->sub_id = tk.sub_id;
+	sub->ucmd = cmd;
+	io_uring_cmd_mark_cancelable(cmd, issue_flags);
+	mutex_unlock(&t->lock);
+	return -EIOCBQUEUED;
+
+out_unlock:
+	mutex_unlock(&t->lock);
+	unpin_user_pages(&page, 1);
+	return ret;
+}
+
+/* Ring or task exit: io_uring asks for the cancellation of what we parked. */
+static void rose_uring_cancel(struct io_uring_cmd *cmd, unsigned int issue_flags)
+{
+	struct rose_uring_take *u = rose_cmd_pdu(cmd, struct rose_uring_take);
+	struct rose_topic *t;
+	struct io_uring_cmd *mine = NULL;
+
+	if (u->topic_id < MAX_TOPICS) {
+		t = &g_topics[u->topic_id];
+		mutex_lock(&t->lock);
+		if (u->sub_id < ROSE_MAX_SUBS && t->subs[u->sub_id].ucmd == cmd)
+			mine = rose_uring_detach(t, &t->subs[u->sub_id]);
+		mutex_unlock(&t->lock);
+	}
+	if (mine)
+		rose_uring_cancel_cmd(mine, issue_flags);
+}
+
+static int rose_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
+{
+	if (issue_flags & IO_URING_F_CANCEL) {
+		rose_uring_cancel(cmd, issue_flags);
+		return 0;
+	}
+	switch (cmd->cmd_op) {
+	case ROSE_URING_TAKE:
+		return rose_uring_take(cmd, issue_flags);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 {
 	struct rose_p2_take tk;
 	struct rose_topic *t;
 	struct rose_sub *sub = NULL;
-	struct rose_pubentry *e;
-	struct rose_node *sn;
 
 	if (copy_from_user(&tk, uarg, sizeof(tk)))
 		return -EFAULT;
@@ -2568,23 +2837,15 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
  
 	/* If the ring has lapped past tail, jump to the oldest still-live
 	 * entry. The skipped entries' pins were already settled by publish at
-	 * overwrite time, so this is a pure cursor move. */
-	if (t->head - sub->tail > t->entry_cap)
-		sub->tail = t->head - t->entry_cap;
-
-	/* Skip entries that no longer carry the bytes they were published with.
-	 * Only the retained path can produce them: a snapshot evicted to stay
-	 * within retain_mb (valid cleared) or one the publisher rewrote in place
-	 * (retain_broken). Delivering those would be worse than delivering fewer
-	 * messages — it would be delivering wrong ones under a QoS guarantee.
-	 * A volatile topic never enters the loop body more than once. */
-	while (sub->tail < t->head) {
-		e = &t->entries[sub->tail % t->entry_cap];
-		if (e->valid && !(e->retained && rose_entry_stale(e, t->id)))
-			break;
-		sub->tail++;
-	}
-	if (sub->tail >= t->head) {
+	 * overwrite time, so this is a pure cursor move.
+	 *
+	 * Then skip entries that no longer carry the bytes they were published
+	 * with. Only the retained path can produce them: a snapshot evicted to
+	 * stay within retain_mb (valid cleared) or one the publisher rewrote in
+	 * place (retain_broken). Delivering those would be worse than delivering
+	 * fewer messages — it would be delivering wrong ones under a QoS
+	 * guarantee. A volatile topic never enters the loop body more than once. */
+	if (!rose_take_available(t, sub)) {
 		mutex_unlock(&t->lock);
 		tk.taken = 0;
 		if (copy_to_user(uarg, &tk, sizeof(tk)))
@@ -2592,48 +2853,10 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 		return 0;
 	}
 
-	e = &t->entries[sub->tail % t->entry_cap];
-	sub->tail++;
-
-	tk.src_node_id = e->node_id;
-	tk.slot_id     = e->slot_id;
-	tk.vaddr       = e->vaddr;
-	tk.msg_size    = e->msg_size;
-	tk.seq         = e->seq;
-	tk.taken       = 1;
- 
-	sn = &g_nodes[e->node_id];
-	if (sn->valid && e->slot_id < sn->slot_cap) {
-		struct rose_slot *ms;
-		u32 j;
- 
-		mutex_lock(&sn->lock);
-		ms = &sn->slots[e->slot_id];
-		atomic_inc(&ms->ref_count);
-		if (ms->unrecv_subs > 0)
-			ms->unrecv_subs--;
-		for (j = 0; j < ms->ref_cnt; j++) {
-			struct rose_slot *rs = &sn->slots[ms->ref_slots[j]];
- 
-			atomic_inc(&rs->ref_count);
-			if (rs->unrecv_subs > 0)
-				rs->unrecv_subs--;
-		}
-		mutex_unlock(&sn->lock);
-	}
- 
-	/* Re-arm so a late joiner replaying retained history does not collect one
-	 * message per publish - it has no incoming traffic to ride on, and rmw
-	 * drains the eventfd completely on take.
-	 *
-	 * Gated on retain_count: an ordinary backlog does not need this, and paying
-	 * it there costs an extra wakeup and a full executor wait-set pass per take,
-	 * a measurable share of owned-take latency. */
-	if (t->retain_count && sub->tail < t->head && sub->efd)
-		rose_eventfd_signal(sub->efd);
+	rose_take_locked(t, sub, &tk);
 
 	mutex_unlock(&t->lock);
- 
+
 	if (copy_to_user(uarg, &tk, sizeof(tk)))
 		return -EFAULT;
 	return 0;
@@ -4370,6 +4593,7 @@ static const struct file_operations rose_fops = {
 	.open           = rose_open,
 	.release        = rose_release,
 	.unlocked_ioctl = rose_ioctl,
+	.uring_cmd      = rose_uring_cmd,
 	.mmap           = rose_mmap,
 };
 

@@ -113,6 +113,7 @@ ros2 run <your_package> <your_node>
 | `ROSE_TAKE_FOLD` | 1 | the previous slot's return and the eventfd drain ride on the TAKE ioctl; 0 keeps the read + TAKE + RETURN shape |
 | `ROSE_ALLOC_BATCH` | 4 | slots of one size fetched per ALLOC_SLOTS_P2 and cached in the heap hook; 0 or 1 = one ALLOC per slot |
 | `ROSE_FREE_DEFER` | 1 | the heap hook parks freed payloads and the next publish frees them in the kernel; 0 = one FREE_SLOT per free |
+| `ROSE_WAIT_URING` | 0 | 1: the direct wait is one `io_uring_enter` that parks an asynchronous take per subscription in the kernel (`ROSE_URING_TAKE`); the publish that delivers the message completes it, so a reader spends one syscall per message and no ioctl |
 
 Module parameters that matter in practice (`/sys/module/rose_core/parameters/`):
 
