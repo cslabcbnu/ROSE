@@ -20,6 +20,17 @@ through `ros2 bag play`. One thing the first run taught: the recorder's own
 `pwrite` on the same inode waits behind the in-flight payload write (ext4
 serialises them), which put the whole device time back into the callback.
 With all three writes submitted, the callback spends 0.6 ms per 1080p frame.
+On the NVMe cells, one executor thread records 99 % of 1080p x 4 and 4K x 1
+(746 MB/s, the disk's line) with 0.03-0.04 core, where rosbag2 records
+91-92 % with 1.3-1.4 cores; the control pair's latency is unchanged.
+
+A node's arena now waits for writes in flight from its slots before it is
+freed. The first sweep ended in an oops: the publisher exited while the
+recorder's asynchronous write of one of its slots was still reading the
+pages, the arena went away under the device, and the completion dereferenced
+the freed slot table. Each node counts its in-flight writes (WRITE_SLOT and
+URING_WRITE), `rose_free_node_arena` waits for zero (30 s bound), and the
+completion checks the slot table before touching it.
 
 ### WRITE_SLOT: a recorder that does not copy (ABI 4)
 `ROSE_WRITE_SLOT` writes a byte range of a slot the caller has taken (or
