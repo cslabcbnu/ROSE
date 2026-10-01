@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### URING_WRITE: the asynchronous form of WRITE_SLOT (ABI 5; compiled, not yet loaded)
+`ROSE_URING_WRITE` is WRITE_SLOT as an io_uring command (SQE128, the
+`rose_p2_write` in the command area). The bio vector is built as for
+WRITE_SLOT, but the kiocb carries a completion instead of being synchronous,
+the slot is pinned with a reader reference for the I/O's duration, and the
+command completes from a work item once the device is done with the pages.
+The caller may therefore return its loan the moment the command is in flight
+and one callback thread can keep any number of cameras on the disk; with
+WRITE_SLOT the loan has to be held until the bytes are on disk, so the
+parallelism had to come from executor threads or from cutting the frame into
+pieces written concurrently (`rose_record --chunks K --pool P`). The module
+with this command has not been loaded on any host: the running module cannot
+be unloaded (a reference leak, under investigation), so it waits for a
+reboot. `rose_record` submits it with `ROSE_RECORD_URING=1`.
+
 ### WRITE_SLOT: a recorder that does not copy (ABI 4)
 `ROSE_WRITE_SLOT` writes a byte range of a slot the caller has taken (or
 owns) to a file the caller opened, at a file offset, through a bio-vector
