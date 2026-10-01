@@ -21,8 +21,13 @@ is no liburing dependency. Counted with strace on x86 over 200 messages: the
 reader's TAKE ioctls go from 200 to 0 and ppoll from 205 to 0, replaced by
 255 `io_uring_enter` calls (one per message plus the idle rounds); the
 publisher's publish() grows by about 3 µs on x86, since it now performs the
-reader's take and posts the completion. Latency figures in the results notes
-(`exp6_sensor/results/ioctl_ab_{x86,pi}_1001u`).
+reader's take and posts the completion. Latency: publish-to-callback does not
+move on either host (x86 loaned 15–17 µs either way; Pi loaned 64 KiB–3 MiB
+80–260 µs p50 with ppoll and 81–261 µs with the ring, p99 equal or better),
+and publish() costs 4–15 µs more on the Pi. The wake through the CQE's task
+work is no faster than eventfd_signal plus ppoll; what io_uring buys is the
+syscall count, not the latency. Results in
+`exp6_sensor/results/ioctl_ab_{x86,pi}_1001u`.
 
 ### Fewer syscalls per message (ABI 2)
 Per message a publisher of a heap-hooked type made four ioctls (ALLOC the
