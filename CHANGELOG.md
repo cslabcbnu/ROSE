@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### WRITE_SLOT: a recorder that does not copy (ABI 4)
+`ROSE_WRITE_SLOT` writes a byte range of a slot the caller has taken (or
+owns) to a file the caller opened, at a file offset, through a bio-vector
+iterator over the slot's own pages and `vfs_iocb_iter_write` - the way the
+loop device writes. With `O_DIRECT` the block layer builds bios on those
+pages and the device reads them in place; the CPU touches only the vector.
+The arena is a pfn mapping, so a plain `O_DIRECT` `write()` from the slot's
+address is refused by `get_user_pages`; this is how a recorder gets the bytes
+to disk without touching them. Synchronous; the take keeps the slot pinned.
+The recorder itself (`rose_record`, in the bench tree) writes a standard MCAP
+file: a 4 KB block per message holding a padding record, the Message record
+header and the CDR prefix of the Image, sized so the payload begins on a 4 KB
+boundary; the payload's aligned part by WRITE_SLOT; a tail block for the last
+partial block. `ros2 bag info`, `reindex` and `play` read it unchanged, and
+a frame-pattern checker verified the replayed bytes. Bytes copied per frame:
+0.13 % at 1080p (the two blocks).
+
+### Two rmw bugs found while measuring the recorder
+- **A reader stayed one message behind once a backlog formed.** At 100 Hz
+  every message was delivered one period late (10.1 ms) while publish, wake
+  and take were all within 100 µs of each other; the trace showed TAKE
+  returning the entry before the one just published. rmw's drain zeroed the
+  eventfd count, rclcpp takes one message per wake, and the kernel
+  re-signalled only on retained topics. The subscription eventfd is now
+  `EFD_SEMAPHORE` (one count per take, the counter is the backlog), the
+  bridge drains in a loop, the bridge wait path re-triggers its guard
+  condition when a count is left, and the kernel re-signals whenever more
+  is waiting. The 100 Hz A/B figures above were taken without a backlog.
+- **The MultiThreadedExecutor spun at a full core.** On a direct-wait round
+  that does not harvest the delegate, rmw_wait left the delegate's services,
+  clients and events as passed, which rcl reads as ready; every parameter
+  service was executed on every wake, and the MultiThreadedExecutor
+  re-triggers its interrupt guard condition after each executable, waking
+  the next wait at once (seven triggers per round). Those arrays are now
+  nulled when not harvested. The SingleThreadedExecutor only wasted the
+  work. `ROSE_WAIT_TRACE=1` prints one line per direct wait.
+
 ### io_uring: the take as a kernel-side wait (ABI 3)
 `/dev/rose` gains `uring_cmd`. `ROSE_URING_TAKE` is a TAKE_P2 that waits in
 the kernel: if a message is there it is taken at once; otherwise the command
