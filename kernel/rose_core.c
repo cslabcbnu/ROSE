@@ -50,6 +50,7 @@
 #include <linux/highmem.h>
 #include <linux/uio.h>           /* WRITE_SLOT: a bvec iterator over slot pages */
 #include <linux/bvec.h>
+#include <linux/ioprio.h>
 
 /* The command's 32 inline bytes, typed. (Later kernels name this
  * io_uring_cmd_to_pdu; 6.8 only has the field.) */
@@ -2779,6 +2780,182 @@ static void rose_uring_cancel(struct io_uring_cmd *cmd, unsigned int issue_flags
 		rose_uring_cancel_cmd(mine, issue_flags);
 }
 
+/* ── io_uring: the asynchronous write ──
+ *
+ * WRITE_SLOT with the wait taken out: the bio vector is built as there, the
+ * kiocb carries a completion instead of being synchronous, and the command is
+ * completed from the kiocb's completion. The slot is pinned as a reader for the
+ * duration (ref_count, as a take pins it), so the caller may return its loan
+ * the moment the command is in flight; the pin is dropped when the device is
+ * done with the pages. The private state hangs off the command's pdu. */
+struct rose_uring_write {
+	struct kiocb kiocb;
+	struct work_struct work;
+	struct io_uring_cmd *cmd;
+	struct bio_vec *bv;
+	struct rose_node *n;
+	u32 sid;
+	long ret;
+};
+
+/* The completion may run from the bio's end_io (interrupt context); the pin's
+ * mutex and the command's completion need a thread, so finish in a work item. */
+static void rose_uring_write_finish(struct work_struct *work)
+{
+	struct rose_uring_write *uw = container_of(work, struct rose_uring_write, work);
+	struct rose_node *n = uw->n;
+
+	fput(uw->kiocb.ki_filp);
+	kvfree(uw->bv);
+	mutex_lock(&n->lock);
+	if (uw->sid < n->slot_cap && atomic_read(&n->slots[uw->sid].ref_count) > 0)
+		atomic_dec(&n->slots[uw->sid].ref_count);
+	rose_try_reclaim(n, uw->sid);
+	mutex_unlock(&n->lock);
+	io_uring_cmd_done(uw->cmd, uw->ret, 0, IO_URING_F_UNLOCKED);
+	kfree(uw);
+}
+
+static void rose_uring_write_done(struct kiocb *kiocb, long ret)
+{
+	struct rose_uring_write *uw = container_of(kiocb, struct rose_uring_write, kiocb);
+
+	uw->ret = ret;
+	INIT_WORK(&uw->work, rose_uring_write_finish);
+	queue_work(system_unbound_wq, &uw->work);
+}
+
+static int rose_uring_write(struct io_uring_cmd *cmd, unsigned int issue_flags)
+{
+	struct file *f = cmd->file;
+	struct rose_p2_write w;
+	struct rose_node *n;
+	struct rose_slot *s;
+	struct rose_uring_write *uw;
+	struct iov_iter it;
+	struct fd fd;
+	u64 arena_off, off_in_payload;
+	unsigned long first, nr, i;
+	u32 node_id, sid, j;
+	ssize_t ret;
+	bool allowed = false;
+
+	if (!(issue_flags & IO_URING_F_SQE128))
+		return -EINVAL;
+	memcpy(&w, io_uring_sqe_cmd(cmd->sqe), sizeof(w));
+	if (w.flags || !w.len || w.len > (1ULL << 32) ||
+	    w.vaddr < ROSE_SYSTEM_BASE || w.vaddr + w.len > ROSE_SYSTEM_END ||
+	    w.vaddr + w.len < w.vaddr)
+		return -EINVAL;
+	node_id = ROSE_NODE_ID_OF_VADDR(w.vaddr);
+	if (node_id >= MAX_NODES)
+		return -EINVAL;
+	n = &g_nodes[node_id];
+	if (!n->valid || !n->pages)
+		return -ENODEV;
+
+	uw = kzalloc(sizeof(*uw), GFP_KERNEL);
+	if (!uw)
+		return -ENOMEM;
+
+	mutex_lock(&n->lock);
+	if (!rose_virt_to_arena_off(n, w.vaddr - ROSE_NODE_BASE_VADDR(node_id), &arena_off)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	sid = rose_lut_lookup(n, arena_off);
+	if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	s = &n->slots[sid];
+	off_in_payload = arena_off - s->payload_off;
+	if (s->is_import || off_in_payload + w.len > s->size) {
+		ret = s->is_import ? -EOPNOTSUPP : -EINVAL;
+		goto out_unlock;
+	}
+	if (s->owner == f) {
+		allowed = true;
+	} else if (atomic_read(&s->ref_count) > 0 && s->topic_id >= 0 &&
+		   s->topic_id < MAX_TOPICS) {
+		struct rose_topic *t = &g_topics[s->topic_id];
+
+		for (j = 0; j < ROSE_MAX_SUBS; j++)
+			if (t->subs[j].valid && t->subs[j].owner == f) {
+				allowed = true;
+				break;
+			}
+	}
+	if (!allowed) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	first = (arena_off - n->payload_off) >> PAGE_SHIFT;
+	nr = ((arena_off & ~PAGE_MASK) + w.len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	uw->bv = kvmalloc_array(nr, sizeof(*uw->bv), GFP_KERNEL);
+	if (!uw->bv) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+	{
+		u64 left = w.len;
+		unsigned int po = arena_off & ~PAGE_MASK;
+
+		for (i = 0; i < nr; i++) {
+			struct page *pg = READ_ONCE(n->pages[first + i]);
+			unsigned int bytes = min_t(u64, left, PAGE_SIZE - po);
+
+			if (!pg)
+				pg = ZERO_PAGE(0);
+			bvec_set_page(&uw->bv[i], pg, bytes, po);
+			left -= bytes;
+			po = 0;
+		}
+	}
+	/* The pin for the I/O's duration. */
+	atomic_inc(&s->ref_count);
+	uw->n = n;
+	uw->sid = sid;
+	mutex_unlock(&n->lock);
+
+	fd = fdget(w.fd);
+	if (!fd.file || !(fd.file->f_mode & FMODE_WRITE)) {
+		if (fd.file)
+			fdput(fd);
+		ret = -EBADF;
+		goto out_unpin;
+	}
+	/* The kiocb outlives this call: it holds its own file reference. */
+	uw->kiocb.ki_filp = get_file(fd.file);
+	fdput(fd);
+	uw->kiocb.ki_flags = iocb_flags(uw->kiocb.ki_filp);
+	uw->kiocb.ki_pos = w.file_off;
+	uw->kiocb.ki_ioprio = get_current_ioprio();
+	uw->kiocb.ki_complete = rose_uring_write_done;
+	uw->cmd = cmd;
+	iov_iter_bvec(&it, ITER_SOURCE, uw->bv, nr, w.len);
+	ret = vfs_iocb_iter_write(uw->kiocb.ki_filp, &uw->kiocb, &it);
+	if (ret == -EIOCBQUEUED)
+		return -EIOCBQUEUED;      /* rose_uring_write_done completes it */
+	/* Completed (or failed) synchronously: finish it the same way. */
+	rose_uring_write_done(&uw->kiocb, ret);
+	return -EIOCBQUEUED;
+
+out_unpin:
+	mutex_lock(&n->lock);
+	if (atomic_read(&s->ref_count) > 0)
+		atomic_dec(&s->ref_count);
+	rose_try_reclaim(n, sid);
+	mutex_unlock(&n->lock);
+	kvfree(uw->bv);
+	kfree(uw);
+	return ret;
+out_unlock:
+	mutex_unlock(&n->lock);
+	kfree(uw);
+	return ret;
+}
+
 static int rose_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
 {
 	if (issue_flags & IO_URING_F_CANCEL) {
@@ -2788,6 +2965,8 @@ static int rose_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
 	switch (cmd->cmd_op) {
 	case ROSE_URING_TAKE:
 		return rose_uring_take(cmd, issue_flags);
+	case ROSE_URING_WRITE:
+		return rose_uring_write(cmd, issue_flags);
 	default:
 		return -EOPNOTSUPP;
 	}
