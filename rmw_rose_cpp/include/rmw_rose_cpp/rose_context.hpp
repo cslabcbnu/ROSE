@@ -47,14 +47,13 @@ struct RoseContextImpl {
   RoseUring uring;
   bool uring_failed = false;
   std::mutex uring_mutex;
-  std::mutex poll_mutex;                              // the two below
-  std::unordered_map<int, uint64_t> poll_inflight;    // eventfd -> user_data of its armed poll
-  std::unordered_set<int> gc_fired;                   // eventfds whose poll completed, not yet reported
-  uint32_t poll_gen = 0;
 };
 
-/* rmw_wait.cpp */
+/* rmw_wait.cpp. The poll bookkeeping (which eventfds have a POLL_ADD armed,
+ * which fired) is process-global: a guard condition's rmw context is the
+ * delegate's, so it cannot lead back to a RoseContextImpl. */
 bool rose_uring_setup(RoseContextImpl * ctx);
 void rose_uring_reap(RoseContextImpl * ctx);          // caller holds uring_mutex
+void rose_poll_forget(int efd);                       // a guard condition's eventfd is going away
 
 #endif  // RMW_ROSE_CPP__ROSE_CONTEXT_HPP_

@@ -45,6 +45,8 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "rmw/error_handling.h"
@@ -58,6 +60,21 @@
 /* user_data of a POLL_ADD: tag | generation | eventfd. Takes carry the
  * subscription pointer, which never has the top bit set. */
 static constexpr uint64_t kPollTag = 1ULL << 63;
+
+namespace
+{
+std::mutex g_poll_mutex;
+std::unordered_map<int, uint64_t> g_poll_inflight;    // eventfd -> user_data of its armed poll
+std::unordered_set<int> g_gc_fired;                   // eventfds whose poll completed, not yet reported
+uint32_t g_poll_gen = 0;
+}  // namespace
+
+void rose_poll_forget(int efd)
+{
+  std::lock_guard<std::mutex> pl(g_poll_mutex);
+  g_poll_inflight.erase(efd);
+  g_gc_fired.erase(efd);
+}
 
 bool rose_uring_setup(RoseContextImpl * ctx)
 {
@@ -77,12 +94,12 @@ void rose_uring_reap(RoseContextImpl * ctx)
   while (ctx->uring.next(&cqe)) {
     if (cqe.user_data & kPollTag) {
       const int efd = (int)(uint32_t)(cqe.user_data & 0xffffffffu);
-      std::lock_guard<std::mutex> pl(ctx->poll_mutex);
-      auto it = ctx->poll_inflight.find(efd);
-      if (it != ctx->poll_inflight.end() && it->second == cqe.user_data) {
-        ctx->poll_inflight.erase(it);
+      std::lock_guard<std::mutex> pl(g_poll_mutex);
+      auto it = g_poll_inflight.find(efd);
+      if (it != g_poll_inflight.end() && it->second == cqe.user_data) {
+        g_poll_inflight.erase(it);
         if (cqe.res >= 0) {
-          ctx->gc_fired.insert(efd);
+          g_gc_fired.insert(efd);
         }
       }
     } else {
@@ -338,8 +355,8 @@ rmw_wait(
           info->uring_inflight = true;
         }
         auto arm_poll = [&](int efd) -> bool {
-            std::lock_guard<std::mutex> pl(ctx->poll_mutex);
-            if (ctx->poll_inflight.count(efd)) {
+            std::lock_guard<std::mutex> pl(g_poll_mutex);
+            if (g_poll_inflight.count(efd)) {
               return true;   // still armed from an earlier wait
             }
             struct io_uring_sqe * sqe = ring.get_sqe();
@@ -347,12 +364,12 @@ rmw_wait(
               return false;
             }
             const uint64_t ud = kPollTag |
-              ((uint64_t)(++ctx->poll_gen & 0x7fffffffu) << 32) | (uint32_t)efd;
+              ((uint64_t)(++g_poll_gen & 0x7fffffffu) << 32) | (uint32_t)efd;
             sqe->opcode = IORING_OP_POLL_ADD;
             sqe->fd = efd;
             sqe->poll32_events = POLLIN;
             sqe->user_data = ud;
-            ctx->poll_inflight[efd] = ud;
+            g_poll_inflight[efd] = ud;
             return true;
           };
         for (size_t i = 0; i < n_gc && armed_all; ++i) {
@@ -368,14 +385,14 @@ rmw_wait(
         // Fires reaped by someone else (a subscription's destroy) are owed to
         // this wait.
         {
-          std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+          std::lock_guard<std::mutex> pl(g_poll_mutex);
           for (size_t i = 0; i < n_gc; ++i) {
-            if (ctx->gc_fired.erase(gc_efds[i])) {
+            if (g_gc_fired.erase(gc_efds[i])) {
               gc_fired[i] = 1;
               any_now = true;
             }
           }
-          if (n_ready && ctx->gc_fired.erase(ready_efd)) {
+          if (n_ready && g_gc_fired.erase(ready_efd)) {
             ready_fired = true;
             any_now = true;
           }
@@ -392,13 +409,13 @@ rmw_wait(
           sub_ready[k] = rose_slots[k].info->uring_ready ? 1 : 0;
         }
         {
-          std::lock_guard<std::mutex> pl(ctx->poll_mutex);
+          std::lock_guard<std::mutex> pl(g_poll_mutex);
           for (size_t i = 0; i < n_gc; ++i) {
-            if (ctx->gc_fired.erase(gc_efds[i])) {
+            if (g_gc_fired.erase(gc_efds[i])) {
               gc_fired[i] = 1;
             }
           }
-          if (n_ready && ctx->gc_fired.erase(ready_efd)) {
+          if (n_ready && g_gc_fired.erase(ready_efd)) {
             ready_fired = true;
           }
         }
