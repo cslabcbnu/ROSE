@@ -47,6 +47,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <string>
 #include <vector>
 
 #include "rmw/error_handling.h"
@@ -473,6 +474,17 @@ rmw_wait(
 
       bool any_ready = false;
 
+      // ROSE_WAIT_TRACE (diagnostic): one line per wait on the direct path.
+      static const bool wait_trace = ::getenv("ROSE_WAIT_TRACE") != nullptr;
+      if (wait_trace) {
+        std::string fired;
+        for (size_t k = 0; k < rose_slots.size(); ++k) {if (sub_ready[k]) {fired += " sub" + std::to_string(k);}}
+        for (size_t i = 0; i < n_gc; ++i) {if (gc_fired[i]) {fired += " gc" + std::to_string(gc_efds[i]);}}
+        if (ready_fired) {fired += " ready_efd";}
+        fprintf(stderr, "[rose_wait] timeout=%s%lld.%09lds n_gc=%zu timed_out=%d fired:%s\n",
+          tsp ? "" : "inf ", tsp ? (long long)ts.tv_sec : 0LL, tsp ? ts.tv_nsec : 0L, n_gc, (int)timed_out, fired.c_str());
+      }
+
       // Subscriptions: readiness only, never drained here -- rmw_take clears the
       // eventfd (or consumes the stashed asynchronous take).
       if (subscriptions && orig_sub_count) {
@@ -548,12 +560,25 @@ rmw_wait(
         for (size_t k = 0; k < deleg_orig.size(); ++k) {
           subscriptions->subscribers[deleg_orig[k]] = deleg_subs_view.subscribers[k];
         }
-      } else if (!deleg_ptrs.empty()) {
-        // Not harvested this round: report no delegate subscription as ready. The
-        // ROSE readiness write already nulled them, so this is only a statement of
-        // intent -- but leaving it implicit is how a stale pointer gets reported.
+      } else {
+        // Not harvested this round: report NO delegate entity as ready. The ROSE
+        // readiness write already nulled the subscriptions, but services, clients
+        // and events are the caller's arrays and rcl reads a non-null entry as
+        // "ready". Left as they were, every parameter service was executed on
+        // every wake; the MultiThreadedExecutor then re-triggers its interrupt
+        // guard condition after each executable, which woke the next wait at
+        // once - a loop at a full core, seven triggers per round.
         for (size_t k = 0; k < deleg_orig.size(); ++k) {
           subscriptions->subscribers[deleg_orig[k]] = nullptr;
+        }
+        if (services) {
+          for (size_t i = 0; i < services->service_count; ++i) {services->services[i] = nullptr;}
+        }
+        if (clients) {
+          for (size_t i = 0; i < clients->client_count; ++i) {clients->clients[i] = nullptr;}
+        }
+        if (events) {
+          for (size_t i = 0; i < events->event_count; ++i) {events->events[i] = nullptr;}
         }
       }
 
