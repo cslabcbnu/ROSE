@@ -200,6 +200,10 @@ struct rose_node {
 	struct page **pages;
 	u32    page_cap;        /* entries in pages[] */
 	atomic_t pages_live;    /* allocated so far; drives arena_kb_total */
+	/* Writes (WRITE_SLOT, URING_WRITE) reading this node's pages right now.
+	 * The arena free waits for zero: the device still reads the pages. */
+	atomic_t io_inflight;
+	wait_queue_head_t io_wq;
 	u64    shm_size;
 	u64    payload_off;
 	u64    payload_size;
@@ -651,6 +655,12 @@ static void rose_free_node_arena(struct rose_node *n)
 
 	if (!n)
 		return;
+	/* A writer may still be reading these pages (a recorder's in-flight
+	 * write of a slot this node published): wait for it to finish. */
+	if (atomic_read(&n->io_inflight) &&
+	    !wait_event_timeout(n->io_wq, atomic_read(&n->io_inflight) == 0, 30 * HZ))
+		pr_warn("ROSE: node %d freed with %d writes still in flight\n",
+			n->id, atomic_read(&n->io_inflight));
 	/* Wake every SLOT_WATCH waiter first: the memory they were waiting on is
 	 * about to be nobody's, which is what they asked to hear. */
 	if (n->slots)
@@ -1224,6 +1234,8 @@ static int rose_create_node(struct file *f, struct rose_node_info __user *uinfo)
 	n = &g_nodes[id];
 	memset(n, 0, sizeof(*n));
 	mutex_init(&n->lock);
+	atomic_set(&n->io_inflight, 0);
+	init_waitqueue_head(&n->io_wq);
 	n->valid = true;
 	n->id    = id;
 	n->pid   = current->pid;
@@ -2808,10 +2820,14 @@ static void rose_uring_write_finish(struct work_struct *work)
 	fput(uw->kiocb.ki_filp);
 	kvfree(uw->bv);
 	mutex_lock(&n->lock);
-	if (uw->sid < n->slot_cap && atomic_read(&n->slots[uw->sid].ref_count) > 0)
-		atomic_dec(&n->slots[uw->sid].ref_count);
-	rose_try_reclaim(n, uw->sid);
+	if (n->slots && uw->sid < n->slot_cap) {
+		if (atomic_read(&n->slots[uw->sid].ref_count) > 0)
+			atomic_dec(&n->slots[uw->sid].ref_count);
+		rose_try_reclaim(n, uw->sid);
+	}
 	mutex_unlock(&n->lock);
+	if (atomic_dec_and_test(&n->io_inflight))
+		wake_up(&n->io_wq);
 	io_uring_cmd_done(uw->cmd, uw->ret, 0, IO_URING_F_UNLOCKED);
 	kfree(uw);
 }
@@ -2914,6 +2930,7 @@ static int rose_uring_write(struct io_uring_cmd *cmd, unsigned int issue_flags)
 	}
 	/* The pin for the I/O's duration. */
 	atomic_inc(&s->ref_count);
+	atomic_inc(&n->io_inflight);
 	uw->n = n;
 	uw->sid = sid;
 	mutex_unlock(&n->lock);
@@ -2947,6 +2964,8 @@ out_unpin:
 		atomic_dec(&s->ref_count);
 	rose_try_reclaim(n, sid);
 	mutex_unlock(&n->lock);
+	if (atomic_dec_and_test(&n->io_inflight))
+		wake_up(&n->io_wq);
 	kvfree(uw->bv);
 	kfree(uw);
 	return ret;
@@ -4840,7 +4859,10 @@ static int rose_write_slot(struct file *f, struct rose_p2_write __user *uarg)
 	init_sync_kiocb(&kiocb, fd.file);
 	pos = w.file_off;
 	kiocb.ki_pos = pos;
+	atomic_inc(&n->io_inflight);
 	ret = vfs_iocb_iter_write(fd.file, &kiocb, &it);
+	if (atomic_dec_and_test(&n->io_inflight))
+		wake_up(&n->io_wq);
 	fdput(fd);
 	kvfree(bv);
 
