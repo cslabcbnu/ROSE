@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.4 (2026-10-02) - the paper freeze: recorder path, ABI 5
 
 ### URING_WRITE: the asynchronous form of WRITE_SLOT (ABI 5)
 `ROSE_URING_WRITE` is WRITE_SLOT as an io_uring command (SQE128, the
