@@ -145,7 +145,7 @@ struct rose_topic_info {
  * build options (POISON). The geometry fields replace constants the rmw would
  * otherwise hard-code.
  * ───────────────────────────────────────────────────────────── */
-#define ROSE_ABI_VERSION        3   /* bump for a semantic change that leaves
+#define ROSE_ABI_VERSION        4   /* bump for a semantic change that leaves
                                      * sizes and ioctl numbers alone */
 
 #define ROSE_FEAT_DMABUF_EXPORT (1u << 0)  /* ROSE_EXPORT_DMABUF works (pfn_map=Y) */
@@ -549,6 +549,27 @@ struct rose_p2_slot_info {
  *                     through its eventfd for that message. */
 #define ROSE_URING_TAKE      _IOWR(ROSE_MAGIC, 40, struct rose_p2_take)
 
+/* WRITE_SLOT: write [vaddr, vaddr+len) of a slot this fd may read (a slot it
+ * has taken, or one it owns) to a file at file_off, from the slot's own pages.
+ * The file is the caller's (opened with O_DIRECT for the intended use); the
+ * write goes through the VFS with a page-vector iterator, so the device reads
+ * the slot directly and no copy is made. The arena is a pfn mapping, which is
+ * why a plain O_DIRECT write() from the slot's address would be refused by the
+ * kernel - this is the way a recorder gets the bytes to disk without touching
+ * them. Alignment is the file's: with O_DIRECT, vaddr, len and file_off must be
+ * multiples of the device's logical block size (vaddr is page-aligned when it
+ * is a message payload). Synchronous: returns when the write has completed.
+ * Imported (adopted) buffers are refused. */
+struct rose_p2_write {
+	__u64 vaddr;         /* in:  absolute address inside a mapped band */
+	__u64 len;           /* in:  bytes */
+	__u64 file_off;      /* in:  offset in the file */
+	__s32 fd;            /* in:  the file */
+	__u32 flags;         /* in:  0 */
+	__s64 written;       /* out: bytes written, or -errno */
+};
+#define ROSE_WRITE_SLOT      _IOWR(ROSE_MAGIC, 41, struct rose_p2_write)
+
 #define ROSE_EXPORT_DMABUF   _IOWR(ROSE_MAGIC, 27, struct rose_p2_dmabuf)
 #define ROSE_IMPORT_DMABUF   _IOWR(ROSE_MAGIC, 28, struct rose_p2_dmabuf)
 
@@ -643,6 +664,7 @@ static inline __u32 rose_abi_signature(void)
 	h = rose_abi_mix(h, ROSE_ALLOC_SLOT_P2);
 	h = rose_abi_mix(h, ROSE_ALLOC_SLOTS_P2);
 	h = rose_abi_mix(h, ROSE_URING_TAKE);
+	h = rose_abi_mix(h, ROSE_WRITE_SLOT);
 	h = rose_abi_mix(h, ROSE_P2_MAX_FREES);
 	h = rose_abi_mix(h, ROSE_FREE_SLOT);
 	h = rose_abi_mix(h, ROSE_PUBLISH_P2);

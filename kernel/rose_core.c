@@ -48,6 +48,8 @@
 #include <linux/iommu.h>        /* device_iommu_mapped(): does the importer scatter? */
 #include <linux/io_uring/cmd.h>  /* uring_cmd: the asynchronous take */
 #include <linux/highmem.h>
+#include <linux/uio.h>           /* WRITE_SLOT: a bvec iterator over slot pages */
+#include <linux/bvec.h>
 
 /* The command's 32 inline bytes, typed. (Later kernels name this
  * io_uring_cmd_to_pdu; 6.8 only has the field.) */
@@ -4546,6 +4548,130 @@ static void rose_release_owner(struct file *f)
 /* ═════════════════════════════════════════════════════════════
  * ioctl dispatch / fops / init / exit
  * ═════════════════════════════════════════════════════════════ */
+/* ── WRITE_SLOT: slot pages -> file, by DMA ──
+ *
+ * The caller names a byte range inside a slot of a band it has mapped, and a
+ * file it opened. The range's pages are collected into a bio vector and handed
+ * to the file's write_iter as a synchronous kiocb: with O_DIRECT the block
+ * layer builds bios on those pages and the device reads them in place. The
+ * only bytes the CPU touches are the vector itself. The caller must be entitled
+ * to read the slot (it took it, or it owns it), and the slot stays pinned by
+ * that take or ownership for the duration, since the call does not return
+ * until the write has completed. */
+static int rose_write_slot(struct file *f, struct rose_p2_write __user *uarg)
+{
+	struct rose_p2_write w;
+	struct rose_node *n;
+	struct rose_slot *s;
+	struct bio_vec *bv = NULL;
+	struct iov_iter it;
+	struct kiocb kiocb;
+	struct fd fd;
+	u64 arena_off, off_in_payload, pos;
+	unsigned long first, nr, i;
+	u32 node_id, sid, j;
+	ssize_t ret;
+	bool allowed = false;
+
+	if (copy_from_user(&w, uarg, sizeof(w)))
+		return -EFAULT;
+	if (w.flags || !w.len || w.len > (1ULL << 32) ||
+	    w.vaddr < ROSE_SYSTEM_BASE || w.vaddr + w.len > ROSE_SYSTEM_END ||
+	    w.vaddr + w.len < w.vaddr)
+		return -EINVAL;
+	node_id = ROSE_NODE_ID_OF_VADDR(w.vaddr);
+	if (node_id >= MAX_NODES)
+		return -EINVAL;
+	n = &g_nodes[node_id];
+	if (!n->valid || !n->pages)
+		return -ENODEV;
+
+	mutex_lock(&n->lock);
+	if (!rose_virt_to_arena_off(n, w.vaddr - ROSE_NODE_BASE_VADDR(node_id), &arena_off)) {
+		mutex_unlock(&n->lock);
+		return -EINVAL;        /* not a payload address */
+	}
+	sid = rose_lut_lookup(n, arena_off);
+	if (sid == ROSE_P2_SLOT_NONE || sid >= n->slot_cap) {
+		mutex_unlock(&n->lock);
+		return -EINVAL;
+	}
+	s = &n->slots[sid];
+	off_in_payload = arena_off - s->payload_off;   /* both band-relative */
+	if (s->is_import || off_in_payload + w.len > s->size) {
+		mutex_unlock(&n->lock);
+		return s->is_import ? -EOPNOTSUPP : -EINVAL;
+	}
+	/* Entitled: the slot's owner, or a reader holding it (a take pinned it).
+	 * The reader check is the one RETURN makes: a subscriber of its topic on
+	 * this fd. */
+	if (s->owner == f) {
+		allowed = true;
+	} else if (atomic_read(&s->ref_count) > 0 && s->topic_id >= 0 &&
+		   s->topic_id < MAX_TOPICS) {
+		struct rose_topic *t = &g_topics[s->topic_id];
+
+		for (j = 0; j < ROSE_MAX_SUBS; j++)
+			if (t->subs[j].valid && t->subs[j].owner == f) {
+				allowed = true;
+				break;
+			}
+	}
+	if (!allowed) {
+		mutex_unlock(&n->lock);
+		return -EPERM;
+	}
+	first = (arena_off - n->payload_off) >> PAGE_SHIFT;   /* page index into n->pages[] */
+	nr = ((arena_off & ~PAGE_MASK) + w.len + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	bv = kvmalloc_array(nr, sizeof(*bv), GFP_KERNEL);
+	if (!bv) {
+		mutex_unlock(&n->lock);
+		return -ENOMEM;
+	}
+	{
+		u64 left = w.len;
+		unsigned int po = arena_off & ~PAGE_MASK;
+
+		for (i = 0; i < nr; i++) {
+			struct page *pg = READ_ONCE(n->pages[first + i]);
+			unsigned int bytes = min_t(u64, left, PAGE_SIZE - po);
+
+			if (!pg) {
+				/* Never touched: the device would read zeros, so
+				 * use the zero page rather than fault it in. */
+				pg = ZERO_PAGE(0);
+			}
+			bvec_set_page(&bv[i], pg, bytes, po);
+			left -= bytes;
+			po = 0;
+		}
+	}
+	mutex_unlock(&n->lock);
+
+	fd = fdget(w.fd);
+	if (!fd.file) {
+		kvfree(bv);
+		return -EBADF;
+	}
+	if (!(fd.file->f_mode & FMODE_WRITE)) {
+		fdput(fd);
+		kvfree(bv);
+		return -EBADF;
+	}
+	iov_iter_bvec(&it, ITER_SOURCE, bv, nr, w.len);
+	init_sync_kiocb(&kiocb, fd.file);
+	pos = w.file_off;
+	kiocb.ki_pos = pos;
+	ret = vfs_iocb_iter_write(fd.file, &kiocb, &it);
+	fdput(fd);
+	kvfree(bv);
+
+	w.written = ret;
+	if (copy_to_user(uarg, &w, sizeof(w)))
+		return -EFAULT;
+	return ret < 0 ? (int)ret : 0;
+}
+
 static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	void __user *uarg = (void __user *)arg;
@@ -4558,6 +4684,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_UNSUBSCRIBE:    return rose_unsubscribe(f, uarg);
 	case ROSE_ALLOC_SLOT_P2:  return rose_alloc_slot(f, uarg);
 	case ROSE_ALLOC_SLOTS_P2: return rose_alloc_slots(f, uarg);
+	case ROSE_WRITE_SLOT:     return rose_write_slot(f, uarg);
 	case ROSE_FREE_SLOT:      return rose_free_slot(f, uarg);
 	case ROSE_TOPIC_COUNTS:   return rose_topic_counts(f, uarg);
 	case ROSE_QUERY:          return rose_query(uarg);
