@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-### URING_WRITE: the asynchronous form of WRITE_SLOT (ABI 5; compiled, not yet loaded)
+### URING_WRITE: the asynchronous form of WRITE_SLOT (ABI 5)
 `ROSE_URING_WRITE` is WRITE_SLOT as an io_uring command (SQE128, the
 `rose_p2_write` in the command area). The bio vector is built as for
 WRITE_SLOT, but the kiocb carries a completion instead of being synchronous,
@@ -12,10 +12,14 @@ The caller may therefore return its loan the moment the command is in flight
 and one callback thread can keep any number of cameras on the disk; with
 WRITE_SLOT the loan has to be held until the bytes are on disk, so the
 parallelism had to come from executor threads or from cutting the frame into
-pieces written concurrently (`rose_record --chunks K --pool P`). The module
-with this command has not been loaded on any host: the running module cannot
-be unloaded (a reference leak, under investigation), so it waits for a
-reboot. `rose_record` submits it with `ROSE_RECORD_URING=1`.
+pieces written concurrently (`rose_record --chunks K --pool P`). `rose_record`
+submits it with `ROSE_RECORD_URING=1`; the file it writes replays byte-exact
+through `ros2 bag play`. One thing the first run taught: the recorder's own
+4 KB prefix and tail blocks must go through the ring as well (plain
+`IORING_OP_WRITE` from writer-owned buffers), because a synchronous direct
+`pwrite` on the same inode waits behind the in-flight payload write (ext4
+serialises them), which put the whole device time back into the callback.
+With all three writes submitted, the callback spends 0.6 ms per 1080p frame.
 
 ### WRITE_SLOT: a recorder that does not copy (ABI 4)
 `ROSE_WRITE_SLOT` writes a byte range of a slot the caller has taken (or
