@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### publish: a referenced payload slot carries the topic id
+Found recording Autoware's lidar PointCloud2 topics with rose_record on x86.
+WRITE_SLOT and URING_WRITE admit a caller that owns the slot or subscribes to
+the slot's topic; a loaned message whose `data` vector lives in its own slot
+(the heaphook's allocation, listed in `ref_vaddrs` at publish) had that slot's
+`topic_id` left at -1, so a subscriber writing the payload got -EPERM on every
+frame. The sensor_msgs/Image runs never hit it because their talker's payload
+sat in the master slot. `rose_do_publish` now stamps each referenced slot with
+the topic as it pins it. No ABI change.
+
 ### populate_cma: a partly backed range gets no run
 Found when the v1.4 camera sweep on the Pi showed the ROSE dma path's delivery
 stalling 2-9 ms every ring cycle (p90 6.5 ms against a 200 us median; v1.3 had

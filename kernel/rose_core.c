@@ -2280,6 +2280,10 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 		/* '+=' so a payload referenced by several in-flight messages
 		 * accumulates one pin per message */
 		n->slots[ref_sids[i]].unrecv_subs += live_subs;
+		/* a referenced payload belongs to the topic too: WRITE_SLOT /
+		 * URING_WRITE admit a subscriber of the slot's topic, and a
+		 * message's data vector is such a referenced slot */
+		n->slots[ref_sids[i]].topic_id = p.topic_id;
 		slot->ref_slots[slot->ref_cnt++] = ref_sids[i];
 		pr_debug("ROSE: pin [master=%u ref=%u unrecv=%u]\n",
 			 p.slot_id, ref_sids[i],
