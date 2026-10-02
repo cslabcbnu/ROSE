@@ -962,12 +962,18 @@ static void rose_populate_cma(struct rose_node *n, unsigned long idx,
 
 	if (!dev || idx + nr > n->page_cap)
 		return;
-	/* A recycled range is still the run it was given; nothing to do. */
+	/* A recycled range is still the run it was given, and a range the lazy path
+	 * has partly backed cannot take a run either: the install below cannot go
+	 * around existing pages, so it would only allocate the run and free it
+	 * again - a cma_alloc (page migration, RCU grace periods, milliseconds)
+	 * paid on every allocation of that range, under the node lock, for
+	 * nothing. That was the 2-9 ms stall a reader's take sat behind every
+	 * ring cycle on the Pi (2026-10-02). Any backed page: leave the range as
+	 * it is; the export path re-backs the exported sub-range when a device
+	 * needs it contiguous. */
 	for (k = 0; k < nr; k++)
-		if (!READ_ONCE(n->pages[idx + k]))
-			break;
-	if (k == nr)
-		return;
+		if (READ_ONCE(n->pages[idx + k]))
+			return;
 	run = kzalloc(sizeof(*run), GFP_KERNEL);
 	if (!run)
 		return;
