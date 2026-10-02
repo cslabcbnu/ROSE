@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### populate_cma: a partly backed range gets no run
+Found when the v1.4 camera sweep on the Pi showed the ROSE dma path's delivery
+stalling 2-9 ms every ring cycle (p90 6.5 ms against a 200 us median; v1.3 had
+2 ms every fifth frame, v1.2 none). The reader's take was blocked on the node
+lock behind the publisher's slot allocation, which sat in `cma_alloc` (page
+migration, RCU grace periods). `rose_populate_cma` meant "install a run only
+if none of the range is backed" but returned early only when all of it was: a
+range with some pages present (a recycled camera slot - the exported payload
+sub-range carries a run, the header pages do not) went on to `dma_alloc_pages`,
+failed the install at the first present page and freed the run again, on
+every allocation of that range. Any backed page now leaves the range alone.
+On the Pi, 1080p dma: p90 6.5 ms -> 0.23 ms, p99 0.24 ms, median unchanged.
+No ABI change.
+
 ## v1.4 (2026-10-02) - the paper freeze: recorder path, ABI 5
 
 ### URING_WRITE: the asynchronous form of WRITE_SLOT (ABI 5)
