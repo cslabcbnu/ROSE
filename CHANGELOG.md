@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+### Lifetime accounting survives process exit (the v1.4.1 fixes)
+Found checking the Design text against the code for the full paper (2026-10-09).
+Three gaps, all in what happens when a process goes away:
+
+- **A subscription that ended kept its references.** `rose_release_owner` and
+  `rose_unsubscribe` dropped the subscription but not what it counted for: one
+  `unrecv_subs` on every message published since it subscribed that it had not
+  taken, and one `ref_count` on every message it held. Once the publisher let
+  go, those slots stayed ZOMBIE for good (the ring's lap accounting only counts
+  live subscriptions). First seen in the import experiment, where a listener
+  that exited first left two driver buffers pinned forever. Now
+  `rose_sub_settle` runs under the topic lock before the subscription goes:
+  entries with `seq >= max(tail, since)` (`since` = head at subscribe, so a
+  TRANSIENT_LOCAL late joiner does not settle history it was never counted
+  in) lose one unrecv on the master and each referenced slot, and the
+  subscription's held list (`held[]`, up to 32 takes not yet returned, kept by
+  TAKE / RETURN) loses its refs; each reclaim is tried at once. Counters:
+  `settled_unrecv_total`, `settled_ref_total`.
+- **An owner's fd close tore the arena down regardless of who still referenced
+  it.** `rose_free_node_arena` ran from release with no look at ref_count,
+  unrecv_subs, retain_pins or dmabuf_pins, which contradicts the design's one
+  rule (the kernel decides a slot's lifetime from its references). Now
+  `rose_node_orphan` releases ownership of every BORROWED/COMMITTED slot (ZOMBIE
+  where referenced, FREE otherwise); with nothing live the arena is freed as
+  before, otherwise the node becomes an orphan (no owner, nothing can be
+  allocated or published) and the reclaim paths schedule
+  `rose_node_teardown_work`, which frees the arena once every slot is FREE,
+  after invalidating the ring entries that still name it so a late TAKE does
+  not hand out an address into freed memory. The reader's mapping of the band
+  stays valid meanwhile (test_release 2: the bytes are still there after the
+  owner exited). Counters: `orphan_nodes`, `orphan_teardowns_total`.
+- **A reader export only locks the file, and that stays so.** `ROSE_DMABUF_READER`
+  opens the dma-buf O_RDONLY but a device may map it in any direction. Refusing
+  every direction but DMA_TO_DEVICE was tried and withdrawn the same day: on
+  the Pi the ISP's importer (`vc_sm_cma`, which hands the buffer to the
+  firmware) maps every dma-buf BIDIRECTIONAL regardless of the queue, so the
+  camera -> ISP chain lost its input, and the importer's error path then
+  unmapped the ERR_PTR it had been given (an Oops in `rose_dmabuf_unmap`).
+  What remains: `rose_dmabuf_priv.reader` is recorded, a FROM_DEVICE map of a
+  reader export is logged once, and `rose_dmabuf_unmap` ignores an error
+  pointer. The direction is a documented limitation (the device-side promise
+  is the driver's, not the kernel's).
+
+Also folded in from the Pi's evaluated build: the **import cache sync**
+(`dma_sync_sgtable_for_cpu` + the exporter's `begin_cpu_access` at import,
+`end_cpu_access` at release); without it a cache-incoherent SoC read stale
+lines from a reused driver buffer (2 of 110 frames in the import sweep).
+
+None of this is on the hot path: publish, take and the DMA data path are
+unchanged, so the paper's measurements stand. ABI unchanged (no header
+change). New test: `test_release` (subscriber close / unsubscribe with
+pending and held messages; owner exit with a live reader; owner exit with
+nothing referenced). Unit tests, the 1 MB soak and the Pi camera -> ISP chain
+pass on the new module.
+
 ### publish: a referenced payload slot carries the topic id
 Found recording Autoware's lidar PointCloud2 topics with rose_record on x86.
 WRITE_SLOT and URING_WRITE admit a caller that owns the slot or subscribes to

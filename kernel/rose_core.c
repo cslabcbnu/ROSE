@@ -238,6 +238,14 @@ struct rose_node {
 	struct device *dma_dev;
 	u32    dma_min_kb;
 
+	/* The owning fd closed while slots were still referenced (a subscriber's
+	 * take, a retained snapshot, a device's dma-buf). The arena is kernel
+	 * memory, so it outlives its process: ownership of every slot is dropped
+	 * (ZOMBIE where referenced), nothing new can be allocated, and the last
+	 * reclaim schedules the teardown. */
+	bool   orphan;
+	struct work_struct teardown_work;
+
 	struct rose_slot *slots;
 	u32    slot_cap;
 
@@ -304,14 +312,24 @@ struct rose_pubentry {
 	bool   retained;        /* holds a retention pin on its slot */
 };
 
+/* Messages a subscription has taken and not yet returned, so the kernel can
+ * drop their in-take references if the subscriber dies holding them. A loaned
+ * take is held across the callback, an owned take until the next TAKE folds the
+ * return in; a reader holding more than this many at once is not tracked (the
+ * extra refs then outlive it, as every ref did before this list existed). */
+#define ROSE_SUB_HELD_MAX 32
+
 struct rose_sub {
 	bool   valid;
 	int    sub_node_id;
 	u32    tail;            /* next seq to read */
+	u32    since;           /* head when subscribed: publishes from here count it in unrecv_subs */
 	struct eventfd_ctx *efd;
 	int    efd_fd;          /* the eventfd's descriptor in the owner, for TAKE_DRAIN */
 	struct file *owner;
 	struct io_uring_cmd *ucmd;   /* an asynchronous take waiting for a message */
+	struct { int node_id; u32 slot_id; } held[ROSE_SUB_HELD_MAX];
+	u32    held_n;
 };
 
 /* What an outstanding ROSE_URING_TAKE remembers, in the command's pdu: where to
@@ -580,6 +598,29 @@ module_param(lapped_total, uint, 0444);
 MODULE_PARM_DESC(lapped_total,
 	"messages a lagging subscriber missed because the topic ring wrapped");
 
+/* Lifetime accounting that used to leak when a process died (v1.4 and before):
+ * a subscription that ended (unsubscribe or fd close) still counted in
+ * unrecv_subs of every message it had not taken, and in ref_count of the ones
+ * it held, so those slots stayed ZOMBIE for good; and an owner's fd close tore
+ * the arena down regardless of who still referenced it. Both are settled now;
+ * these say how often. */
+static unsigned int settled_unrecv_total;
+module_param(settled_unrecv_total, uint, 0444);
+MODULE_PARM_DESC(settled_unrecv_total,
+	"not-yet-taken references dropped because their subscription ended");
+static unsigned int settled_ref_total;
+module_param(settled_ref_total, uint, 0444);
+MODULE_PARM_DESC(settled_ref_total,
+	"in-take references dropped because their subscription ended");
+static unsigned int orphan_nodes;
+module_param(orphan_nodes, uint, 0444);
+MODULE_PARM_DESC(orphan_nodes,
+	"arenas whose owner closed while slots were still referenced, not yet torn down");
+static unsigned int orphan_teardowns_total;
+module_param(orphan_teardowns_total, uint, 0444);
+MODULE_PARM_DESC(orphan_teardowns_total,
+	"orphaned arenas torn down after their last reference went away");
+
 /* Retention applies to a topic whose publisher declared TRANSIENT_LOCAL. */
 static bool rose_topic_retains(const struct rose_topic *t)
 {
@@ -607,6 +648,8 @@ static void rose_import_release(struct rose_node *n, u32 idx)
 						  DMA_BIDIRECTIONAL);
 	if (im->attach && im->dmabuf)
 		dma_buf_detach(im->dmabuf, im->attach);
+	if (im->dmabuf)
+		(void)dma_buf_end_cpu_access(im->dmabuf, DMA_FROM_DEVICE);
 	if (im->dmabuf)
 		dma_buf_put(im->dmabuf);
 	kvfree(im->pages);
@@ -643,6 +686,8 @@ static u32 rose_import_find(struct rose_node *n, u64 band_off)
 
 static void rose_slot_notify_free(struct rose_slot *s);
 static void rose_huge_populate_work(struct work_struct *w);
+static void rose_node_teardown_work(struct work_struct *w);
+static void rose_sub_settle(struct rose_topic *t, struct rose_sub *sub);
 static int rose_do_return(struct file *f, u32 src_node_id, u32 slot_id);
 static struct io_uring_cmd *rose_uring_detach(struct rose_topic *t, struct rose_sub *sub);
 static int rose_uring_deliver(struct rose_topic *t, struct io_uring_cmd **done, int max);
@@ -1246,6 +1291,7 @@ static int rose_create_node(struct file *f, struct rose_node_info __user *uinfo)
 	n->id    = id;
 	n->pid   = current->pid;
 	n->owner = f;
+	INIT_WORK(&n->teardown_work, rose_node_teardown_work);
 	info.name[ROSE_NODE_NAME_MAX - 1] = '\0';
 	strscpy(n->name, info.name, ROSE_NODE_NAME_MAX);
 
@@ -1538,6 +1584,8 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 	t->subs[sub_slot].valid       = true;
 	t->subs[sub_slot].sub_node_id = info.node_id;
 	t->subs[sub_slot].tail        = t->head;   /* start at current head */
+	t->subs[sub_slot].since       = t->head;   /* unrecv_subs counts it from here */
+	t->subs[sub_slot].held_n      = 0;
 	/* TRANSIENT_LOCAL reader on a TRANSIENT_LOCAL topic: a late joiner is
 	 * entitled to the retained history, so start behind head instead of at it.
 	 * Nothing else is needed — the retained entries are ordinary ring entries
@@ -1599,6 +1647,7 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 		ret = -EPERM;
 	} else {
 		ucmd = rose_uring_detach(t, &t->subs[info.sub_id]);
+		rose_sub_settle(t, &t->subs[info.sub_id]);
 		if (t->subs[info.sub_id].efd)
 			eventfd_ctx_put(t->subs[info.sub_id].efd);
 		t->subs[info.sub_id].valid = false;
@@ -2616,6 +2665,14 @@ static void rose_take_locked(struct rose_topic *t, struct rose_sub *sub,
 				rs->unrecv_subs--;
 		}
 		mutex_unlock(&sn->lock);
+		if (sub->held_n < ROSE_SUB_HELD_MAX) {
+			sub->held[sub->held_n].node_id = e->node_id;
+			sub->held[sub->held_n].slot_id = e->slot_id;
+			sub->held_n++;
+		} else {
+			pr_warn_once("ROSE: subscription holds more than %d messages; the extra are not released if it dies\n",
+				     ROSE_SUB_HELD_MAX);
+		}
 	}
 
 	/* Re-arm while more is waiting. A reader takes one message per wake and
@@ -3135,6 +3192,8 @@ static void rose_try_reclaim(struct rose_node *n, u32 slot_id)
 		s->retain_broken = false;
 		s->retain_master_cnt = 0;
 		rose_slot_notify_free(s);
+		if (n->orphan)
+			schedule_work(&n->teardown_work);
 	}
 }
 
@@ -3168,6 +3227,27 @@ static int rose_do_return(struct file *f, u32 src_node_id, u32 slot_id)
 	for (j = 0; j < ROSE_MAX_SUBS; j++)
 		if (t->subs[j].valid && t->subs[j].owner == f)
 			break;
+	if (j < ROSE_MAX_SUBS) {
+		/* The fd may hold several subscriptions on the topic; the one that
+		 * took this slot is whichever lists it. */
+		u32 k, h;
+
+		for (k = 0; k < ROSE_MAX_SUBS; k++) {
+			struct rose_sub *sb = &t->subs[k];
+
+			if (!sb->valid || sb->owner != f)
+				continue;
+			for (h = 0; h < sb->held_n; h++)
+				if (sb->held[h].node_id == (int)r.src_node_id &&
+				    sb->held[h].slot_id == r.slot_id)
+					break;
+			if (h < sb->held_n) {
+				sb->held[h] = sb->held[sb->held_n - 1];
+				sb->held_n--;
+				break;
+			}
+		}
+	}
 	mutex_unlock(&t->lock);
 	if (j == ROSE_MAX_SUBS)
 		return -EPERM;
@@ -3235,7 +3315,164 @@ static void rose_slot_release_owner(struct rose_node *n, struct rose_slot *s)
 		s->retain_broken = false;
 		s->retain_master_cnt = 0;
 		rose_slot_notify_free(s);
+		if (n->orphan)
+			schedule_work(&n->teardown_work);
 	}
+}
+
+/* A subscription is ending (UNSUBSCRIBE, or its fd closed): drop what it still
+ * counts for. Every message published since it subscribed that it has not taken
+ * holds one unrecv_subs for it (on the master and each referenced slot), and
+ * every message it took and did not return holds one ref_count. Without this
+ * those slots stayed ZOMBIE forever once the publisher let go. Caller holds
+ * t->lock; the node locks are taken inside it, the order TAKE uses. */
+static void rose_sub_settle(struct rose_topic *t, struct rose_sub *sub)
+{
+	u32 from = max(sub->tail, sub->since);
+	u32 i, j;
+
+	for (i = 0; t->entries && i < t->entry_cap; i++) {
+		struct rose_pubentry *e = &t->entries[i];
+		struct rose_node *en;
+		struct rose_slot *ms;
+
+		if (!e->valid || (s32)(e->seq - from) < 0)
+			continue;
+		if (e->node_id < 0 || e->node_id >= MAX_NODES)
+			continue;
+		en = &g_nodes[e->node_id];
+		if (!en->valid || !en->slots || e->slot_id >= en->slot_cap)
+			continue;
+		mutex_lock(&en->lock);
+		ms = &en->slots[e->slot_id];
+		for (j = 0; j < ms->ref_cnt; j++) {
+			struct rose_slot *rs = &en->slots[ms->ref_slots[j]];
+
+			if (rs->unrecv_subs > 0) {
+				rs->unrecv_subs--;
+				settled_unrecv_total++;
+			}
+			rose_try_reclaim(en, ms->ref_slots[j]);
+		}
+		if (ms->unrecv_subs > 0) {
+			ms->unrecv_subs--;
+			settled_unrecv_total++;
+		}
+		rose_try_reclaim(en, e->slot_id);
+		mutex_unlock(&en->lock);
+	}
+
+	for (i = 0; i < sub->held_n; i++) {
+		int nid = sub->held[i].node_id;
+		u32 sid = sub->held[i].slot_id;
+		struct rose_node *en;
+		struct rose_slot *ms;
+
+		if (nid < 0 || nid >= MAX_NODES)
+			continue;
+		en = &g_nodes[nid];
+		if (!en->valid || !en->slots || sid >= en->slot_cap)
+			continue;
+		mutex_lock(&en->lock);
+		ms = &en->slots[sid];
+		for (j = 0; j < ms->ref_cnt; j++) {
+			u32 rid = ms->ref_slots[j];
+
+			if (atomic_read(&en->slots[rid].ref_count) > 0) {
+				atomic_dec(&en->slots[rid].ref_count);
+				settled_ref_total++;
+			}
+			rose_try_reclaim(en, rid);
+		}
+		if (atomic_read(&ms->ref_count) > 0) {
+			atomic_dec(&ms->ref_count);
+			settled_ref_total++;
+		}
+		rose_try_reclaim(en, sid);
+		mutex_unlock(&en->lock);
+	}
+	sub->held_n = 0;
+}
+
+/* The owner's fd closed: give up every slot it still owned and, if any is still
+ * referenced, keep the arena alive as an orphan until the last reference goes.
+ * Caller holds g_nodes_lock (so the teardown below is serialised with every
+ * other arena free) and not n->lock. */
+static void rose_node_orphan(struct rose_node *n)
+{
+	u32 sid, live = 0;
+
+	mutex_lock(&n->lock);
+	if (n->slots) {
+		for (sid = 0; sid < n->slot_cap; sid++) {
+			struct rose_slot *s = &n->slots[sid];
+
+			if (s->state == ROSE_S_BORROWED || s->state == ROSE_S_COMMITTED)
+				rose_slot_release_owner(n, s);
+			if (s->state != ROSE_S_FREE)
+				live++;
+		}
+	}
+	n->owner = NULL;
+	n->orphan = live > 0;
+	mutex_unlock(&n->lock);
+
+	if (!live) {
+		pr_info("ROSE: releasing node [id=%d name=%s]\n", n->id, n->name);
+		rose_free_node_arena(n);
+		return;
+	}
+	orphan_nodes++;
+	pr_info("ROSE: node %d (%s) orphaned: owner closed with %u slots still referenced, arena kept until they are released\n",
+		n->id, n->name, live);
+}
+
+/* Scheduled from the reclaim paths when an orphan's slot goes FREE. Checks the
+ * whole table rather than trusting a counter: a false wake costs one scan. */
+static void rose_node_teardown_work(struct work_struct *w)
+{
+	struct rose_node *n = container_of(w, struct rose_node, teardown_work);
+	u32 sid, live = 0;
+	int i;
+
+	mutex_lock(&n->lock);
+	if (!n->valid || !n->orphan) {
+		mutex_unlock(&n->lock);
+		return;
+	}
+	for (sid = 0; n->slots && sid < n->slot_cap; sid++)
+		if (n->slots[sid].state != ROSE_S_FREE)
+			live++;
+	mutex_unlock(&n->lock);
+	if (live)
+		return;
+
+	/* Nothing can be published from an orphan (it has no owner), so the ring
+	 * entries that still name it are history: invalidate them before the
+	 * memory they point at goes, so a late TAKE skips them instead of handing
+	 * out an address into a freed arena. */
+	for (i = 0; i < MAX_TOPICS; i++) {
+		struct rose_topic *t = &g_topics[i];
+		u32 k;
+
+		if (!t->valid)
+			continue;
+		mutex_lock(&t->lock);
+		for (k = 0; t->entries && k < t->entry_cap; k++)
+			if (t->entries[k].valid && t->entries[k].node_id == n->id)
+				t->entries[k].valid = false;
+		mutex_unlock(&t->lock);
+	}
+
+	mutex_lock(&g_nodes_lock);
+	if (n->valid && n->orphan) {
+		pr_info("ROSE: releasing orphaned node [id=%d name=%s]\n", n->id, n->name);
+		rose_free_node_arena(n);
+		n->orphan = false;
+		orphan_nodes--;
+		orphan_teardowns_total++;
+	}
+	mutex_unlock(&g_nodes_lock);
 }
 
 /* FREE_SLOT: the hooked free() hands back a publisher slot. Userspace passes the
@@ -3362,6 +3599,10 @@ struct rose_dmabuf_priv {
 	 * when they are. Held with mmget until release. */
 	bool   arena;
 	struct mm_struct *owner_mm;
+	/* Exported with ROSE_DMABUF_READER: the slot belongs to another node and
+	 * the device is meant to read it only. The file is O_RDONLY; the device
+	 * mapping direction is NOT refused (see rose_dmabuf_map), only noted. */
+	bool   reader;
 
 	/* Live attachments. begin/end_cpu_access must sync every device mapping of
 	 * this buffer and the dma-buf core keeps no such list, so the exporter does.
@@ -3562,6 +3803,13 @@ static struct sg_table *rose_dmabuf_map(struct dma_buf_attachment *attach,
 
 	if (!a)
 		return ERR_PTR(-EINVAL);
+	/* A reader export is not direction-enforced here: on the Pi the ISP's
+	 * importer (vc_sm_cma, for the firmware) maps every dma-buf BIDIRECTIONAL
+	 * whatever the queue does with it, and refusing that killed the camera ->
+	 * ISP chain (and the importer's error path then unmapped an ERR_PTR, see
+	 * rose_dmabuf_unmap). The file stays O_RDONLY; the direction is recorded. */
+	if (p->reader && dir == DMA_FROM_DEVICE)
+		pr_warn_once("ROSE: reader dma-buf mapped FROM_DEVICE by %s\n", dev_name(attach->dev));
 
 	ret = dma_map_sgtable(attach->dev, &a->sgt, dir, 0);
 	if (ret)
@@ -3583,7 +3831,9 @@ static void rose_dmabuf_unmap(struct dma_buf_attachment *attach,
 	struct rose_dmabuf_priv *p = attach->dmabuf->priv;
 	struct rose_dmabuf_attach *a = attach->priv;
 
-	if (!a)
+	/* An importer's error path may hand back what map returned, even when
+	 * that was an error (vc_sm_cma does); nothing to unmap then. */
+	if (!a || IS_ERR_OR_NULL(sgt))
 		return;
 	mutex_lock(&p->lock);
 	a->mapped = false;
@@ -3946,6 +4196,7 @@ static int rose_export_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 	p->size = size;
 	p->npages = npages;
 	p->arena = !is_import;
+	p->reader = reader;
 	p->owner_mm = current->mm;
 	if (p->owner_mm)
 		mmget(p->owner_mm);
@@ -4053,6 +4304,17 @@ static int rose_import_dmabuf(struct file *f, struct rose_p2_dmabuf __user *uarg
 		sgt = NULL;
 		goto err;
 	}
+	/* import sync: the device has written these pages and the CPU is about to
+	 * read them through a cacheable mapping of its own, in this process and in
+	 * every subscriber. On a SoC without hardware coherence the frame is in RAM
+	 * but lines from an earlier use of the same buffer can still sit in the
+	 * caches (the capture ring reuses its buffers), so invalidate them here, by
+	 * physical address, before the slot is handed out. The exporter's own
+	 * begin_cpu_access is asked as well, for exporters that keep non-coherent
+	 * memory; vb2 dma-contig's coherent buffers make it a no-op, which is why
+	 * the sync on our own mapping is the one that matters. */
+	dma_sync_sgtable_for_cpu(g_device, sgt, DMA_BIDIRECTIONAL);
+	(void)dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
 
 	pages = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
 	if (!pages) {
@@ -4706,6 +4968,10 @@ static void rose_release_owner(struct file *f)
 		mutex_lock(&t->lock);
 		for (s = 0; s < ROSE_MAX_SUBS; s++) {
 			if (t->subs[s].valid && t->subs[s].owner == f) {
+				/* A parked io_uring take was already cancelled by the
+				 * ring's own teardown (IO_URING_F_CANCEL) before the
+				 * file could be released. */
+				rose_sub_settle(t, &t->subs[s]);
 				if (t->subs[s].efd)
 					eventfd_ctx_put(t->subs[s].efd);
 				t->subs[s].valid = false;
@@ -4739,15 +5005,13 @@ static void rose_release_owner(struct file *f)
 		mutex_unlock(&t->lock);
 	}
 
-	/* free this fd's node arena (kernel-owned, publisher-independent: only
-	 * torn down when the owning fd closes) */
+	/* this fd's node arenas: kernel-owned, so they outlive the process while
+	 * anyone still references a slot (rose_node_orphan); freed at once
+	 * otherwise */
 	mutex_lock(&g_nodes_lock);
 	for (i = 0; i < MAX_NODES; i++) {
-		if (g_nodes[i].valid && g_nodes[i].owner == f) {
-			pr_info("ROSE: releasing node [id=%d name=%s]\n",
-				i, g_nodes[i].name);
-			rose_free_node_arena(&g_nodes[i]);
-		}
+		if (g_nodes[i].valid && g_nodes[i].owner == f)
+			rose_node_orphan(&g_nodes[i]);
 	}
 	mutex_unlock(&g_nodes_lock);
 }
@@ -5046,8 +5310,10 @@ static void __exit rose_exit(void)
 	}
 
 	for (i = 0; i < MAX_NODES; i++) {
-		if (g_nodes[i].valid)
+		if (g_nodes[i].valid) {
+			cancel_work_sync(&g_nodes[i].teardown_work);
 			rose_free_node_arena(&g_nodes[i]);
+		}
 	}
 
 	device_destroy(g_class, g_devno);
