@@ -1,0 +1,125 @@
+# ROSE Vine — the inter-host path (work in progress)
+
+ROSE Vine extends the ROSE topic data plane across hosts: every host runs ROSE,
+and a kernel component on each host links their arenas so a message published on
+one host is read on another through the same pointer, without serialization.
+
+**Status: design only. Nothing in `kernel/` or `rmw_rose_cpp/` has changed on
+this branch yet.** This directory holds the measurement harness, the layout
+checker and the baseline numbers the design rests on.
+
+- Branch `rose-vine`, forked from `main` at v1.4 (886f03e).
+- `worktree-huge-zone-device-fix` is not merged into `main` and is not in this
+  branch either. Its lifetime change ("references survive process exit") touches
+  slot lifetime, which Vine also depends on; merge order is still to be decided.
+
+## Design in one paragraph
+
+The publisher and the subscriber only ever talk to the kernel's topic table; only
+the kernel knows a message crosses a host boundary. On the sending host a kernel
+subscriber of the publish ring pins the slot and hands its pages to the NIC. On
+the receiving host the kernel places the bytes in a *Mirror Arena* at the same
+virtual address as on the sender, then registers the entry in the local publish
+ring, so local subscribers take it exactly like a local message. Each host owns
+its own copy and its lifetime; no reference counts cross the network.
+
+Assumptions: every communicating host runs ROSE, hosts trust each other, and
+message layouts match (checked when a subscription is requested). Services,
+parameters and non-ROSE topics stay on the Fast DDS delegate.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `bench/scripts/` | Harness: two network namespaces over veth, perf-based CPU breakdown per message (`run_all.sh`, `run_one.sh`, `classify.py`) |
+| `bench/npbench/` | ROS 2 publisher/subscriber used by the harness (ament package) |
+| `bench/raw/rawnet.c` | Socket baselines: TCP, UDP in 1400-byte datagrams, UDP with GSO/GRO |
+| `tools/layout/` | Dumps message layouts through the introspection typesupport; outputs from x86-64 and aarch64 |
+| `baseline/` | Measured results the design refers to |
+
+The harness scripts are a snapshot of `/root/netpath_bench/scripts` and still
+carry that absolute path. Run them from there, or change the path first.
+
+## What has been measured
+
+Single run per configuration, two namespaces on one x86 host joined by veth
+(MTU 1500), RELIABLE. CPU time is publisher plus subscriber, per 6.2 MB message.
+Full data: `baseline/netpath_veth_2026-11-27.json`.
+
+| Configuration | Latency p50 | CPU per message |
+|---|---|---|
+| TCP, one `writev` (baseline) | 3.2 ms | 5.5 ms |
+| UDP with GSO/GRO (baseline) | 3.8 ms | 6.9 ms |
+| Zenoh (rmw_zenoh, direct peers) | 9.2 ms | 16.1 ms |
+| Fast DDS, TCP (`LARGE_DATA`) | 10.8 ms | 18.6 ms |
+| Fast DDS, UDP | 20.6 ms | 27.2 ms |
+| Cyclone DDS, UDP | 24.7 ms | 36.1 ms |
+| UDP, 1400-byte datagrams (baseline) | 34.2 ms | 55.2 ms |
+
+Three things follow. Per-packet stack traversal is the largest cost (57 % of Fast
+DDS UDP), so the path must batch. Once batched, about 60 % of what remains is
+copying and allocation, which is what Vine removes. Wire time is untouched
+(6.2 MB takes about 50 ms at 1 Gb/s), so the gain shows in CPU time, publish
+call time and small messages rather than in large-message latency on slow links.
+
+Layouts: 16 common message types have identical size, alignment and member
+offsets on x86-64 and aarch64 (`tools/layout/out_*.txt`), and both hosts run a
+48-bit user address space, so a memory image can cross these architectures.
+
+Not yet measured: a real NIC, zero-copy transmit, loss.
+
+## Plan
+
+0. Baselines on a real NIC (UDP GSO/GRO, `MSG_ZEROCOPY`, CPU profile).
+1. Mirror Arena at a fixed address, with kernel-level test programs and no ROS
+   nodes: layout check, address-conflict handling, receiver-side lifetime.
+2. Kernel-to-kernel transfer: static peer, one topic, page-reference transmit,
+   copy on receive.
+3. Integration with ROSE: kernel subscriber, one dispatcher per topic, publish
+   ring on the receiver.
+4. Several topics and hosts: fragment reassembly, resource bounds, scheduling.
+5. Discovery and failure handling: advertisement, subscribe-request lease, boot
+   epoch, graph.
+6. Evaluation.
+
+## Decisions taken
+
+- Sender is a kernel subscriber of the ring; existing take, pin, lap and return
+  paths are reused.
+- One replica per receiving host, owned by that host's kernel.
+- Same virtual address on every host (per-host band ranges). The band base
+  leaves room for at most 12,288 bands of 4 GiB below the top of user space.
+- Generation-encoded addresses reduce address reuse; a receiver-side conflict
+  check guarantees correctness and drops the incoming message on conflict.
+- A slot is returned when the network stack has dropped its last reference to
+  the pages, not when the send call returns.
+- Reassembly is keyed by (host, boot epoch, publisher, sequence) with a fragment
+  bitmap and a bound on messages in progress.
+- The wire header is its own versioned format, not `struct rose_pubentry`.
+- Entries carry their origin host; a sender forwards only locally published
+  entries.
+- Cross-architecture operation (x86-64 and aarch64) is required.
+
+## Open
+
+- Transport details: batch size against the blocking it causes for small
+  messages (a 64 KB batch holds a 1 Gb/s link for about 0.5 ms).
+- Where receive processing runs (packet context or a worker).
+- Host numbering, domain separation, advertisement scope.
+- RELIABLE topics, and loss on wireless links.
+- Access-driven transfer (fetch payload pages when the subscriber touches them)
+  and device-to-device paths across hosts, as candidates for differentiation.
+
+## Development environment
+
+`rose_core` is loaded on the x86 measurement host, which also runs other
+services. Do not load an experimental module there. KVM, QEMU and libvirt are
+installed and no virtual machines are defined yet; two VMs are the intended
+place for kernel work, with the x86 host and the Raspberry Pi for measurements.
+
+## Prior work to read first
+
+ROS-SF (serialization-free ROS messages across machines), the iceoryx2 tunnel
+(same relay structure in user space), Skyway and Naos (serialization-free object
+transfer), KECho and TIPC (in-kernel publish/subscribe and messaging), Homa
+(kernel message transport), Cornflakes (scatter-gather transmit).

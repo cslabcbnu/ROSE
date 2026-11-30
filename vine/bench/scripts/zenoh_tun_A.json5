@@ -1,0 +1,1 @@
+{ mode: "peer", connect: { endpoints: ["tcp/10.77.0.2:7448"] }, scouting: { multicast: { enabled: false } } }

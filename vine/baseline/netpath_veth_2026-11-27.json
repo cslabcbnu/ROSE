@@ -1,0 +1,2558 @@
+{
+ "iox2_tunnel_1000": {
+  "run": "iox2_tunnel_1000",
+  "msgs_in_window": 8000.044970547743,
+  "received_in_window": 6845,
+  "sent_in_bracket": 9527,
+  "lat_ms": {
+   "p50": 1.478902,
+   "p99": 2.439374,
+   "min": 0.376091
+  },
+  "publish_call_ms": {
+   "p50": 0.029142,
+   "p99": 0.064587
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0028105903807726256,
+    "user_copy": 0.022995739479048833,
+    "mw_logic": 0.15158024939939221,
+    "alloc_zero": 0.03947601943903387,
+    "kernel_copy": 0.0014691722444947826,
+    "kernel_net_tx": 0.06394093116257646,
+    "kernel_net_rx": 0.019865763827733796,
+    "sched": 0.01890760801610674,
+    "syscall": 0.052059799098401735,
+    "app_other": 0.0074736153306908665
+   },
+   "sub": {
+    "serialize": 0.0027051346348850158,
+    "user_copy": 0.027051346348850334,
+    "mw_logic": 0.1786017960101938,
+    "alloc_zero": 0.052341209679635306,
+    "kernel_copy": 0.0021389436647928036,
+    "kernel_net_tx": 0.05982751250640982,
+    "kernel_net_rx": 0.013462763066637044,
+    "sched": 0.04208686211018785,
+    "syscall": 0.15595415720650618,
+    "app_other": 0.017489009965070527
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.889490501299383,
+   "sub": 0.9031622242950014
+  },
+  "syscalls_per_msg": {
+   "pub": 160.64047198874812,
+   "sub": 201.27661856002695
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.8788644383046342,
+   "sub": 3.3387312319284668
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 762,
+   "shm": 2044
+  },
+  "excluded_discovery_ms_per_msg": 1.4910644042727645
+ },
+ "fastdds_udp_1000": {
+  "run": "fastdds_udp_1000",
+  "msgs_in_window": 8000.171802323162,
+  "received_in_window": 9514,
+  "sent_in_bracket": 9515,
+  "lat_ms": {
+   "p50": 0.122513,
+   "p99": 0.256772,
+   "min": 0.063716
+  },
+  "publish_call_ms": {
+   "p50": 0.078964,
+   "p99": 0.12133
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0036582326022880046,
+    "user_copy": 0.0001075950765378826,
+    "mw_logic": 0.0273291494406224,
+    "alloc_zero": 0.00016139261480682392,
+    "kernel_copy": 0.0013449384567235322,
+    "kernel_net_tx": 0.03281649834405433,
+    "kernel_net_rx": 0.011082292883401896,
+    "sched": 0.014041157488193639,
+    "syscall": 0.01850635316451584,
+    "app_other": 0.004196207984977421
+   },
+   "sub": {
+    "serialize": 0.0016615937517456653,
+    "user_copy": 0.00027693229195761105,
+    "mw_logic": 0.03229030524225765,
+    "alloc_zero": 0.0016615937517456653,
+    "kernel_copy": 0.0013846614597880546,
+    "kernel_net_tx": 0.013569682305922908,
+    "kernel_net_rx": 0.008584901050685953,
+    "sched": 0.007698717716421605,
+    "syscall": 0.010744972927955298,
+    "app_other": 0.0064248291734165875
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 1.0561288478346194,
+   "sub": 1.0258307492181629
+  },
+  "syscalls_per_msg": {
+   "pub": 8.767436716750485,
+   "sub": 5.185388642273095
+  },
+  "ctxsw_per_msg": {
+   "pub": 3.0310599071082893,
+   "sub": 2.339949748899632
+  },
+  "transport_samples": {
+   "udp": 663,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_udpgso_1000000": {
+  "run": "raw_udpgso_1000000",
+  "msgs_in_window": 399.6668472825989,
+  "received_in_window": 470,
+  "sent_in_bracket": 470,
+  "lat_ms": {
+   "p50": 0.670643,
+   "p99": 0.723069,
+   "min": 0.507911
+  },
+  "publish_call_ms": {
+   "p50": 0.641169,
+   "p99": 0.693183
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.14973034147816922,
+    "kernel_copy": 0.2082187561180786,
+    "kernel_net_tx": 0.15674895123495844,
+    "kernel_net_rx": 0.07252563415348798,
+    "sched": 0.030413975612753042,
+    "syscall": 0.045620963419129544,
+    "app_other": 0.0011697682927981944
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.1369360515442053,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.011737375846646175,
+    "kernel_copy": 0.16041080323749757,
+    "kernel_net_tx": 0.035212127539938534,
+    "kernel_net_rx": 0.05868687923323089,
+    "sched": 0.0156498344621949,
+    "syscall": 0.06259933784877962,
+    "app_other": 0.00782491723109745
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9722560449153568,
+   "sub": 0.2906904342204403
+  },
+  "syscalls_per_msg": {
+   "pub": 19.015837945212766,
+   "sub": 31.99664942676064
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0033356600039893,
+   "sub": 5.424517982265957
+  },
+  "transport_samples": {
+   "udp": 538,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_udpgso_1000": {
+  "run": "raw_udpgso_1000",
+  "msgs_in_window": 8000.443844686754,
+  "received_in_window": 9470,
+  "sent_in_bracket": 9470,
+  "lat_ms": {
+   "p50": 0.072987,
+   "p99": 0.120689,
+   "min": 0.009748
+  },
+  "publish_call_ms": {
+   "p50": 0.019158,
+   "p99": 0.05606
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0007719934256762534,
+    "kernel_net_tx": 0.01654271626449112,
+    "kernel_net_rx": 0.006341374568054949,
+    "sched": 0.004466533391412608,
+    "syscall": 0.004245963841219393,
+    "app_other": 0.00033085432528982286
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.00026370974280528597,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0006329033827326867,
+    "kernel_net_tx": 0.00859693761545233,
+    "kernel_net_rx": 0.0037446783478350585,
+    "sched": 0.004061130039201403,
+    "syscall": 0.005221452907544669,
+    "app_other": 0.0006329033827326867
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 1.0303362378418948,
+   "sub": 1.0772298271529814
+  },
+  "syscalls_per_msg": {
+   "pub": 2.0003890172454066,
+   "sub": 3.0002085466721757
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0001945086227033,
+   "sub": 1.0000695155573918
+  },
+  "transport_samples": {
+   "udp": 302,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_udp_6220800": {
+  "run": "fastdds_udp_6220800",
+  "msgs_in_window": 80.61505311629908,
+  "received_in_window": 95,
+  "sent_in_bracket": 95,
+  "lat_ms": {
+   "p50": 20.636394,
+   "p99": 26.457642,
+   "min": 12.272663
+  },
+  "publish_call_ms": {
+   "p50": 18.824103,
+   "p99": 24.665885
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 1.2115394803291708,
+    "user_copy": 1.9163292741745097,
+    "mw_logic": 0.5882956130444547,
+    "alloc_zero": 0.13979301696105834,
+    "kernel_copy": 1.9629269464948633,
+    "kernel_net_tx": 7.636193551497667,
+    "kernel_net_rx": 5.073321573878364,
+    "sched": 0.12231888984092606,
+    "syscall": 0.3727813785628219,
+    "app_other": 0.005824709040044098
+   },
+   "sub": {
+    "serialize": 1.5450159017245362,
+    "user_copy": 0.6502405054020562,
+    "mw_logic": 0.6391252830874912,
+    "alloc_zero": 0.01667283347184756,
+    "kernel_copy": 1.5950344021400797,
+    "kernel_net_tx": 0.21674683513401816,
+    "kernel_net_rx": 2.9010730241015,
+    "sched": 0.3112262248078209,
+    "syscall": 0.2834381690214083,
+    "app_other": 0.03890327810097765
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9680287180991398,
+   "sub": 1.0145520198810352
+  },
+  "syscalls_per_msg": {
+   "pub": 207.0332940911447,
+   "sub": 128.00338895904866
+  },
+  "ctxsw_per_msg": {
+   "pub": 7.182281442706579,
+   "sub": 104.43458975154867
+  },
+  "transport_samples": {
+   "udp": 3308,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_tcp_1000000": {
+  "run": "fastdds_tcp_1000000",
+  "msgs_in_window": 399.6679826118611,
+  "received_in_window": 471,
+  "sent_in_bracket": 471,
+  "lat_ms": {
+   "p50": 1.97446,
+   "p99": 6.014461,
+   "min": 1.460878
+  },
+  "publish_call_ms": {
+   "p50": 1.605151,
+   "p99": 5.594082
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.18631089614279797,
+    "user_copy": 0.3124468444630761,
+    "mw_logic": 0.15622342223153893,
+    "alloc_zero": 0.17473879079231375,
+    "kernel_copy": 0.15738063276658737,
+    "kernel_net_tx": 0.3899799503113226,
+    "kernel_net_rx": 0.18631089614279797,
+    "sched": 0.07984752691834185,
+    "syscall": 0.09141963226882625,
+    "app_other": 0.0057860526752421685
+   },
+   "sub": {
+    "serialize": 0.22037822867403611,
+    "user_copy": 0.1664813792700604,
+    "mw_logic": 0.21199427432230658,
+    "alloc_zero": 0.004790831058131222,
+    "kernel_copy": 0.14492263950846976,
+    "kernel_net_tx": 0.16887679479912596,
+    "kernel_net_rx": 0.5521432794496269,
+    "sched": 0.12456160751141193,
+    "syscall": 0.16887679479912596,
+    "app_other": 0.022756447526123307
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.02388353232460032,
+    "sched": 0.0022746221261524114,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9828039312039317,
+   "sub": 0.949573090160137
+  },
+  "syscalls_per_msg": {
+   "pub": 30.03242822094347,
+   "sub": 88.16568134811172
+  },
+  "ctxsw_per_msg": {
+   "pub": 6.0675363189026,
+   "sub": 38.424393917273086
+  },
+  "transport_samples": {
+   "udp": 1,
+   "tcp": 1277,
+   "shm": 11
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_tcp_1000": {
+  "run": "cyclone_tcp_1000",
+  "msgs_in_window": 8000.440689323603,
+  "received_in_window": 9479,
+  "sent_in_bracket": 9479,
+  "lat_ms": {
+   "p50": 0.264093,
+   "p99": 0.323129,
+   "min": 0.073513
+  },
+  "publish_call_ms": {
+   "p50": 0.07651,
+   "p99": 0.112454
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.007423980218325444,
+    "user_copy": 0.00012477277677857862,
+    "mw_logic": 0.01840398457484032,
+    "alloc_zero": 0.0016220460981215218,
+    "kernel_copy": 0.0010605686026179187,
+    "kernel_net_tx": 0.033875808895384406,
+    "kernel_net_rx": 0.008858867151279103,
+    "sched": 0.007923071325439762,
+    "syscall": 0.009919435753897012,
+    "app_other": 0.0070496618879897065
+   },
+   "sub": {
+    "serialize": 0.00733778420872267,
+    "user_copy": 0.0,
+    "mw_logic": 0.027905004180617032,
+    "alloc_zero": 0.004766881712235887,
+    "kernel_copy": 0.0009640884361825384,
+    "kernel_net_tx": 0.02367372715514914,
+    "kernel_net_rx": 0.025923266839575104,
+    "sched": 0.015586096384951006,
+    "syscall": 0.02217403403219849,
+    "app_other": 0.017353591851285693
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9106990163535825,
+   "sub": 1.0607678376156557
+  },
+  "syscalls_per_msg": {
+   "pub": 2.024638470430241,
+   "sub": 6.005294191370596
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0116942696420774,
+   "sub": 2.001889723571474
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 890,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "iox2_tunnel_65536": {
+  "run": "iox2_tunnel_65536",
+  "msgs_in_window": 4000.2427748691503,
+  "received_in_window": 4647,
+  "sent_in_bracket": 4736,
+  "lat_ms": {
+   "p50": 1.728336,
+   "p99": 3.118134,
+   "min": 0.654134
+  },
+  "publish_call_ms": {
+   "p50": 0.050876,
+   "p99": 0.074433
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0028653016169636193,
+    "user_copy": 0.05704555037409423,
+    "mw_logic": 0.27090124378564406,
+    "alloc_zero": 0.09195013370801418,
+    "kernel_copy": 0.01549867692812143,
+    "kernel_net_tx": 0.08973603700399692,
+    "kernel_net_rx": 0.0362069931598129,
+    "sched": 0.033732414490617056,
+    "syscall": 0.08153085510087416,
+    "app_other": 0.0028653016169636193
+   },
+   "sub": {
+    "serialize": 0.02050225407680232,
+    "user_copy": 0.07038273808073042,
+    "mw_logic": 0.34678812688443833,
+    "alloc_zero": 0.10413644906083043,
+    "kernel_copy": 0.015251676813231016,
+    "kernel_net_tx": 0.08250907128469229,
+    "kernel_net_rx": 0.030378339882091144,
+    "sched": 0.05050555272578152,
+    "syscall": 0.22114931379184383,
+    "app_other": 0.022252446497992746
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.8724581592598549,
+   "sub": 0.9089385211359762
+  },
+  "syscalls_per_msg": {
+   "pub": 308.5820210100568,
+   "sub": 391.98520896054646
+  },
+  "ctxsw_per_msg": {
+   "pub": 3.0750633629736064,
+   "sub": 4.34973599835304
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 1247,
+   "shm": 2032
+  },
+  "excluded_discovery_ms_per_msg": 2.966176581535581
+ },
+ "raw_udp_1000": {
+  "run": "raw_udp_1000",
+  "msgs_in_window": 7999.985774410367,
+  "received_in_window": 9432,
+  "sent_in_bracket": 9432,
+  "lat_ms": {
+   "p50": 0.04446,
+   "p99": 0.10273,
+   "min": 0.0149
+  },
+  "publish_call_ms": {
+   "p50": 0.03174,
+   "p99": 0.057737
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0005571942589888607,
+    "kernel_net_tx": 0.025630935913487758,
+    "kernel_net_rx": 0.010029496661799489,
+    "sched": 0.00746640307045075,
+    "syscall": 0.007354964218652978,
+    "app_other": 0.0002785971294944303
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.000360338719045658,
+    "kernel_net_tx": 0.0059198503843215355,
+    "kernel_net_rx": 0.0009780622374096432,
+    "sched": 0.002882709752365261,
+    "syscall": 0.004169633748956899,
+    "app_other": 0.00015443087959099628
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 1.0197243132105427,
+   "sub": 1.1037647416962582
+  },
+  "syscalls_per_msg": {
+   "pub": 2.000503557292833,
+   "sub": 2.000503557292833
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0003767788686917,
+   "sub": 1.0003767788686917
+  },
+  "transport_samples": {
+   "udp": 409,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_udp_1000": {
+  "run": "cyclone_udp_1000",
+  "msgs_in_window": 7999.770155895333,
+  "received_in_window": 9458,
+  "sent_in_bracket": 9458,
+  "lat_ms": {
+   "p50": 0.212876,
+   "p99": 0.281152,
+   "min": 0.072077
+  },
+  "publish_call_ms": {
+   "p50": 0.050206,
+   "p99": 0.104947
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.008997142883182404,
+    "user_copy": 0.0,
+    "mw_logic": 0.01326202230183376,
+    "alloc_zero": 0.0010516141032291108,
+    "kernel_copy": 0.0008763450860242591,
+    "kernel_net_tx": 0.021967050156341494,
+    "kernel_net_rx": 0.007828682768483398,
+    "sched": 0.004965955487470803,
+    "syscall": 0.007186029705398938,
+    "app_other": 0.003855918378506735
+   },
+   "sub": {
+    "serialize": 0.011591484052415852,
+    "user_copy": 0.0,
+    "mw_logic": 0.030224523837607986,
+    "alloc_zero": 0.0054707471462336656,
+    "kernel_copy": 0.0008666530132647382,
+    "kernel_net_tx": 0.007745711306053612,
+    "kernel_net_rx": 0.019878853491759985,
+    "sched": 0.012458137065680582,
+    "syscall": 0.01744139189195286,
+    "app_other": 0.016087246558726676
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9725618191884748,
+   "sub": 1.0490008595435019
+  },
+  "syscalls_per_msg": {
+   "pub": 2.024808173777728,
+   "sub": 4.005490079785143
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0119040725231947,
+   "sub": 2.0023075273226105
+  },
+  "transport_samples": {
+   "udp": 735,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_udpgso_65536": {
+  "run": "raw_udpgso_65536",
+  "msgs_in_window": 4000.644458469799,
+  "received_in_window": 4737,
+  "sent_in_bracket": 4737,
+  "lat_ms": {
+   "p50": 0.146483,
+   "p99": 0.172853,
+   "min": 0.090931
+  },
+  "publish_call_ms": {
+   "p50": 0.068667,
+   "p99": 0.095713
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.011355993912796746,
+    "kernel_copy": 0.01290453853726903,
+    "kernel_net_tx": 0.03406798173839021,
+    "kernel_net_rx": 0.016517809327704355,
+    "sched": 0.003097089248944568,
+    "syscall": 0.009807449288324466,
+    "app_other": 0.0
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.009568393245402856,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0028501596901200025,
+    "kernel_copy": 0.008346896235351427,
+    "kernel_net_tx": 0.01058630742044571,
+    "kernel_net_rx": 0.009568393245402856,
+    "sched": 0.007939730565334285,
+    "syscall": 0.013029301440548566,
+    "app_other": 0.0006107485050257146
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.22011325440354657,
+   "sub": 0.5580941976556474
+  },
+  "syscalls_per_msg": {
+   "pub": 2.999516734008866,
+   "sub": 4.000355484256491
+  },
+  "ctxsw_per_msg": {
+   "pub": 0.9998389113362888,
+   "sub": 1.0000888710641227
+  },
+  "transport_samples": {
+   "udp": 198,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "zenoh_tcp_1000000": {
+  "run": "zenoh_tcp_1000000",
+  "msgs_in_window": 400.52521209772914,
+  "received_in_window": 473,
+  "sent_in_bracket": 473,
+  "lat_ms": {
+   "p50": 1.760961,
+   "p99": 1.867901,
+   "min": 1.180054
+  },
+  "publish_call_ms": {
+   "p50": 1.044018,
+   "p99": 1.117925
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.18666710974161457,
+    "user_copy": 0.16131725533225974,
+    "mw_logic": 0.11868340928016241,
+    "alloc_zero": 0.14518552979903376,
+    "kernel_copy": 0.1716876503179049,
+    "kernel_net_tx": 0.29037105959806603,
+    "kernel_net_rx": 0.10139941763742023,
+    "sched": 0.08757222432322649,
+    "syscall": 0.12214020760871085,
+    "app_other": 0.0023045322190322765
+   },
+   "sub": {
+    "serialize": 0.25781448885418085,
+    "user_copy": 0.13864690289491557,
+    "mw_logic": 0.1031257955416726,
+    "alloc_zero": 0.22687675019167935,
+    "kernel_copy": 0.1615637463486207,
+    "kernel_net_tx": 0.12145927030463674,
+    "kernel_net_rx": 0.17760553676621404,
+    "sched": 0.09968826902361683,
+    "syscall": 0.15354285113982397,
+    "app_other": 0.01718763259027876
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9849087015277498,
+   "sub": 0.9904303967783086
+  },
+  "syscalls_per_msg": {
+   "pub": 48.93574588562368,
+   "sub": 61.38190370398256
+  },
+  "ctxsw_per_msg": {
+   "pub": 15.567059979431818,
+   "sub": 19.24473108604017
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 790,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_udp_1000000": {
+  "run": "fastdds_udp_1000000",
+  "msgs_in_window": 400.2949698153221,
+  "received_in_window": 472,
+  "sent_in_bracket": 472,
+  "lat_ms": {
+   "p50": 3.657142,
+   "p99": 3.712435,
+   "min": 2.226145
+  },
+  "publish_call_ms": {
+   "p50": 3.249442,
+   "p99": 3.301488
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.2364075764063124,
+    "user_copy": 0.34005424783568067,
+    "mw_logic": 0.16303970786642294,
+    "alloc_zero": 0.015139401444739239,
+    "kernel_copy": 0.2946360435014628,
+    "kernel_net_tx": 1.2845199841190094,
+    "kernel_net_rx": 0.878085283794872,
+    "sched": 0.033772510915187515,
+    "syscall": 0.09665925537795053,
+    "app_other": 0.003493708025709054
+   },
+   "sub": {
+    "serialize": 0.24120679629927003,
+    "user_copy": 0.12724211731383553,
+    "mw_logic": 0.12834857050786894,
+    "alloc_zero": 0.007745172358233455,
+    "kernel_copy": 0.23456807713506997,
+    "kernel_net_tx": 0.06528073844796761,
+    "kernel_net_rx": 0.5587588629868465,
+    "sched": 0.06306783205990092,
+    "syscall": 0.07302591080620106,
+    "app_other": 0.03430004901503385
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9750640319540317,
+   "sub": 1.0262790004398352
+  },
+  "syscalls_per_msg": {
+   "pub": 39.63327345162341,
+   "sub": 26.073272928748413
+  },
+  "ctxsw_per_msg": {
+   "pub": 3.807192482841102,
+   "sub": 18.951025049102757
+  },
+  "transport_samples": {
+   "udp": 2794,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_tcp_1000": {
+  "run": "raw_tcp_1000",
+  "msgs_in_window": 8000.455062404757,
+  "received_in_window": 9474,
+  "sent_in_bracket": 9474,
+  "lat_ms": {
+   "p50": 0.115774,
+   "p99": 0.15274,
+   "min": 0.022503
+  },
+  "publish_call_ms": {
+   "p50": 0.03854,
+   "p99": 0.066147
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.00015317983418806978,
+    "kernel_copy": 0.0006127193367522792,
+    "kernel_net_tx": 0.02261955551510511,
+    "kernel_net_rx": 0.008884430382908051,
+    "sched": 0.004289035357265956,
+    "syscall": 0.008680190603990624,
+    "app_other": 0.0004595395025642095
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 5.961953028934879e-05,
+    "kernel_copy": 0.0004769562423147904,
+    "kernel_net_tx": 0.00023847812115739515,
+    "kernel_net_rx": 0.03803726032460462,
+    "sched": 0.005067660074594649,
+    "syscall": 0.006021572559224235,
+    "app_other": 0.000298097651446744
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 1.1127141004697043,
+   "sub": 0.9529615579629792
+  },
+  "syscalls_per_msg": {
+   "pub": 2.0001362266498575,
+   "sub": 2.0003862124299663
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0000681133249287,
+   "sub": 1.0001931062149831
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 1152,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_tcp_6220800": {
+  "run": "cyclone_tcp_6220800",
+  "msgs_in_window": 80.44636626598253,
+  "received_in_window": 95,
+  "sent_in_bracket": 95,
+  "lat_ms": {
+   "p50": 16.117523,
+   "p99": 30.693939,
+   "min": 11.852473
+  },
+  "publish_call_ms": {
+   "p50": 13.487837,
+   "p99": 20.498421
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 1.1059903953479397,
+    "user_copy": 0.00576036664243719,
+    "mw_logic": 0.9792623292143228,
+    "alloc_zero": 1.244239194766431,
+    "kernel_copy": 1.244239194766431,
+    "kernel_net_tx": 5.754606275794679,
+    "kernel_net_rx": 2.626727188951376,
+    "sched": 0.34562199854623105,
+    "syscall": 0.9504604960021372,
+    "app_other": 0.02304146656974876
+   },
+   "sub": {
+    "serialize": 2.4244512050184612,
+    "user_copy": 0.0,
+    "mw_logic": 1.189353421329803,
+    "alloc_zero": 0.1200789511919514,
+    "kernel_copy": 1.1950714666246578,
+    "kernel_net_tx": 0.7204737071517101,
+    "kernel_net_rx": 5.169112946548713,
+    "sched": 0.7090376165620005,
+    "syscall": 2.630300835633239,
+    "app_other": 0.01715413588456449
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9808939668277573,
+   "sub": 0.9881539223494302
+  },
+  "syscalls_per_msg": {
+   "pub": 620.7489824324894,
+   "sub": 1448.0952391911894
+  },
+  "ctxsw_per_msg": {
+   "pub": 77.59206897377894,
+   "sub": 79.8171539379421
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 2787,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "zenoh_tcp_1000": {
+  "run": "zenoh_tcp_1000",
+  "msgs_in_window": 8000.07819862703,
+  "received_in_window": 9451,
+  "sent_in_bracket": 9451,
+  "lat_ms": {
+   "p50": 0.216566,
+   "p99": 0.426033,
+   "min": 0.101009
+  },
+  "publish_call_ms": {
+   "p50": 0.039103,
+   "p99": 0.06947
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.004847164435361492,
+    "user_copy": 0.000660976968458385,
+    "mw_logic": 0.03503177932829448,
+    "alloc_zero": 0.0029743963580627295,
+    "kernel_copy": 0.0012668725228785708,
+    "kernel_net_tx": 0.04918770273611099,
+    "kernel_net_rx": 0.012172992502441898,
+    "sched": 0.021096181576630194,
+    "syscall": 0.020269960366057195,
+    "app_other": 0.005397978575743483
+   },
+   "sub": {
+    "serialize": 0.0020015583039635354,
+    "user_copy": 0.0007698301169090527,
+    "mw_logic": 0.025455715865792865,
+    "alloc_zero": 0.005183522787187626,
+    "kernel_copy": 0.0006158640935272421,
+    "kernel_net_tx": 0.025250427834617114,
+    "kernel_net_rx": 0.004311048654690695,
+    "sched": 0.018937820875962748,
+    "syscall": 0.028021816255489766,
+    "app_other": 0.011547451753635765
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 1.0315239338102489,
+   "sub": 1.1070844522810401
+  },
+  "syscalls_per_msg": {
+   "pub": 5.053325604609473,
+   "sub": 12.029882409964026
+  },
+  "ctxsw_per_msg": {
+   "pub": 2.0047304041043543,
+   "sub": 4.002710874188155
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 618,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_tcp_65536": {
+  "run": "fastdds_tcp_65536",
+  "msgs_in_window": 3999.4875606875853,
+  "received_in_window": 4729,
+  "sent_in_bracket": 4729,
+  "lat_ms": {
+   "p50": 0.437706,
+   "p99": 0.495773,
+   "min": 0.217937
+  },
+  "publish_call_ms": {
+   "p50": 0.185183,
+   "p99": 0.229836
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.008418663983681265,
+    "user_copy": 0.021811993048628787,
+    "mw_logic": 0.07098464404422185,
+    "alloc_zero": 0.0045919985365534205,
+    "kernel_copy": 0.008609997256037658,
+    "kernel_net_tx": 0.06333131314996598,
+    "kernel_net_rx": 0.03654465502007095,
+    "sched": 0.022385992865697972,
+    "syscall": 0.02908265739817171,
+    "app_other": 0.0028699990853458886
+   },
+   "sub": {
+    "serialize": 0.012920465773908447,
+    "user_copy": 0.005921880146374708,
+    "mw_logic": 0.059487977834036754,
+    "alloc_zero": 0.007267761997823505,
+    "kernel_copy": 0.009151996589851817,
+    "kernel_net_tx": 0.07160091449707581,
+    "kernel_net_rx": 0.053566097687662094,
+    "sched": 0.03956892643259473,
+    "syscall": 0.040914808284043515,
+    "app_other": 0.016419758587675314
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.593996344648846,
+   "sub": 0.4222185783509057
+  },
+  "syscalls_per_msg": {
+   "pub": 7.355192272417689,
+   "sub": 14.152563082423717
+  },
+  "ctxsw_per_msg": {
+   "pub": 2.6920948838128043,
+   "sub": 3.774983612501692
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 689,
+   "shm": 16
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_tcp_1000000": {
+  "run": "cyclone_tcp_1000000",
+  "msgs_in_window": 400.18191478788987,
+  "received_in_window": 473,
+  "sent_in_bracket": 473,
+  "lat_ms": {
+   "p50": 2.88311,
+   "p99": 4.095364,
+   "min": 2.471187
+  },
+  "publish_call_ms": {
+   "p50": 2.240153,
+   "p99": 2.542102
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.1901778284871228,
+    "user_copy": 0.0,
+    "mw_logic": 0.167873021442337,
+    "alloc_zero": 0.18196026799693857,
+    "kernel_copy": 0.16904695865522051,
+    "kernel_net_tx": 0.9274103981779382,
+    "kernel_net_rx": 0.4460961408957213,
+    "sched": 0.03052236753497029,
+    "syscall": 0.15495971210061882,
+    "app_other": 0.007043623277300839
+   },
+   "sub": {
+    "serialize": 0.3410537810604232,
+    "user_copy": 0.0,
+    "mw_logic": 0.23554793512086836,
+    "alloc_zero": 0.2870740459285579,
+    "kernel_copy": 0.2048776310686722,
+    "kernel_net_tx": 0.12268121620878585,
+    "kernel_net_rx": 0.8808511323790792,
+    "sched": 0.15948558107142177,
+    "syscall": 0.4428791905137175,
+    "app_other": 0.01717537026923
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9675564101667997,
+   "sub": 0.9258552454564015
+  },
+  "syscalls_per_msg": {
+   "pub": 77.13492004345348,
+   "sub": 235.9401974725552
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.4318488138168604,
+   "sub": 10.630165539226743
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 2267,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_tcp_65536": {
+  "run": "raw_tcp_65536",
+  "msgs_in_window": 4000.6479719554186,
+  "received_in_window": 4722,
+  "sent_in_bracket": 4722,
+  "lat_ms": {
+   "p50": 0.160823,
+   "p99": 0.18822,
+   "min": 0.08481
+  },
+  "publish_call_ms": {
+   "p50": 0.083064,
+   "p99": 0.10979
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.006929046254743728,
+    "kernel_copy": 0.008818786142401109,
+    "kernel_net_tx": 0.044723844007891284,
+    "kernel_net_rx": 0.023936705243660126,
+    "sched": 0.009448699438286901,
+    "syscall": 0.008188872846515316,
+    "app_other": 0.0006299132958857933
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.007983437278056137,
+    "kernel_net_tx": 0.0003991718639028068,
+    "kernel_net_rx": 0.049098139260045345,
+    "sched": 0.002794203047319648,
+    "syscall": 0.005987577958542104,
+    "app_other": 0.0003991718639028068
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.1803713303396946,
+   "sub": 0.28463503932042356
+  },
+  "syscalls_per_msg": {
+   "pub": 2.0001759855138714,
+   "sub": 2.0001759855138714
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0000879927569357,
+   "sub": 1.0000879927569357
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 265,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_udpgso_6220800": {
+  "run": "raw_udpgso_6220800",
+  "msgs_in_window": 79.91819821487256,
+  "received_in_window": 94,
+  "sent_in_bracket": 94,
+  "lat_ms": {
+   "p50": 3.800321,
+   "p99": 3.976834,
+   "min": 3.523215
+  },
+  "publish_call_ms": {
+   "p50": 3.783761,
+   "p99": 3.956058
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.8836091919338731,
+    "kernel_copy": 1.2763243883489237,
+    "kernel_net_tx": 0.7969808397834942,
+    "kernel_net_rx": 0.40426564336843773,
+    "sched": 0.184807151254143,
+    "syscall": 0.2541098329744466,
+    "app_other": 0.011550446953383944
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.8694095899567543,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.09151679894281613,
+    "kernel_copy": 0.9037283895603102,
+    "kernel_net_tx": 0.2573909970266701,
+    "kernel_net_rx": 0.34318799603556005,
+    "sched": 0.10295639881066813,
+    "syscall": 0.4690235945819326,
+    "app_other": 0.017159399801778018
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.984836517628521,
+   "sub": 0.99437935644855
+  },
+  "syscalls_per_msg": {
+   "pub": 113.11566328978724,
+   "sub": 205.2098316319149
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.1261515150531916,
+   "sub": 36.424745114664894
+  },
+  "transport_samples": {
+   "udp": 773,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_udp_65536": {
+  "run": "fastdds_udp_65536",
+  "msgs_in_window": 4000.0615808972757,
+  "received_in_window": 4728,
+  "sent_in_bracket": 4728,
+  "lat_ms": {
+   "p50": 0.537112,
+   "p99": 0.583753,
+   "min": 0.317531
+  },
+  "publish_call_ms": {
+   "p50": 0.310203,
+   "p99": 0.3286
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.013474368564098617,
+    "user_copy": 0.02542554763834252,
+    "mw_logic": 0.05483482163476682,
+    "alloc_zero": 0.00011716842229650949,
+    "kernel_copy": 0.022027663391743772,
+    "kernel_net_tx": 0.12993978032682701,
+    "kernel_net_rx": 0.08447843247578314,
+    "sched": 0.018278273878255504,
+    "syscall": 0.021793326547150757,
+    "app_other": 0.0026948737128197177
+   },
+   "sub": {
+    "serialize": 0.005022532619622291,
+    "user_copy": 0.0035157728337356035,
+    "mw_logic": 0.056754618601731976,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0045202793576600625,
+    "kernel_net_tx": 0.0662974305790144,
+    "kernel_net_rx": 0.04871856641033626,
+    "sched": 0.03716674138520493,
+    "syscall": 0.03565998159931823,
+    "app_other": 0.005022532619622291
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9698428371960369,
+   "sub": 0.2262503077946677
+  },
+  "syscalls_per_msg": {
+   "pub": 8.354371382578522,
+   "sub": 7.344636927666958
+  },
+  "ctxsw_per_msg": {
+   "pub": 2.3394639834271893,
+   "sub": 2.6704588876863897
+  },
+  "transport_samples": {
+   "udp": 1872,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "zenoh_tcp_65536": {
+  "run": "zenoh_tcp_65536",
+  "msgs_in_window": 4000.1831301908337,
+  "received_in_window": 4737,
+  "sent_in_bracket": 4737,
+  "lat_ms": {
+   "p50": 0.460759,
+   "p99": 0.512456,
+   "min": 0.274854
+  },
+  "publish_call_ms": {
+   "p50": 0.063606,
+   "p99": 0.091224
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.01147356953834143,
+    "user_copy": 0.004172207104851433,
+    "mw_logic": 0.04519891030255729,
+    "alloc_zero": 0.006258310657277149,
+    "kernel_copy": 0.006258310657277149,
+    "kernel_net_tx": 0.07892425106677275,
+    "kernel_net_rx": 0.02572861047991715,
+    "sched": 0.018079564121022854,
+    "syscall": 0.024337874778299996,
+    "app_other": 0.0013907357016171437
+   },
+   "sub": {
+    "serialize": 0.031879285216904474,
+    "user_copy": 0.006083833056661143,
+    "mw_logic": 0.02579545216024329,
+    "alloc_zero": 0.014357846013720288,
+    "kernel_copy": 0.000973413289065783,
+    "kernel_net_tx": 0.0413700647852958,
+    "kernel_net_rx": 0.00413700647852958,
+    "sched": 0.035529585050901154,
+    "syscall": 0.04380359800796023,
+    "app_other": 0.05013078438688777
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.3268241465970945,
+   "sub": 0.4669404187602146
+  },
+  "syscalls_per_msg": {
+   "pub": 6.063472398785624,
+   "sub": 15.18630473227908
+  },
+  "ctxsw_per_msg": {
+   "pub": 2.0094080041821827,
+   "sub": 4.105312048355288
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 270,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_udp_1000000": {
+  "run": "cyclone_udp_1000000",
+  "msgs_in_window": 399.9315610535532,
+  "received_in_window": 471,
+  "sent_in_bracket": 471,
+  "lat_ms": {
+   "p50": 4.158041,
+   "p99": 5.336629,
+   "min": 2.426117
+  },
+  "publish_call_ms": {
+   "p50": 3.583972,
+   "p99": 3.686014
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.1941120501001036,
+    "user_copy": 0.0,
+    "mw_logic": 0.15903155911815747,
+    "alloc_zero": 0.004677398797592854,
+    "kernel_copy": 0.3812080020038179,
+    "kernel_net_tx": 1.5306787565122324,
+    "kernel_net_rx": 1.1330998587168555,
+    "sched": 0.04794333767532673,
+    "syscall": 0.1391526142283877,
+    "app_other": 0.012862846693380354
+   },
+   "sub": {
+    "serialize": 0.3999570200436534,
+    "user_copy": 0.0,
+    "mw_logic": 0.18529082284508208,
+    "alloc_zero": 0.279066056358141,
+    "kernel_copy": 0.3265185841599303,
+    "kernel_net_tx": 0.03502448480608255,
+    "kernel_net_rx": 0.8371981690744223,
+    "sched": 0.13105936250018016,
+    "syscall": 0.2587292587288029,
+    "app_other": 0.012428042995706719
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9719603200992226,
+   "sub": 1.0059650255317016
+  },
+  "syscalls_per_msg": {
+   "pub": 77.20570969357776,
+   "sub": 78.19337868114013
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.4427468501860405,
+   "sub": 69.81694549548462
+  },
+  "transport_samples": {
+   "udp": 3630,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_udp_65536": {
+  "run": "cyclone_udp_65536",
+  "msgs_in_window": 4000.7446947597123,
+  "received_in_window": 4729,
+  "sent_in_bracket": 4729,
+  "lat_ms": {
+   "p50": 0.460536,
+   "p99": 0.525166,
+   "min": 0.295751
+  },
+  "publish_call_ms": {
+   "p50": 0.291422,
+   "p99": 0.352429
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.019158134390914967,
+    "user_copy": 0.0,
+    "mw_logic": 0.026342434787508008,
+    "alloc_zero": 0.00171054771347455,
+    "kernel_copy": 0.02269326633209567,
+    "kernel_net_tx": 0.11848393828666882,
+    "kernel_net_rx": 0.07800097573443943,
+    "sched": 0.0071843003965931015,
+    "syscall": 0.014596673821649524,
+    "app_other": 0.004105314512338917
+   },
+   "sub": {
+    "serialize": 0.031620484212950335,
+    "user_copy": 0.0,
+    "mw_logic": 0.037492859852498395,
+    "alloc_zero": 0.005759445338787393,
+    "kernel_copy": 0.02123089654298099,
+    "kernel_net_tx": 0.013664566392025032,
+    "kernel_net_rx": 0.07125901977989918,
+    "sched": 0.019536942031572947,
+    "syscall": 0.027103272182528868,
+    "app_other": 0.019424011730812405
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9963085340197665,
+   "sub": 1.0060679158179342
+  },
+  "syscalls_per_msg": {
+   "pub": 6.088116552876639,
+   "sub": 8.008259072858506
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0358071599589764,
+   "sub": 3.397617453021807
+  },
+  "transport_samples": {
+   "udp": 2583,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_udp_65536": {
+  "run": "raw_udp_65536",
+  "msgs_in_window": 4000.1515218411946,
+  "received_in_window": 4720,
+  "sent_in_bracket": 4720,
+  "lat_ms": {
+   "p50": 0.39124,
+   "p99": 0.438346,
+   "min": 0.192188
+  },
+  "publish_call_ms": {
+   "p50": 0.382836,
+   "p99": 0.425783
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.010938568692830351,
+    "kernel_net_tx": 0.16544585147905938,
+    "kernel_net_rx": 0.15040531952641756,
+    "sched": 0.06152944889717067,
+    "syscall": 0.015040531952641736,
+    "app_other": 0.0
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.032709157437831204,
+    "kernel_net_tx": 0.037519327649276964,
+    "kernel_net_rx": 0.060608144664216615,
+    "sched": 0.0307850893532529,
+    "syscall": 0.053873906368192545,
+    "app_other": 0.0028861021268674603
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.08310586387582061,
+   "sub": 0.11811681822344505
+  },
+  "syscalls_per_msg": {
+   "pub": 2.00042422300964,
+   "sub": 26.964978554200425
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.00021211150482,
+   "sub": 6.403007451130455
+  },
+  "transport_samples": {
+   "udp": 323,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_tcp_6220800": {
+  "run": "raw_tcp_6220800",
+  "msgs_in_window": 80.67096253319907,
+  "received_in_window": 95,
+  "sent_in_bracket": 95,
+  "lat_ms": {
+   "p50": 3.231009,
+   "p99": 3.609895,
+   "min": 3.086735
+  },
+  "publish_call_ms": {
+   "p50": 3.238966,
+   "p99": 3.624151
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.9413705960624064,
+    "kernel_copy": 1.0217315006043184,
+    "kernel_net_tx": 0.8552696269103579,
+    "kernel_net_rx": 0.3386638119980603,
+    "sched": 0.0803609045419127,
+    "syscall": 0.011480129220273241,
+    "app_other": 0.0
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 1.0868199686039395,
+    "kernel_net_tx": 0.005720105097915474,
+    "kernel_net_rx": 0.9552575513518848,
+    "sched": 0.08008147137081666,
+    "syscall": 0.16588304783954871,
+    "app_other": 0.0
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9816227215495031,
+   "sub": 0.985047957689738
+  },
+  "syscalls_per_msg": {
+   "pub": 1.9833654511578946,
+   "sub": 74.58693699760657
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0040787596486842,
+   "sub": 39.58053678466974
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 919,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_tcp_65536": {
+  "run": "cyclone_tcp_65536",
+  "msgs_in_window": 3999.981067679869,
+  "received_in_window": 4764,
+  "sent_in_bracket": 4764,
+  "lat_ms": {
+   "p50": 0.427736,
+   "p99": 0.488283,
+   "min": 0.294593
+  },
+  "publish_call_ms": {
+   "p50": 0.19787,
+   "p99": 0.241253
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.018796880410989633,
+    "user_copy": 0.0,
+    "mw_logic": 0.03289454071923184,
+    "alloc_zero": 0.014097660308242225,
+    "kernel_copy": 0.01174805025686852,
+    "kernel_net_tx": 0.07988674174670583,
+    "kernel_net_rx": 0.03759376082197924,
+    "sched": 0.005874025128434259,
+    "syscall": 0.015272465333929078,
+    "app_other": 0.003524415077060555
+   },
+   "sub": {
+    "serialize": 0.03914739533430291,
+    "user_copy": 0.0,
+    "mw_logic": 0.04316545643899684,
+    "alloc_zero": 0.005740087292419768,
+    "kernel_copy": 0.012857795535020314,
+    "kernel_net_tx": 0.03030766090397631,
+    "kernel_net_rx": 0.07232509988448935,
+    "sched": 0.02663400503682769,
+    "syscall": 0.04305065469314844,
+    "app_other": 0.02273074567798228
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.09672859743954478,
+   "sub": 0.9898563959966625
+  },
+  "syscalls_per_msg": {
+   "pub": 6.056778667218173,
+   "sub": 18.012335253824332
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0237548455136178,
+   "sub": 2.01025951471917
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 789,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_tcp_6220800": {
+  "run": "fastdds_tcp_6220800",
+  "msgs_in_window": 79.63231017618412,
+  "received_in_window": 94,
+  "sent_in_bracket": 94,
+  "lat_ms": {
+   "p50": 10.771018,
+   "p99": 15.090385,
+   "min": 9.762305
+  },
+  "publish_call_ms": {
+   "p50": 9.038227,
+   "p99": 13.411737
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 1.1953452966798714,
+    "user_copy": 2.1374893728807636,
+    "mw_logic": 0.6123936495305761,
+    "alloc_zero": 0.9421440762008859,
+    "kernel_copy": 1.042246884297229,
+    "kernel_net_tx": 1.7429665409716342,
+    "kernel_net_rx": 1.1894568962036158,
+    "sched": 0.24142441952647656,
+    "syscall": 0.3120852252415428,
+    "app_other": 0.01177680095251106
+   },
+   "sub": {
+    "serialize": 1.521590100030367,
+    "user_copy": 0.8726766750174202,
+    "mw_logic": 0.7272305625145178,
+    "alloc_zero": 0.005594081250111661,
+    "kernel_copy": 0.8950530000178668,
+    "kernel_net_tx": 0.8894589187677551,
+    "kernel_net_rx": 2.4893661562997047,
+    "sched": 0.6545075062630658,
+    "syscall": 0.990152381269764,
+    "app_other": 0.06712897500133995
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.04566456175149479,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.969375340884872,
+   "sub": 1.02037670954867
+  },
+  "syscalls_per_msg": {
+   "pub": 129.65842604787233,
+   "sub": 490.7053420093617
+  },
+  "ctxsw_per_msg": {
+   "pub": 14.75531725,
+   "sub": 256.6295006987234
+  },
+  "transport_samples": {
+   "udp": 1,
+   "tcp": 1420,
+   "shm": 4
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "iox2_tunnel_1000000": {
+  "run": "iox2_tunnel_1000000",
+  "msgs_in_window": 399.8507447199779,
+  "received_in_window": 473,
+  "sent_in_bracket": 473,
+  "lat_ms": {
+   "p50": 2.965871,
+   "p99": 3.949596,
+   "min": 1.963878
+  },
+  "publish_call_ms": {
+   "p50": 0.196189,
+   "p99": 0.24084
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.1413719422297995,
+    "user_copy": 0.6642043837520801,
+    "mw_logic": 2.250982562917523,
+    "alloc_zero": 1.0151967920467402,
+    "kernel_copy": 0.19012088782628198,
+    "kernel_net_tx": 0.3241804882166076,
+    "kernel_net_rx": 0.1377157713100633,
+    "sched": 0.10359150939252534,
+    "syscall": 0.4180222084898381,
+    "app_other": 0.02559319643815331
+   },
+   "sub": {
+    "serialize": 0.2631894585062523,
+    "user_copy": 0.7143713873741185,
+    "mw_logic": 2.5858061084576756,
+    "alloc_zero": 0.9363237878655579,
+    "kernel_copy": 0.20133387148404597,
+    "kernel_net_tx": 0.18920532500910356,
+    "kernel_net_rx": 0.1261368833394024,
+    "sched": 0.14311684840432204,
+    "syscall": 0.7022428408991767,
+    "app_other": 0.04851418589977005
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.932771949650835,
+   "sub": 0.9372856244851254
+  },
+  "syscalls_per_msg": {
+   "pub": 3315.974816874597,
+   "sub": 3707.918566059691
+  },
+  "ctxsw_per_msg": {
+   "pub": 16.49865627890724,
+   "sub": 18.70447935575978
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 835,
+   "shm": 2242
+  },
+  "excluded_discovery_ms_per_msg": 30.82762966685617
+ },
+ "raw_udp_6220800": {
+  "run": "raw_udp_6220800",
+  "msgs_in_window": 79.60195448292052,
+  "received_in_window": 94,
+  "sent_in_bracket": 94,
+  "lat_ms": {
+   "p50": 34.201688,
+   "p99": 36.719765,
+   "min": 16.736845
+  },
+  "publish_call_ms": {
+   "p50": 34.199065,
+   "p99": 36.713769
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 1.0894109373098837,
+    "kernel_net_tx": 14.444782057663977,
+    "kernel_net_rx": 10.847996740831485,
+    "sched": 7.274267740132535,
+    "syscall": 0.54182342913825,
+    "app_other": 0.0
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 2.569911439858142,
+    "kernel_net_tx": 4.1140881618552925,
+    "kernel_net_rx": 5.050628556423943,
+    "sched": 2.5922100206812067,
+    "syscall": 6.5056109551288115,
+    "app_other": 0.17281400137874586
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9906607667453989,
+   "sub": 1.0243247317136226
+  },
+  "syscalls_per_msg": {
+   "pub": 71.35503188202128,
+   "sub": 3119.1696436709203
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.1180629995598403,
+   "sub": 751.7528983894429
+  },
+  "transport_samples": {
+   "udp": 6426,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_tcp_1000000": {
+  "run": "raw_tcp_1000000",
+  "msgs_in_window": 399.75310924768223,
+  "received_in_window": 470,
+  "sent_in_bracket": 470,
+  "lat_ms": {
+   "p50": 0.559409,
+   "p99": 0.638933,
+   "min": 0.401396
+  },
+  "publish_call_ms": {
+   "p50": 0.578425,
+   "p99": 0.654823
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.17223843309584067,
+    "kernel_copy": 0.1418434154906924,
+    "kernel_net_tx": 0.17561565727419043,
+    "kernel_net_rx": 0.07429893192369577,
+    "sched": 0.02251482785566541,
+    "syscall": 0.01463463810618252,
+    "app_other": 0.0033772241783498113
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.167071144056931,
+    "kernel_net_tx": 0.002198304527064878,
+    "kernel_net_rx": 0.16926944858399584,
+    "sched": 0.013189827162389275,
+    "syscall": 0.025280502061246095,
+    "app_other": 0.001099152263532439
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 1.0100622418424094,
+   "sub": 1.0344962319189261
+  },
+  "syscalls_per_msg": {
+   "pub": 2.0012352161702127,
+   "sub": 9.560901245253191
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.003119152105319,
+   "sub": 4.84799231117234
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 810,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "raw_udp_1000000": {
+  "run": "raw_udp_1000000",
+  "msgs_in_window": 400.66237707905344,
+  "received_in_window": 472,
+  "sent_in_bracket": 472,
+  "lat_ms": {
+   "p50": 5.521816,
+   "p99": 5.984651,
+   "min": 3.404342
+  },
+  "publish_call_ms": {
+   "p50": 5.510652,
+   "p99": 5.984578
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.24720836804429164,
+    "kernel_net_tx": 2.6506230573637235,
+    "kernel_net_rx": 1.7853937692087356,
+    "sched": 0.7450585536890478,
+    "syscall": 0.10529245305590225,
+    "app_other": 0.004577932741560963
+   },
+   "sub": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.4935292626039096,
+    "kernel_net_tx": 0.6961704167856444,
+    "kernel_net_rx": 0.7996699310182477,
+    "sched": 0.433608491206083,
+    "syscall": 0.9184220052430239,
+    "app_other": 0.02287883998826056
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9912669859715149,
+   "sub": 1.0413227402892218
+  },
+  "syscalls_per_msg": {
+   "pub": 12.98350006787288,
+   "sub": 473.5383476311906
+  },
+  "ctxsw_per_msg": {
+   "pub": 1.0233054647881354,
+   "sub": 121.6934825661949
+  },
+  "transport_samples": {
+   "udp": 5179,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "zenoh_tcp_6220800": {
+  "run": "zenoh_tcp_6220800",
+  "msgs_in_window": 79.86125946375492,
+  "received_in_window": 94,
+  "sent_in_bracket": 94,
+  "lat_ms": {
+   "p50": 9.169244,
+   "p99": 14.066989,
+   "min": 8.716741
+  },
+  "publish_call_ms": {
+   "p50": 5.705295,
+   "p99": 6.029202
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 1.1634147837810205,
+    "user_copy": 0.9581062925255478,
+    "mw_logic": 0.35928985969707994,
+    "alloc_zero": 1.1291967019051083,
+    "kernel_copy": 1.106384647321167,
+    "kernel_net_tx": 1.5683287526459804,
+    "kernel_net_rx": 0.48475615990875925,
+    "sched": 0.39350794157299235,
+    "syscall": 0.5588953373065699,
+    "app_other": 0.011406027291970803
+   },
+   "sub": {
+    "serialize": 1.5493034312140415,
+    "user_copy": 0.8942670540463439,
+    "mw_logic": 0.47846135375727916,
+    "alloc_zero": 1.5379114942198207,
+    "kernel_copy": 0.9910985184972211,
+    "kernel_net_tx": 0.7119960621388097,
+    "kernel_net_rx": 0.922746896531896,
+    "sched": 0.4670694167630582,
+    "syscall": 0.7233879991330306,
+    "app_other": 0.05695968497110466
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9980172694741574,
+   "sub": 0.9992516829451537
+  },
+  "syscalls_per_msg": {
+   "pub": 290.2533738592021,
+   "sub": 391.3036209275266
+  },
+  "ctxsw_per_msg": {
+   "pub": 95.8036481189282,
+   "sub": 134.9089667799415
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 953,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "cyclone_udp_6220800": {
+  "run": "cyclone_udp_6220800",
+  "msgs_in_window": 79.57193665496268,
+  "received_in_window": 94,
+  "sent_in_bracket": 94,
+  "lat_ms": {
+   "p50": 24.686362,
+   "p99": 38.459201,
+   "min": 23.01617
+  },
+  "publish_call_ms": {
+   "p50": 21.978918,
+   "p99": 28.520133
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.9692635434996627,
+    "user_copy": 0.0,
+    "mw_logic": 0.916394622945136,
+    "alloc_zero": 0.07636621857876126,
+    "kernel_copy": 2.2439919613143773,
+    "kernel_net_tx": 10.421051673747625,
+    "kernel_net_rx": 6.943451566161098,
+    "sched": 0.49344325850891896,
+    "syscall": 1.2629797688025879,
+    "app_other": 0.0
+   },
+   "sub": {
+    "serialize": 2.41976120867019,
+    "user_copy": 0.0,
+    "mw_logic": 0.9973340116816258,
+    "alloc_zero": 0.13624781580350082,
+    "kernel_copy": 1.7930212559740726,
+    "kernel_net_tx": 0.11989807790708072,
+    "kernel_net_rx": 5.357264117393586,
+    "sched": 0.6757891663853656,
+    "syscall": 1.1281319148529856,
+    "app_other": 0.10354834001066064
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9724353992360462,
+   "sub": 1.0481637930492909
+  },
+  "syscalls_per_msg": {
+   "pub": 744.9611319256862,
+   "sub": 478.52297682672076
+  },
+  "ctxsw_per_msg": {
+   "pub": 140.23788372007712,
+   "sub": 465.8677614036436
+  },
+  "transport_samples": {
+   "udp": 4485,
+   "tcp": 0,
+   "shm": 0
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "fastdds_tcp_1000": {
+  "run": "fastdds_tcp_1000",
+  "msgs_in_window": 8000.5844828644695,
+  "received_in_window": 9449,
+  "sent_in_bracket": 9451,
+  "lat_ms": {
+   "p50": 0.15366,
+   "p99": 0.331997,
+   "min": 0.090994
+  },
+  "publish_call_ms": {
+   "p50": 0.09261,
+   "p99": 0.131414
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 0.0039013346854008418,
+    "user_copy": 0.0006310982579324899,
+    "mw_logic": 0.04389001521075931,
+    "alloc_zero": 0.0005737256890295363,
+    "kernel_copy": 0.0006884708268354436,
+    "kernel_net_tx": 0.0435457797973416,
+    "kernel_net_rx": 0.015203730759282661,
+    "sched": 0.01979353627151903,
+    "syscall": 0.021629458476413583,
+    "app_other": 0.004934040925654013
+   },
+   "sub": {
+    "serialize": 0.0017284628779990871,
+    "user_copy": 0.000216057859749886,
+    "mw_logic": 0.04002471851866624,
+    "alloc_zero": 0.0017284628779990871,
+    "kernel_copy": 0.00145839055331173,
+    "kernel_net_tx": 0.02430650922186233,
+    "kernel_net_rx": 0.014691934462992202,
+    "sched": 0.016096310551366486,
+    "syscall": 0.020741554535989134,
+    "app_other": 0.009560560293932456
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9902676922647752,
+   "sub": 1.0518330871665436
+  },
+  "syscalls_per_msg": {
+   "pub": 8.481380347314992,
+   "sub": 10.05689023999811
+  },
+  "ctxsw_per_msg": {
+   "pub": 3.2881347676965267,
+   "sub": 3.356754754295736
+  },
+  "transport_samples": {
+   "udp": 2,
+   "tcp": 870,
+   "shm": 10
+  },
+  "excluded_discovery_ms_per_msg": 0.0
+ },
+ "iox2_tunnel_6220800": {
+  "run": "iox2_tunnel_6220800",
+  "msgs_in_window": 80.22307484331238,
+  "received_in_window": 95,
+  "sent_in_bracket": 95,
+  "lat_ms": {
+   "p50": 12.357492,
+   "p99": 18.769686,
+   "min": 10.524054
+  },
+  "publish_call_ms": {
+   "p50": 1.754865,
+   "p99": 1.950688
+  },
+  "cpu_ms_per_msg": {
+   "pub": {
+    "serialize": 1.7490432944797225,
+    "user_copy": 3.8301083668945908,
+    "mw_logic": 11.229450846591577,
+    "alloc_zero": 5.087047954791835,
+    "kernel_copy": 1.2450816672567517,
+    "kernel_net_tx": 1.3221581514202643,
+    "kernel_net_rx": 0.6996173177918914,
+    "sched": 0.46245890498107983,
+    "syscall": 2.009917548571619,
+    "app_other": 0.07707648416351333
+   },
+   "sub": {
+    "serialize": 1.9958928734060521,
+    "user_copy": 4.501123394031428,
+    "mw_logic": 12.45508223374721,
+    "alloc_zero": 4.512968455594668,
+    "kernel_copy": 1.2081962794505448,
+    "kernel_net_tx": 0.8291543094268475,
+    "kernel_net_rx": 0.7580839400474033,
+    "sched": 0.5626404242539315,
+    "syscall": 2.62368113625782,
+    "app_other": 0.17175339266698936
+   },
+   "softirq": {
+    "serialize": 0.0,
+    "user_copy": 0.0,
+    "mw_logic": 0.0,
+    "alloc_zero": 0.0,
+    "kernel_copy": 0.0,
+    "kernel_net_tx": 0.0,
+    "kernel_net_rx": 0.0,
+    "sched": 0.0,
+    "syscall": 0.0,
+    "app_other": 0.0
+   }
+  },
+  "sampled_vs_taskclock": {
+   "pub": 0.9556542033438995,
+   "sub": 0.956691667877716
+  },
+  "syscalls_per_msg": {
+   "pub": 17736.679911348678,
+   "sub": 18549.45105141469
+  },
+  "ctxsw_per_msg": {
+   "pub": 97.02943966188423,
+   "sub": 108.82155809972369
+  },
+  "transport_samples": {
+   "udp": 0,
+   "tcp": 1043,
+   "shm": 2310
+  },
+  "excluded_discovery_ms_per_msg": 152.95372391730183
+ }
+}
