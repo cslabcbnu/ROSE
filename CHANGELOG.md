@@ -1,8 +1,27 @@
 # Changelog
 
-## Unreleased
+## v1.4.1 (2026-11-04) - the code the full paper was measured on
 
-### Lifetime accounting survives process exit (the v1.4.1 fixes)
+`main` at v1.4 was not what ran under the paper's experiments: the modules
+loaded on the x86 host and the TurtleBot from 2026-10-12 on carried the fixes
+below, and the lidar / GPS measurements used a driver that was never committed.
+This release puts both in the tree. `rose_core.ko` built from it has the same
+srcversion (`51F3C614B0D9B620B76BE76`) as the modules the measurements ran on.
+No ABI change (still 5).
+
+### rose_cp210x: a USB-UART bridge driver that receives into ROSE slots
+`kernel/rose_cp210x.c`, `rose_cp210x.h`, with `rcp_test.c` as a smoke test that
+needs no ROS. The stock path for a USB serial sensor copies twice (URB buffer to
+tty buffer, tty buffer to the reader). This driver takes a dma-buf exported from
+a loaned ROSE message and points its bulk IN URBs at those pages, so the host
+controller writes the device's bytes into the message slot. Each completed
+packet is recorded with its position and arrival time in an mmap'd ring: no
+syscall per packet, one wake per burst, one requeue per buffer. Bind it by
+unbinding the interface from `cp210x` first (same VID:PID). It is what the
+paper's LDS-03 lidar and GPS measurements ran on; the nodes that use it live in
+the bench tree, not here.
+
+### Lifetime accounting survives process exit
 Found checking the Design text against the code for the full paper (2026-10-09).
 Three gaps, all in what happens when a process goes away:
 

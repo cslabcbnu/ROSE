@@ -36,3 +36,4 @@ kernel/test_watch
 kernel/test_lapped
 kernel/test_huge
 kernel/test_release
+kernel/rcp_test

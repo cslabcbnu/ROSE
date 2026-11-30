@@ -12,6 +12,7 @@
 
 obj-m += rose_core.o
 obj-m += rose_dmatest.o
+obj-m += rose_cp210x.o
 
 # make POISON=1 fills every freed payload page with 0x5A so a stale reader fails
 # deterministically instead of passing by luck (run_stress_poison.sh). Debug
