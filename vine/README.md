@@ -8,10 +8,9 @@ one host is read on another through the same pointer, without serialization.
 this branch yet.** This directory holds the measurement harness, the layout
 checker and the baseline numbers the design rests on.
 
-- Branch `rose-vine`, forked from `main` at v1.4 (886f03e).
-- `worktree-huge-zone-device-fix` is not merged into `main` and is not in this
-  branch either. Its lifetime change ("references survive process exit") touches
-  slot lifetime, which Vine also depends on; merge order is still to be decided.
+- Branch `rose-vine`, on `main` at v1.4.1, the code the full paper was measured
+  on. That includes the lifetime fixes ("references survive process exit"),
+  which Vine's slot lifetime builds on.
 
 ## Design in one paragraph
 
