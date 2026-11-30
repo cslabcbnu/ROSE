@@ -12,9 +12,10 @@ zero-copy transport still pays, is absent.
 ROSE implements the standard `rmw` interface. Unmodified ROS 2 applications run
 on it; nothing above `rmw` changes.
 
-> Research code. The design and the measurements below are described in
-> *Work-in-Progress: Extending ROS 2 Zero-Copy Communication from Device Driver*
-> (RTSS 2026, Brief Presentations track).
+> Research code. The idea was first described in *Work-in-Progress: Extending
+> ROS 2 Zero-Copy Communication from Device Driver* (RTSS 2026, Brief
+> Presentations track). The design and the measurements below are those of the
+> full-paper evaluation, on v1.4.1.
 
 ## What it does
 
@@ -33,7 +34,8 @@ on it; nothing above `rmw` changes.
   can be adopted as a message payload (import path); a device completion fence
   can publish the message with no CPU in the loop (`ROSE_PUBLISH_FENCED`); and a
   subscriber can export a received message read-only so an accelerator consumes
-  it where it lies.
+  it where it lies. `rose_cp210x.ko` does the same for a USB serial sensor: the
+  host controller writes the device's bytes into a message slot.
 - **Hybrid rmw.** Topics listed in `ROSE_TOPICS` use the kernel data plane.
   Everything else (other topics, services, discovery, the node graph) is
   delegated to `rmw_fastrtps_cpp`, and the delegate is never called on a ROSE
@@ -45,7 +47,15 @@ on it; nothing above `rmw` changes.
   TRANSIENT_LOCAL retention implemented as a page pin, with in-place rewrites
   detected and withheld rather than delivered corrupt.
 
-![ROSE architecture: node arena, publish ring, dma-buf export and import](figures/architecture.png)
+![ROSE architecture: user-space components, the publish ring and the node arena](figures/architecture.png)
+
+A loaned message is one slot: the message object and its data. On publish the
+device driver is given the data part of the slot as a dma-buf and the device
+writes into it; the slot is then recorded in the topic's publish ring. A
+subscriber takes the ring entry and reads the slot through the publisher's
+arena, which it maps at the same address.
+
+![the loaned-message data path: DMA-based publication and zero-copy delivery](figures/pubsub_datapath.png)
 
 ## Requirements
 
@@ -61,7 +71,7 @@ on it; nothing above `rmw` changes.
 Kernel module and heap hook:
 
 ```sh
-cd kernel && make                 # -> rose_core.ko (and rose_dmatest.ko, an IOMMU probe)
+cd kernel && make                 # -> rose_core.ko (and rose_dmatest.ko, rose_cp210x.ko)
 sudo insmod rose_core.ko
 sudo chmod 666 /dev/rose
 dmesg | grep "ROSE: loaded"       # ROSE: loaded [/dev/rose] max_nodes=256 ... arena=256MB
@@ -87,6 +97,7 @@ sudo ./test_query          # ABI signature and geometry agree with the header
 sudo ./test_dmabuf         # dma-buf export and import (udmabuf stands in for a device)
 sudo ./test_types          # a second message type on a topic is refused
 sudo ./test_multirel ./test_owner ./test_graph ./test_watch ./test_reader_export
+sudo ./test_release        # references survive the exit of the process that held them
 ```
 
 Reloading the module requires every process holding `/dev/rose` to exit first.
@@ -158,113 +169,156 @@ for an accelerator). Because `rmw_implementation` loads the rmw with
 
 ## Evaluation
 
-Setup: Xeon E5-2696 v4 (2.2 GHz, 44 cores), 128 GB, Ubuntu 24.04, Linux 6.8,
-ROS 2 Jazzy. Frames come from the `vivid` virtual camera through the V4L2 API at
-30 fps; latency is measured from the driver returning the frame (`VIDIOC_DQBUF`)
-to the subscriber callback. Every arm is the same binary with
-`RMW_IMPLEMENTATION` changed, except Agnocast, which uses its own API. About
-1,060 frames per configuration after warm-up. Figures are regenerated from the
-paper's data.
+The figures and numbers in this section are those of the full-paper evaluation,
+measured on v1.4.1.
+
+| | Raspberry Pi 4 platform | x86 server platform |
+|---|---|---|
+| Machine | Raspberry Pi 4 Model B (rev. 1.5), 4 GB, in a TurtleBot 3 Waffle Pi | Intel Xeon E5-2696 v4, 44 logical cores |
+| Kernel | Linux 6.8.0-1048-raspi | Linux 6.8 |
+| Camera | Sony IMX219 over CSI-2 (V4L2, `unicam`) | V4L2 `vivid` virtual cameras |
+| Frames | 640x480, 1640x1232, 1920x1080, 3280x2464 (0.38, 2.56, 2.59, 10.2 MB) | 1080p |
+| Other sensors | LDS-03 lidar, GPS receiver (USB serial) | Autoware sample rosbag |
+
+ROS 2 Jazzy throughout. ROSE is compared with Agnocast, SIM, iceoryx2, Cyclone
+DDS with shared memory, Zenoh, Fast DDS (default and UDP only) and Cyclone DDS.
+The rmw implementations run the same node binary with `RMW_IMPLEMENTATION`
+changed; Agnocast and SIM use their own interfaces, so those two arms are not a
+strictly equal API baseline. Every arm uses the same message types, best-effort
+QoS and `SCHED_FIFO` priority 80. ROSE publishes and takes loaned messages.
+
+Camera latency runs from the return of `VIDIOC_DQBUF` to entry into the
+subscriber callback. Each configuration is 10 runs of 150 frames; the subscriber
+records the first 110 and the first 32 are discarded as warm-up, which leaves
+780 frames. Medians and their ratios are the same with 0, 10 or 32 frames
+discarded.
 
 ### Where the time goes without ROSE
 
-Share of end-to-end latency taken by the device-to-message copy (red), the
-transport (borrow and publish) and delivery, for six transports. The copy the
-zero-copy transports cannot remove is 70 to 95 percent of their total at 2160p.
+Share of end-to-end latency taken by the device-to-message copy, for eight
+configurations on the Pi. The copy costs 3.7 to 4.8 ms at 1080p and 14.4 to
+20.4 ms at 2464p. It is 98 and 99 percent of Agnocast's latency at the two
+sizes and about 80 percent of SIM's; where its share is lower (49 to 54 percent
+for iceoryx2 and Zenoh with shared memory, 21 to 25 for Cyclone DDS with shared
+memory) that is because the rest of the path is slower, not because the copy is
+cheaper.
 
-![share of end-to-end latency per stage, 1080p and 2160p](figures/motivation_breakdown.png)
+![share of end-to-end latency taken by the device-to-message copy, eight configurations, 1080p and 2464p](figures/copy_share.png)
 
 ### End-to-end latency against frame size
 
-One camera, one subscriber. Fixed-size `uint8[N]` messages (top) use DDS loans;
-`sensor_msgs/Image` (bottom) is a variable-size type, which DDS and iceoryx2
-cannot loan, so they run the copy path. ROSE stays at 85 to 96 µs from 0.6 MB
-to 15.8 MB; the closest other arm at 2160p is 56x slower.
+One camera, one subscriber, on the Pi. Fixed-size `uint8[N]` messages and
+`sensor_msgs/Image`. The frame grows 27-fold from 0.38 to 10.2 MB; ROSE's median
+goes from 85 to 99 µs for fixed-size messages and from 104 to 119 µs for
+`Image`. Agnocast, iceoryx2 and Cyclone DDS with shared memory grow 21 to
+29-fold over the same range. At 2464p the fastest other configuration is
+Agnocast at about 19 ms, roughly 160 times ROSE.
 
-![latency vs frame size, fixed-size messages](figures/w4a_fixed.png)
+![end-to-end latency against frame size, fixed-size messages](figures/latency_fixed.png)
 
-![latency vs frame size, sensor_msgs/Image](figures/w4a_image.png)
+![end-to-end latency against frame size, sensor_msgs/Image](figures/latency_image.png)
 
-### Topologies
+Upper percentiles at 2464p, in ms (10 runs of 78 frames each):
 
-1080p `sensor_msgs/Image`, eight endpoints: one camera to eight subscribers,
-eight cameras to one subscriber, eight cameras on eight topics between one
-publisher and one subscriber process. Boxes are the 10th to 90th percentile,
-whiskers min and max, dots the median. ROSE medians are 123, 20 and 23 µs; the
-fastest other arm is 5.5x, 58x and 107x slower.
-
-![latency per topology](figures/w4d_topology.png)
-
-### Breakdown with ROSE
-
-The same stages as the motivation figure, in absolute microseconds, with ROSE
-added. The device-to-message stage does not exist on ROSE's DMA path; what
-remains is the cost of exporting the slot, 31 µs at 1080p and 51 µs at 2160p,
-which does not scale with the frame because no bytes move.
-
-![end-to-end latency breakdown including ROSE](figures/w6_breakdown.png)
-
-### A real camera on a robot
-
-The same sweep on a TurtleBot 3: Raspberry Pi 4 (4 GB, Ubuntu 24.04,
-`6.8.0-1048-raspi`, four Cortex-A72), IMX219 camera over CSI-2 through the
-`unicam` driver, raw10 Bayer frames at the sensor's four modes. The sweep was
-taken with the module loaded as `contig_kb=256 contig_cma=1` (unicam is a
-dma-contig driver, so a frame must be one physical run; the 10 MB frame needs
-CMA); the attach-time device fit described above has since made those
-parameters unnecessary and reproduces the dma cells with a bare `insmod`. 150
-frames per run, three runs pooled, p50 (p99) in µs. Agnocast 2.3.5 was built for arm64 on the board;
-iceoryx2 was not.
-
-![latency vs frame size on the TurtleBot, fixed-size messages](figures/pi_w4a_fixed.png)
-
-`uint8[N]` frames (every arm can loan):
-
-| arm / mode | 640x480 (0.38 MB) | 1640x1232 (2.56 MB) | 1920x1080 (2.59 MB) | 3280x2464 (10.2 MB) |
+| | fixed-size p99 | fixed-size max | `Image` p99 | `Image` max |
 |---|---|---|---|---|
-| ROSE dma | 257 (342) | 265 (349) | 264 (354) | 275 (358) |
-| ROSE loan | 949 (1,121) | 4,691 (5,202) | 4,768 (5,216) | 18,053 (18,593) |
-| ROSE copy | 1,197 (1,491) | 8,245 (8,767) | 8,335 (8,938) | 31,602 (32,928) |
-| Agnocast loan | 976 (1,111) | 5,461 (5,918) | 5,477 (5,976) | 21,263 (22,029) |
-| CycloneDDS+SHM loan | 964 (1,203) | 4,802 (5,466) | 4,891 (5,501) | 18,331 (18,798) |
-| FastDDS loan | 1,547 (1,880) | 7,736 (8,533) | 7,783 (8,485) | 28,832 (30,752) |
-| FastDDS (UDP) loan | 1,989 (2,532) | 10,705 (11,915) | 10,645 (11,816) | 41,862 (44,904) |
-| CycloneDDS copy | 3,295 (3,709) | 20,650 (22,147) | 21,090 (22,222) | 99,170 (102,999) |
+| ROSE | 0.211 | 0.273 | 0.234 | 0.299 |
+| Agnocast | 24.651 | 28.471 | 22.006 | 28.206 |
+| SIM | 23.468 | 26.733 | 23.131 | 27.025 |
+| iceoryx2 | 18.505 | 22.828 | 34.323 | 43.937 |
+| Cyclone DDS + SHM | 21.497 | 25.635 | 85.513 | 88.898 |
+| Zenoh (SHM) | 37.066 | 43.773 | 37.746 | 39.591 |
+| Fast DDS | 31.453 | 38.491 | 44.307 | 52.416 |
+| Fast DDS (UDP) | 51.940 | 77.621 | 60.694 | 78.867 |
+| Cyclone DDS | 110.007 | 127.329 | 97.552 | 104.494 |
 
-![latency vs frame size on the TurtleBot, sensor_msgs/Image](figures/pi_w4a_image.png)
+These are measured maxima, not analytical worst-case bounds.
 
-`sensor_msgs/Image` (the DDS arms cannot loan an unsized type):
+### Breakdown of one hop
 
-| arm / mode | 640x480 (0.38 MB) | 1640x1232 (2.56 MB) | 1920x1080 (2.59 MB) | 3280x2464 (10.2 MB) |
-|---|---|---|---|---|
-| ROSE dma | 310 (389) | 319 (409) | 318 (439) | 319 (416) |
-| ROSE loan | 1,101 (1,349) | 5,527 (6,154) | 5,628 (6,176) | 21,480 (22,305) |
-| ROSE copy | 984 (1,140) | 6,004 (6,388) | 6,084 (6,431) | 23,109 (23,675) |
-| Agnocast loan | 998 (1,149) | 5,434 (5,969) | 5,542 (6,155) | 21,340 (22,658) |
-| FastDDS copy | 2,182 (2,645) | 11,629 (12,687) | 11,653 (12,643) | 43,676 (46,331) |
-| FastDDS (UDP) copy | 2,633 (3,246) | 14,179 (15,546) | 14,767 (15,902) | 55,311 (58,259) |
-| CycloneDDS+SHM copy | 2,867 (3,240) | 18,670 (19,437) | 18,623 (19,371) | 81,907 (84,685) |
-| CycloneDDS copy | 3,189 (3,580) | 19,359 (20,820) | 19,507 (21,091) | 90,727 (98,150) |
+1080p `sensor_msgs/Image`, split into message preparation (from `DQBUF` until
+the message is ready to publish), transport (loan and publish) and delivery
+(publish to callback). Preparation is where the other configurations pay the
+device-to-message copy: 3.7 to 4.8 ms. Agnocast's transport and delivery
+together are about 0.1 ms, so nearly all of its 4.9 ms is preparation. On ROSE
+the device writes into the slot, preparation (exporting the buffer and filling
+in the header) takes 38 µs and the three stage medians sum to 109 µs.
 
-The DMA path is flat at about 0.3 ms from 0.38 MB to 10 MB, and that 0.3 ms is
-the rclcpp and rmw path on this CPU (the same frames measured with a raw ioctl
-subscriber, `kernel/bench_v4l2`, arrive in 15 µs). Every copy path scales with
-the frame, and more steeply than on x86, because V4L2 driver buffers are mapped
-uncached on this SoC: the best copy-based arm is 66x slower at 10 MB and burns
-28 percent of the CPU against 1 to 3 for ROSE. Agnocast's loan sits on top of
-ROSE's loan at every size, as on x86: the two differ only in where the message
-memory lives, and both still pay the copy out of the driver buffer that the dma
-path does not. Frame integrity was verified with the harness's content hash
-(`CHECK=1`): no mismatches.
+![single-hop latency breakdown, 1080p sensor_msgs/Image](figures/hop_breakdown.png)
+
+### More subscribers, publishers and topics
+
+One 1080p camera topic on the Pi with 1 to 8 subscriber processes. Every ROSE
+subscriber reads the same slot, so no bytes are copied per subscriber; the
+median goes from 92 to 285 µs for fixed-size messages and from 107 to 318 µs
+for `Image` as eight processes share four cores. At eight subscribers ROSE is
+about 18 and 16 times below the fastest other configuration. The gap to
+Agnocast stays at about 4.8 ms at every subscriber count, which is the
+device-to-message copy: it is paid once per frame, not once per subscriber.
+
+![latency by subscriber count, fixed-size messages](figures/fanout_fixed.png)
+
+![latency by subscriber count, sensor_msgs/Image](figures/fanout_image.png)
+
+Three topologies with `sensor_msgs/Image`: one publisher to eight subscribers on
+the Pi's camera, and eight publishers to one subscriber and eight topics between
+one publisher and one subscriber process on the x86 server with `vivid` cameras
+(eight IMX219 cameras cannot be attached to one Pi). ROSE's medians are about
+320, 70 and 65 µs, which is 17, 17 and 30 times below the fastest other
+configuration.
+
+![latency for the 1:8, 8:1 and 8-topics topologies](figures/topology.png)
+
+### Small sensors and an application
+
+The TurtleBot's LDS-03 lidar and GPS receiver are USB serial devices. Their
+messages are small: a `LaserScan` is about 3.7 KB and a `NavSatFix` about 150
+bytes. Latency runs from the last byte of a scan or sentence being read to the
+subscriber callback, parsing included. ROSE runs on its USB DMA path
+(`rose_cp210x.ko`: the host controller writes the bytes into an exported slot)
+and has the lowest median in both cases, 91 µs for the lidar and 151 µs for the
+GPS, against 117 and 176 µs for Agnocast and 432 and 513 µs for Zenoh. With
+messages this small the copy is a small part of the path, and the difference
+comes from the publish and delivery path itself. On the plain loaned path
+without the driver ROSE measures 94 to 99 and 149 to 160 µs.
+
+![device-to-subscriber latency for the LDS-03 lidar and the GPS receiver](figures/serial_sensors.png)
+
+Autoware 1.8.0's sensing pipeline on the x86 server, replaying the Autoware
+sample rosbag at real-time speed. Five point-cloud topics are on ROSE and
+everything else is delegated to Fast DDS; there is no device, so no DMA. Publish
+to callback for the 3.1 MB top-lidar `PointCloud2`: ROSE 87 µs (p99 about
+129 µs), Agnocast 93 µs, SIM 747 µs, Fast DDS 1,153 µs, Zenoh 1,366 µs and
+Cyclone DDS 2,047 µs. ROSE and Agnocast are level here, which is the point: with
+no device-to-message copy in the measured interval the two zero-copy paths cost
+the same, so the gap in the camera experiments is the copy.
+
+![publish-to-callback latency for the top-lidar PointCloud2 in Autoware](figures/autoware.png)
+
+### Executors
+
+Publish to callback on the Pi (1080p at 15 fps, 10 runs per point) while idle
+ROSE subscriptions are added to the subscriber's wait set. Three paths: the
+wait-set executor as ROSE first implemented it, asking the delegate rmw on every
+wake-up; the wait-set executor since v1.3, which asks the delegate only when the
+delegate has something; and rclcpp's `EventsExecutor`. With no idle
+subscriptions the first is 170 µs and the second 84 µs. The wait-set path costs
+more as subscriptions are added, because the wait set is rebuilt and polled each
+time; the `EventsExecutor` keeps its descriptors registered and stays at 105 to
+106 µs, so it is the faster one from about 10 idle subscriptions. ROSE runs on
+both, unmodified.
+
+![publish-to-callback latency against the number of idle subscriptions, three executor paths](figures/executor.png)
 
 ### A device pipeline: camera, ISP, consumer
 
-Same board. The camera's raw frame is published as a `sensor_msgs/Image`; a
-second node hands it to the Pi's hardware ISP (`bcm2835-isp`, a V4L2 mem2mem
-device) and publishes the processed 1080p YUYV frame (4.1 MB) as a fixed-size
-message; a third node consumes it. Latency is camera `DQBUF` to the consumer's
-callback, so it spans both hops and the ISP's own processing time (6.3 ms,
-identical in every arm). 300 frames per run, three runs pooled, µs.
+Not part of the full paper; measured on v1.2 on the same board. The camera's raw
+frame is published as a `sensor_msgs/Image`; a second node hands it to the Pi's
+hardware ISP (`bcm2835-isp`, a V4L2 mem2mem device) and publishes the processed
+1080p YUYV frame (4.1 MB) as a fixed-size message; a third node consumes it.
+Latency is camera `DQBUF` to the consumer's callback, so it spans both hops and
+the ISP's own processing time (6.3 ms, identical in every arm). 300 frames per
+run, three runs pooled, µs.
 
 | pipeline | p50 | p99 | ISP node: hand-in / ISP / hand-out (median) |
 |---|---|---|---|
@@ -277,44 +331,9 @@ identical in every arm). 300 frames per run, three runs pooled, µs.
 ![camera to ISP to consumer latency breakdown](figures/pi_chain_breakdown.png)
 
 Take the ISP out and the chain costs 1.7 ms end to end on ROSE against 22 to
-55 ms on the copy pipelines. Of ROSE's 1.7 ms, about 0.9 ms is handing the
-received message to the ISP (`rose_export_taken_dmabuf` plus the driver's
-`QBUF`, which on this cache-incoherent SoC includes cleaning 2.6 MB of cache
-for the device), and 0.1 ms is publishing the ISP's output slot. Handing the
-ISP's 4 MB output out through a copy costs 10 to 26 ms on the other arms,
-because the ISP's own buffers are mapped uncached and the transport copies the
-frame again on publish. In the ROSE chain the CPU never reads or writes a pixel.
-
-The camera and consumer nodes are the paper's bench nodes; the ISP node
-(`isp_node`: subscriber-side export in, loaned export out) lives in the same
-bench workspace, outside this repository.
-
-### Where the remaining latency goes
-
-With the copies gone, what is left between publish() and the callback on the
-dma path is the rmw and the executor. `ROSE_TRACE_FILE` records, per message,
-the publish ioctl, the wait's return and the take; with the callback's own
-timestamp that splits the path into publish / wake / executor / take /
-dispatch. Below, the subscriber carries 0 to 64 idle subscriptions and the
-other cores are idle or under `stress-ng`, for rclcpp's wait-set executor
-(solid) and its `EventsExecutor` (hatched); medians per stage, total p99.9 as a
-tick or a number. x86 is measured with deep idle states off (their exit alone
-is 40 µs); the Pi has none.
-
-![publish to callback decomposed by stage, both executors, x86 and Pi](figures/executor_decomposition.png)
-
-The first version of this measurement showed a stage between the wake and the
-take taking 60 to 73 percent of the path and growing with the subscription
-count, and the `EventsExecutor` not paying it. That stage was not rclcpp: it
-was this rmw's wait path asking FastDDS, on a timer, whether a parameter
-service had a request, which at camera rates happened on every wakeup. Since
-v1.3 delegate entities wake the wait through their own callbacks and the
-timer is a safety net, and the figure above is the result: 13 µs on x86 and
-88 µs on the Pi with the wait-set executor, flat in the number of
-subscriptions; rclcpp's own wait-set work is 3 to 5 µs on x86 and 23 to 29 µs
-on the Pi, and the `EventsExecutor` adds a thread hand-over (7 and 44 µs)
-instead. On the Pi the remaining stages are the wake (31 µs) and the two
-ioctls (publish 18, take 9).
+55 ms on the copy pipelines. In the ROSE chain the CPU never reads or writes a
+pixel: the subscriber hands the received message to the ISP with
+`rose_export_taken_dmabuf`, and the ISP writes its output into the next slot.
 
 ## Caveats
 
@@ -342,6 +361,7 @@ kernel/        rose_core.c, rose_ioctl.h (the kernel/userspace contract), Makefi
                test_*.c   ioctl-level checks (make tests)
                bench_*.c  device DMA benches (make bench): bench_v4l2 for any V4L2 device
                rose_dmatest*  a probe that maps a dma-buf through a PCIe device behind an IOMMU
+               rose_cp210x.*  a CP210x USB-UART driver that receives into ROSE slots; rcp_test.c
 heaphook/      rose_heaphook.c, the LD_PRELOAD interposer, and its standalone tests
 rmw_rose_cpp/  the rmw implementation (ament_cmake package); rmw_stubs.cpp is generated
 figures/       the evaluation figures above
