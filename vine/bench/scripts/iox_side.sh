@@ -1,0 +1,18 @@
+#!/bin/bash
+# iox_side.sh <A|B> <cores> <outdir> <cmd...>
+# Runs inside "ip netns exec <ns> unshare -m": private /dev/shm and /tmp/iceoryx2, one tunnel, then the command.
+side=$1; cores=$2; out=$3; shift 3
+mount -t tmpfs -o size=4g tmpfs /dev/shm
+mkdir -p /tmp/iceoryx2 && mount -t tmpfs tmpfs /tmp/iceoryx2
+source /opt/ros/jazzy/setup.bash; source /root/iox2_ws/install/local_setup.bash; source /root/netpath_bench/ws/install/local_setup.bash
+export RMW_IMPLEMENTATION=rmw_iceoryx2_cxx ROS_DOMAIN_ID=77
+# The node goes first: it must create its iceoryx2 service (with the rmw's QoS attributes) before
+# the tunnel mirrors the remote one, or rmw_iceoryx2 refuses to attach to it.
+taskset -c $cores "$@" &
+np=$!; echo $np > $out/node_$side.pid
+sleep ${IOX_TUNNEL_DELAY_S:-2}
+taskset -c $cores /root/netpath_bench/iox2_target/release/iox2-tunnel-zenoh -z /root/netpath_bench/scripts/zenoh_tun_$side.json5 ${IOX_TUNNEL_FLAGS:---poll 100 --reactive-backend --listener ros2://topics/np/image} -s ros2://topics/np/image > $out/tunnel_$side.log 2>&1 &
+tp=$!; echo $tp > $out/tunnel_$side.pid
+wait $np; rc=$?
+kill $tp 2>/dev/null; wait $tp 2>/dev/null
+exit $rc

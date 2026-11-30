@@ -1,0 +1,19 @@
+ABI endian=little ptr=8 long=8 double_align=8 int64_align=8 max_align=16 bool=1 wchar=4
+ABI std::string size=32 align=8  vector<uint8> size=24 align=8  u16string size=32  gcc=13.3.0 glibcxx=20240904
+ABI string: data ptr offset within object=0 (SSO buffer inside object: yes)  vector: begin ptr at offset 0=yes
+TYPE std_msgs/Header                    sizeof=40   align=8  layout=615e80727f2e970c
+TYPE std_msgs/String                    sizeof=32   align=8  layout=7b41a8f830b53152
+TYPE sensor_msgs/Image                  sizeof=112  align=8  layout=25a46b0f3e7b637c
+TYPE sensor_msgs/CompressedImage        sizeof=96   align=8  layout=954c57a1fc5a1864
+TYPE sensor_msgs/PointCloud2            sizeof=120  align=8  layout=aef982605d38629d
+TYPE sensor_msgs/LaserScan              sizeof=120  align=8  layout=245e94355a7b1161
+TYPE sensor_msgs/Imu                    sizeof=336  align=8  layout=3808a8874c954105
+TYPE sensor_msgs/CameraInfo             sizeof=376  align=8  layout=bcd28e82814aca70
+TYPE sensor_msgs/JointState             sizeof=136  align=8  layout=c0d5526ddec70fe1
+TYPE sensor_msgs/NavSatFix              sizeof=152  align=8  layout=91473716b62cf94c
+TYPE nav_msgs/Odometry                  sizeof=752  align=8  layout=f984d6df4225df26
+TYPE nav_msgs/OccupancyGrid             sizeof=144  align=8  layout=1b2811f95f031f97
+TYPE nav_msgs/Path                      sizeof=64   align=8  layout=45c91f5de9703745
+TYPE geometry_msgs/PoseStamped          sizeof=96   align=8  layout=8cf9121a96ad65e1
+TYPE geometry_msgs/TwistStamped         sizeof=88   align=8  layout=203cc7e090bebbd4
+TYPE geometry_msgs/TransformStamped     sizeof=128  align=8  layout=7f471fa695a66e78
