@@ -119,6 +119,32 @@ MODULE_PARM_DESC(arena_mb,
 
 #define ROSE_ARENA_SIZE   ((unsigned long)arena_mb << 20)
 
+/* ROSE Vine: which bands this host owns. Every host of a deployment divides the
+ * band region the same way: host h owns ids [h*host_nodes, (h+1)*host_nodes).
+ * Local nodes are created inside the range; a band outside it can only be the
+ * mirror of a node on the host that owns it (ROSE_MIRROR_CREATE). The defaults
+ * give one host every band, i.e. no mirrors and the behaviour before Vine. */
+static unsigned int host_id;
+module_param(host_id, uint, 0444);
+MODULE_PARM_DESC(host_id,
+	"this host's number in a multi-host deployment (0 default)");
+static unsigned int host_nodes = MAX_NODES;
+module_param(host_nodes, uint, 0444);
+MODULE_PARM_DESC(host_nodes,
+	"node bands per host; the same on every host (default: all of them, single host)");
+
+#define ROSE_LOCAL_LO   ((int)(host_id * host_nodes))
+#define ROSE_LOCAL_HI   ((int)(host_id * host_nodes + host_nodes))   /* exclusive */
+
+static unsigned int mirror_put_total;
+module_param(mirror_put_total, uint, 0444);
+MODULE_PARM_DESC(mirror_put_total,
+	"messages placed in mirror arenas");
+static unsigned int mirror_conflict_total;
+module_param(mirror_conflict_total, uint, 0444);
+MODULE_PARM_DESC(mirror_conflict_total,
+	"incoming messages dropped because a local reader still held the address");
+
 /* mmap offset convention: userspace mmaps /dev/rose with vm_pgoff = node_id to
  * map that node's arena. There is a single arena kind, so pgoff == node id. */
 
@@ -246,6 +272,13 @@ struct rose_node {
 	 * reclaim schedules the teardown. */
 	bool   orphan;
 	struct work_struct teardown_work;
+
+	/* ROSE Vine: this node is the local copy of a band owned by another host.
+	 * Nothing is allocated in it: messages are placed at the addresses the
+	 * sender chose (rose_mirror_put), and freed ranges are reusable at once,
+	 * because address reuse is the sender's decision and the sender's own
+	 * quarantine already gave its readers their grace. */
+	bool   mirror;
 
 	struct rose_slot *slots;
 	u32    slot_cap;
@@ -1237,7 +1270,7 @@ static void rose_quarantine_trim(struct rose_node *n, u64 want)
  * immediately if the ring could not be allocated. */
 static void rose_quarantine_push(struct rose_node *n, u64 payload_off, u64 bytes)
 {
-	if (!n->qring || !quarantine_mb) {
+	if (!n->qring || !quarantine_mb || n->mirror) {
 		unsigned long idx = (payload_off - n->payload_off) >> PAGE_SHIFT;
 		unsigned long nr  = bytes >> PAGE_SHIFT;
 
@@ -1272,7 +1305,7 @@ static int rose_create_node(struct file *f, struct rose_node_info __user *uinfo)
 		return -EFAULT;
 
 	mutex_lock(&g_nodes_lock);
-	for (i = 0; i < MAX_NODES; i++) {
+	for (i = ROSE_LOCAL_LO; i < ROSE_LOCAL_HI; i++) {
 		if (!g_nodes[i].valid) {
 			id = i;
 			break;
@@ -1984,6 +2017,8 @@ static int rose_alloc_one(struct file *f, struct rose_p2_alloc *ap)
 	n = rose_get_owned_node(f, a.node_id);
 	if (!n)
 		return -ENODEV;
+	if (n->mirror)
+		return -EPERM;   /* addresses in a mirror are the sender's to choose */
 
 	/* The arena is allocated on first use (rose_ensure_node_arena has four
 	 * callers: ALLOC, EXPORT/IMPORT_DMABUF, MAP_NODE); without it pmap is
@@ -4639,6 +4674,251 @@ static int rose_topic_counts(struct file *f, struct rose_topic_counts __user *ua
 
 /* MAP_NODE: tell userspace where a node's arena will map (its fixed band) and
  * how big it is. Userspace then mmaps /dev/rose with vm_pgoff = node_id. */
+/* ═════════════════════════════════════════════════════════════
+ * ROSE Vine, step 1: mirror arenas (see rose_ioctl.h).
+ *
+ * A mirror is a node whose id was chosen by the caller instead of by
+ * rose_create_node(), outside this host's own range. Everything a reader does
+ * with a node (TAKE, RETURN, MAP_NODE, mmap, the fault handler, reclaim, the
+ * orphan teardown when the owning fd goes away) applies unchanged. The only
+ * new operation is rose_mirror_put(): slots at addresses the sender chose.
+ * ═════════════════════════════════════════════════════════════ */
+
+static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *uarg)
+{
+	struct rose_mirror_create m;
+	struct rose_node *n;
+	int ret;
+
+	if (copy_from_user(&m, uarg, sizeof(m)))
+		return -EFAULT;
+	if (m.node_id >= MAX_NODES || m._pad)
+		return -EINVAL;
+	if ((int)m.node_id >= ROSE_LOCAL_LO && (int)m.node_id < ROSE_LOCAL_HI)
+		return -EINVAL;      /* this host's own band: nothing to mirror */
+	/* The arena layout (where the payload area starts, how large one
+	 * generation is) follows from the arena size, and every offset the sender
+	 * hands out is relative to that layout. */
+	if (m.arena_bytes && m.arena_bytes != ROSE_ARENA_SIZE)
+		return -EINVAL;
+
+	mutex_lock(&g_nodes_lock);
+	n = &g_nodes[m.node_id];
+	if (n->valid) {
+		mutex_unlock(&g_nodes_lock);
+		return -EEXIST;
+	}
+	memset(n, 0, sizeof(*n));
+	mutex_init(&n->lock);
+	atomic_set(&n->io_inflight, 0);
+	init_waitqueue_head(&n->io_wq);
+	n->valid  = true;
+	n->mirror = true;
+	n->id     = m.node_id;
+	n->pid    = current->pid;
+	n->owner  = f;
+	INIT_WORK(&n->teardown_work, rose_node_teardown_work);
+	m.name[ROSE_NODE_NAME_MAX - 1] = '\0';
+	strscpy(n->name, m.name[0] ? m.name : "mirror", ROSE_NODE_NAME_MAX);
+	mutex_unlock(&g_nodes_lock);
+
+	ret = rose_ensure_node_arena(n);
+	if (!ret) {
+		/* No huge zone: its chunks are populated by the allocating side's
+		 * worker, and a mirror never allocates. Every page arrives through
+		 * rose_payload_page(), so the whole payload area is the 4 KB zone. */
+		mutex_lock(&n->lock);
+		bitmap_free(n->hmap);
+		n->hmap = NULL;
+		n->huge_chunks = 0;
+		n->huge_zone_start = n->lut_pages;
+		m.payload_off  = n->payload_off;
+		m.payload_size = n->payload_size;
+		mutex_unlock(&n->lock);
+		if (copy_to_user(uarg, &m, sizeof(m)))
+			ret = -EFAULT;
+	}
+	if (ret) {
+		mutex_lock(&g_nodes_lock);
+		rose_free_node_arena(n);
+		mutex_unlock(&g_nodes_lock);
+		return ret;
+	}
+
+	pr_info("ROSE: mirror created [id=%u name=%s host=%u base=0x%llx]\n",
+		m.node_id, n->name, m.node_id / host_nodes,
+		(unsigned long long)ROSE_NODE_BASE_VADDR(m.node_id));
+	return 0;
+}
+
+/* Give back slots rose_mirror_put() set up but could not publish. They are
+ * BORROWED and nobody has seen them, so releasing ownership frees them. */
+static void rose_mirror_unwind(struct rose_node *n, const u32 *sids, u32 cnt)
+{
+	u32 i;
+
+	mutex_lock(&n->lock);
+	for (i = 0; i < cnt; i++)
+		if (n->slots[sids[i]].state == ROSE_S_BORROWED)
+			rose_slot_release_owner(n, &n->slots[sids[i]]);
+	mutex_unlock(&n->lock);
+}
+
+static int rose_mirror_put(struct file *f, struct rose_mirror_put __user *uarg)
+{
+	struct rose_mirror_put m;
+	struct rose_p2_publish p;
+	struct rose_node *n;
+	unsigned long idx[ROSE_MIRROR_MAX_SEGS], nr[ROSE_MIRROR_MAX_SEGS];
+	u32 gen[ROSE_MIRROR_MAX_SEGS], sids[ROSE_MIRROR_MAX_SEGS];
+	u32 i, j, found = 0;
+	int ret;
+
+	if (copy_from_user(&m, uarg, sizeof(m)))
+		return -EFAULT;
+	if (!m.seg_count || m.seg_count > ROSE_MIRROR_MAX_SEGS)
+		return -EINVAL;
+	if (m.topic_id >= MAX_TOPICS || !g_topics[m.topic_id].valid)
+		return -EINVAL;
+	n = rose_get_owned_node(f, m.node_id);
+	if (!n || !n->mirror)
+		return -ENODEV;
+	if (rose_ensure_node_arena(n))
+		return -ENOMEM;
+
+	mutex_lock(&n->lock);
+
+	/* 1) where each segment goes, and whether it may go there. Nothing is
+	 * changed until every segment has been admitted. */
+	for (i = 0; i < m.seg_count; i++) {
+		u64 off = m.seg[i].virt_off, size = m.seg[i].size, rel;
+
+		ret = -EINVAL;
+		if (!size || (off & ~PAGE_MASK) || off < n->payload_off ||
+		    off >= ROSE_DMA_IMPORT_OFF)
+			goto out_unlock;
+		rel = off - n->payload_off;
+		gen[i] = (u32)(rel / n->payload_size);
+		if (gen[i] >= n->gen_max)
+			goto out_unlock;
+		idx[i] = (unsigned long)((rel % n->payload_size) >> PAGE_SHIFT);
+		nr[i]  = (unsigned long)(ALIGN(size, PAGE_SIZE) >> PAGE_SHIFT);
+		if (nr[i] > n->lut_pages || idx[i] > n->lut_pages - nr[i])
+			goto out_unlock;
+		for (j = 0; j < i; j++)
+			if (idx[i] < idx[j] + nr[j] && idx[j] < idx[i] + nr[i])
+				goto out_unlock;   /* two segments of one message overlap */
+		/* The address is the sender's, the lifetime is ours: a page still
+		 * marked here belongs to an earlier message some local reader has not
+		 * returned. Its bytes cannot be replaced under that reader, and the
+		 * new message cannot live anywhere else, so the new one is dropped. */
+		if (find_next_bit(n->pmap, idx[i] + nr[i], idx[i]) < idx[i] + nr[i]) {
+			mirror_conflict_total++;
+			ret = -EADDRINUSE;
+			goto out_unlock;
+		}
+	}
+	for (i = 0; i < n->slot_cap && found < m.seg_count; i++)
+		if (n->slots[i].state == ROSE_S_FREE)
+			sids[found++] = i;
+	if (found < m.seg_count) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+
+	/* 2) the slots, exactly as rose_alloc_one() leaves them, but at the
+	 * sender's addresses. */
+	for (i = 0; i < m.seg_count; i++) {
+		struct rose_slot *s = &n->slots[sids[i]];
+		unsigned long pg;
+
+		bitmap_set(n->pmap, idx[i], nr[i]);
+		for (pg = idx[i]; pg < idx[i] + nr[i]; pg++)
+			n->pgen[pg] = gen[i];
+		s->state       = ROSE_S_BORROWED;
+		s->topic_id    = -1;
+		s->payload_off = n->payload_off + ((u64)idx[i] << PAGE_SHIFT);
+		s->virt_off    = m.seg[i].virt_off;
+		s->size        = m.seg[i].size;
+		s->seq         = 0;
+		s->unrecv_subs = 0;
+		s->owner       = f;
+		atomic_set(&s->ref_count, 0);
+		s->ref_cnt     = 0;
+		s->retain_pins = 0;
+		s->retain_broken = false;
+		s->retain_master_cnt = 0;
+		s->dmabuf_pins = 0;
+		s->watch_efd   = NULL;
+		s->is_import   = false;
+		rose_lut_stamp(n, s->payload_off, s->size, sids[i]);
+	}
+	mutex_unlock(&n->lock);
+
+	/* 3) the bytes. The slots are BORROWED and owned by this fd, so nothing
+	 * else can take or free them while the lock is down. This is the one copy
+	 * of the receive path: from where the bytes arrived to where the message
+	 * lives. */
+	for (i = 0; i < m.seg_count; i++) {
+		const void __user *src = u64_to_user_ptr(m.seg[i].data);
+		u64 done = 0, size = m.seg[i].size;
+		unsigned long pg = idx[i];
+
+		while (done < size) {
+			size_t chunk = min_t(u64, size - done, PAGE_SIZE);
+			struct page *page = rose_payload_page(n, pg);
+			void *dst;
+
+			if (!page) {
+				ret = -ENOMEM;
+				goto out_unwind;
+			}
+			dst = kmap_local_page(page);
+			if (copy_from_user(dst, src + done, chunk)) {
+				kunmap_local(dst);
+				ret = -EFAULT;
+				goto out_unwind;
+			}
+			/* The page may have carried an earlier message: do not leave
+			 * its tail readable behind this one. */
+			if (chunk < PAGE_SIZE)
+				memset(dst + chunk, 0, PAGE_SIZE - chunk);
+			kunmap_local(dst);
+			flush_dcache_page(page);
+			done += chunk;
+			pg++;
+		}
+	}
+
+	/* 4) register in the local ring, releasing the message to its readers in
+	 * the same step. From here it is an ordinary published message. */
+	memset(&p, 0, sizeof(p));
+	p.slot_id   = sids[0];
+	p.topic_id  = m.topic_id;
+	p.node_id   = n->id;
+	p.flags     = ROSE_P2_PUB_RELEASE | ROSE_P2_PUB_RELEASE_REFS;
+	p.msg_size  = m.msg_size;
+	p.ref_count = m.seg_count - 1;
+	for (i = 1; i < m.seg_count; i++)
+		p.ref_vaddrs[i - 1] = ROSE_NODE_BASE_VADDR(n->id) + m.seg[i].virt_off;
+	ret = rose_do_publish(f, &p, current->mm);
+	if (ret)
+		goto out_unwind;
+
+	mirror_put_total++;
+	m.seq = p.seq;
+	if (copy_to_user(uarg, &m, sizeof(m)))
+		return -EFAULT;
+	return 0;
+
+out_unwind:
+	rose_mirror_unwind(n, sids, m.seg_count);
+	return ret;
+out_unlock:
+	mutex_unlock(&n->lock);
+	return ret;
+}
+
 static int rose_map_node(struct file *f, struct rose_p2_map_node __user *uarg)
 {
 	struct rose_p2_map_node m;
@@ -5173,6 +5453,8 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_EXPORT_DMABUF:  return rose_export_dmabuf(f, uarg);
 	case ROSE_IMPORT_DMABUF:  return rose_import_dmabuf(f, uarg);
 	case ROSE_SLOT_INFO:      return rose_slot_info(f, uarg);
+	case ROSE_MIRROR_CREATE:  return rose_mirror_create(f, uarg);
+	case ROSE_MIRROR_PUT:     return rose_mirror_put(f, uarg);
 	default:
 		break;
 	}
@@ -5210,6 +5492,12 @@ static int __init rose_init(void)
 	 * least one generation of addresses; 3 GB leaves that room. */
 	if (!arena_mb || arena_mb > 3072) {
 		pr_err("ROSE: arena_mb=%u out of range (1..3072)\n", arena_mb);
+		return -EINVAL;
+	}
+	if (!host_nodes || host_nodes > MAX_NODES ||
+	    host_id >= MAX_NODES / host_nodes) {
+		pr_err("ROSE: host_id=%u host_nodes=%u do not fit %d bands\n",
+		       host_id, host_nodes, MAX_NODES);
 		return -EINVAL;
 	}
 
@@ -5276,6 +5564,9 @@ static int __init rose_init(void)
 		DEVICE_NAME, MAX_NODES, MAX_TOPICS,
 		(u64)ROSE_SYSTEM_BASE, (u64)ROSE_NODE_STRIDE,
 		ROSE_ARENA_SIZE >> 20);
+	if (host_nodes != MAX_NODES)
+		pr_info("ROSE: host %u owns bands [%d, %d); the others are mirrors of other hosts\n",
+			host_id, ROSE_LOCAL_LO, ROSE_LOCAL_HI);
 	return 0;
 
 err_device:

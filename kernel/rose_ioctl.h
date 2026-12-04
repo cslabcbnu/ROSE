@@ -628,6 +628,78 @@ struct rose_slot_watch {
 };
 #define ROSE_SLOT_WATCH      _IOW (ROSE_MAGIC, 8,  struct rose_slot_watch)
 
+/* ═══════════════════════════════════════════════════════════════════════
+ * ROSE Vine, step 1: mirror arenas.
+ *
+ * A mirror arena is the receiving host's copy of a band that belongs to a node
+ * on another host. It sits at the same virtual address as on the sender, so a
+ * message placed in it is read through the pointers it was published with: no
+ * serialization and no pointer rewriting. It is a node like any other for the
+ * reader (same TAKE, RETURN, MAP_NODE, mmap); what differs is who decides
+ * where a message goes: the sender did, and the receiver only places it.
+ *
+ * Band ownership across hosts: the module parameters host_id and host_nodes
+ * give each host the id range [host_id*host_nodes, (host_id+1)*host_nodes).
+ * CREATE_NODE allocates inside that range only; mirrors live outside it. With
+ * the defaults (host_id=0, host_nodes=ROSE_MAX_NODES) a host owns every band
+ * and no mirror can be created, which is today's single-host behaviour.
+ *
+ * These two commands are not part of rose_abi_signature(): they are additive,
+ * and an rmw built without them keeps matching the kernel.
+ *
+ * Step 1 has no network. MIRROR_PUT takes the bytes from the caller, which is
+ * what a test program needs; the receive path will call the same kernel code.
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/* MIRROR_CREATE: create the mirror of remote band node_id, owned by this fd
+ * (closing the fd drops it like any node). -EINVAL if node_id is in this
+ * host's own range or the remote arena size differs from the local one (the
+ * arena layout, and so every offset, depends on it); -EEXIST if the band
+ * already has a mirror. */
+struct rose_mirror_create {
+	__u32 node_id;       /* in:  band id on the publishing host */
+	__u32 _pad;          /* zero */
+	__u64 arena_bytes;   /* in:  the remote node's arena size; 0 = do not check */
+	__u64 payload_off;   /* out: start of the payload area, band-relative */
+	__u64 payload_size;  /* out: size of one generation of the payload area */
+	char  name[ROSE_NODE_NAME_MAX];   /* in: label for logs */
+};
+
+/* MIRROR_PUT: place one message in a mirror arena at the addresses it had on
+ * the sender and register it in a local topic's ring. seg[0] is the message
+ * (master) slot; seg[1..] are the slots it points into, exactly the list the
+ * sender gave PUBLISH_P2 as ref_vaddrs. Each segment occupies whole pages
+ * starting at a page-aligned virt_off.
+ *
+ * The receiver owns the copy's lifetime: the message is released to its
+ * subscribers at once (as PUBLISH_P2 with both RELEASE flags), so its pages
+ * come back when the last local reader returns it, or immediately if the
+ * topic has no subscriber.
+ *
+ * -EADDRINUSE: some page of the message still belongs to an earlier message
+ * that a local reader has not returned (the sender reused the address first).
+ * Nothing is placed and the incoming message is dropped; mirror_conflict_total
+ * counts these. */
+#define ROSE_MIRROR_MAX_SEGS  (ROSE_P2_MAX_REFS + 1)
+
+struct rose_mirror_seg {
+	__u64 virt_off;      /* in: band-relative offset of the slot on the sender */
+	__u64 size;          /* in: bytes */
+	__u64 data;          /* in: user pointer to the bytes */
+};
+
+struct rose_mirror_put {
+	__u32 node_id;       /* in:  the mirror (must be owned by this fd) */
+	__u32 topic_id;      /* in:  local topic to register in */
+	__u32 seg_count;     /* in:  1..ROSE_MIRROR_MAX_SEGS */
+	__u32 seq;           /* out: sequence assigned by the local ring */
+	__u64 msg_size;      /* in:  logical message size, as PUBLISH_P2 */
+	struct rose_mirror_seg seg[ROSE_MIRROR_MAX_SEGS];
+};
+
+#define ROSE_MIRROR_CREATE   _IOWR(ROSE_MAGIC, 50, struct rose_mirror_create)
+#define ROSE_MIRROR_PUT      _IOWR(ROSE_MAGIC, 51, struct rose_mirror_put)
+
 /* ─────────────────────────────────────────────────────────────
  * ABI signature: FNV-1a over every live ioctl command value (each encodes its
  * argument size), the address-band constants, and ROSE_ABI_VERSION. Kernel and

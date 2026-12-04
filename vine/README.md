@@ -4,8 +4,9 @@ ROSE Vine extends the ROSE topic data plane across hosts: every host runs ROSE,
 and a kernel component on each host links their arenas so a message published on
 one host is read on another through the same pointer, without serialization.
 
-**Status: design only. Nothing in `kernel/` or `rmw_rose_cpp/` has changed on
-this branch yet.** This directory holds the measurement harness, the layout
+**Status: step 1 of the plan (mirror arenas) is implemented in `kernel/` and
+tested without a network. Nothing crosses a wire yet, and `rmw_rose_cpp/` is
+unchanged.** This directory also holds the measurement harness, the layout
 checker and the baseline numbers the design rests on.
 
 - Branch `rose-vine`, on `main` at v1.4.1, the code the full paper was measured
@@ -26,6 +27,46 @@ Assumptions: every communicating host runs ROSE, hosts trust each other, and
 message layouts match (checked when a subscription is requested). Services,
 parameters and non-ROSE topics stay on the Fast DDS delegate.
 
+## Step 1: mirror arenas (implemented)
+
+A mirror arena is the receiving host's copy of a band that belongs to a node on
+another host, at the same virtual address. In the kernel it is a node whose id
+was chosen by the caller instead of by `CREATE_NODE`, so TAKE, RETURN,
+MAP_NODE, mmap, reclaim and the teardown after the owner's exit apply to it
+unchanged. What is new:
+
+- `host_id` and `host_nodes` (module parameters) divide the band region between
+  hosts: host h owns ids `[h*host_nodes, (h+1)*host_nodes)`. Local nodes are
+  created inside that range only. The defaults give one host every band, which
+  is the behaviour before Vine.
+- `ROSE_MIRROR_CREATE` creates the mirror of a remote band. It refuses a band
+  of this host and a remote arena of another size.
+- `ROSE_MIRROR_PUT` places a message (its slot and the slots it points into) at
+  the addresses it had on the sender, registers it in a local topic's ring and
+  releases it to the subscribers. If a local reader still holds a page of an
+  earlier message at one of those addresses, nothing is placed and the call
+  fails with `EADDRINUSE` (`mirror_conflict_total` counts these).
+- A mirror has no allocator, no quarantine and no huge zone: where a message
+  goes and when its address is reused are the sender's decisions.
+
+The bytes come from the caller in this step, which is what a test needs; the
+receive path of step 2 will call the same kernel function.
+
+`kernel/test_mirror.c` checks placement at the sender's address, pointers
+inside a message, the conflict rule, and that the copy's lifetime is the
+receiver's (return, lapping, a reader's exit, no subscriber, the owner's exit).
+Run it in a throw-away VM, not on a host that has ROSE loaded for other work:
+
+```
+cd kernel && make && cd ..
+vine/vm/run_vm.sh      # regression tests with defaults, then the mirror tests
+```
+
+Limits of this step: the band region still has 256 bands in total
+(`ROSE_MAX_NODES`), so `host_nodes` times the number of hosts is at most 256;
+sequence numbers are the local ring's, not the sender's; a mirror is owned by
+the fd that created it (the kernel-owned receive path comes with step 2).
+
 ## Layout
 
 | Path | What |
@@ -35,6 +76,7 @@ parameters and non-ROSE topics stay on the Fast DDS delegate.
 | `bench/raw/rawnet.c` | Socket baselines: TCP, UDP in 1400-byte datagrams, UDP with GSO/GRO |
 | `tools/layout/` | Dumps message layouts through the introspection typesupport; outputs from x86-64 and aarch64 |
 | `baseline/` | Measured results the design refers to |
+| `vm/run_vm.sh` | Boots a VM on the host's kernel and runs the kernel-level tests in it |
 
 The harness scripts are a snapshot of `/root/netpath_bench/scripts` and still
 carry that absolute path. Run them from there, or change the path first.
