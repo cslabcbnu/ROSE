@@ -727,7 +727,76 @@ struct rose_mirror_put {
 	struct rose_mirror_seg seg[ROSE_MIRROR_MAX_SEGS];
 };
 
+/* ── Vine links: messages between two hosts ──
+ *
+ * A link carries the messages of some local topics to one other host, in one
+ * direction. The fd that opens it owns it: closing the fd ends the link and
+ * drops what it holds (its subscriptions on the sending side; its mirrors and
+ * its place as the topics' publisher on the receiving side). An fd carries one
+ * link. Publishers and subscribers are not involved: a publisher publishes as
+ * always and the kernel reads the topic's ring like any subscriber; on the
+ * other host the kernel places each message in the mirror of the band it came
+ * from and registers it in the local topic's ring, where subscribers take it.
+ *
+ *   sending host:    VINE_CONNECT, then VINE_EXPORT per topic
+ *   receiving host:  VINE_LISTEN
+ *
+ * The two ends exchange profiles first and carry nothing if they differ.
+ * proto picks what the bytes travel on; the messages, their framing and what
+ * each end does with them are the same for both:
+ *   ROSE_VINE_TCP  a TCP connection. Every message arrives, in order; a slow
+ *                  receiver slows the link, and the ring skips to the newest.
+ *   ROSE_VINE_UDP  UDP datagrams, one per fragment, nothing resent: a message
+ *                  with a lost fragment is dropped.
+ * IPv4 only. A receiving end serves one sending host at a time. */
+#define ROSE_VINE_TCP  1
+#define ROSE_VINE_UDP  2
+
+struct rose_vine_endpoint {
+	__u32 proto;     /* ROSE_VINE_TCP or ROSE_VINE_UDP */
+	__u32 addr;      /* IPv4 address in network byte order; LISTEN: local address, 0 = any */
+	__u16 port;      /* host byte order */
+	__u16 _pad[3];   /* zero */
+};
+
+/* VINE_EXPORT: send a local topic's messages over this (connected) link. The
+ * topic is created if it does not exist yet, as SUBSCRIBE does; type_name and
+ * layout_hash may be empty and are then the topic's. Messages that live in
+ * imported device buffers, and messages that arrived over a link, are not
+ * sent. */
+struct rose_vine_export {
+	char  topic_name[ROSE_TOPIC_NAME_MAX];
+	char  type_name[ROSE_MAX_TYPE_NAME];
+	__u64 layout_hash;
+	struct rose_qos qos;
+};
+
+#define ROSE_VINE_ST_IDLE       0   /* sending: not connected; receiving: no peer yet */
+#define ROSE_VINE_ST_UP         1   /* profiles exchanged and equal */
+#define ROSE_VINE_ST_REFUSED    2   /* the other host's profile differs (see the kernel log) */
+
+struct rose_vine_status {
+	__u32 role;          /* 0 none, 1 sending, 2 receiving */
+	__u32 proto;
+	__u32 state;         /* ROSE_VINE_ST_* */
+	__u32 exports;       /* sending: topics exported */
+	struct rose_vine_profile peer;   /* valid once state is UP or REFUSED */
+	__u64 tx_msgs;       /* messages sent */
+	__u64 tx_bytes;      /* their payload bytes */
+	__u64 tx_skipped;    /* not sent: device buffer, or the send failed */
+	__u64 rx_msgs;       /* messages placed and registered */
+	__u64 rx_bytes;
+	__u64 rx_conflict;   /* dropped: a local reader still held the address */
+	__u64 rx_incomplete; /* dropped: a fragment never arrived (UDP) */
+	__u64 rx_refused;    /* dropped: unknown or refused topic, foreign band */
+	__u64 rx_bad;        /* malformed wire messages */
+};
+
 #define ROSE_MIRROR_CREATE   _IOWR(ROSE_MAGIC, 50, struct rose_mirror_create)
+#define ROSE_VINE_LISTEN     _IOW (ROSE_MAGIC, 53, struct rose_vine_endpoint)
+#define ROSE_VINE_CONNECT    _IOW (ROSE_MAGIC, 54, struct rose_vine_endpoint)
+#define ROSE_VINE_EXPORT     _IOW (ROSE_MAGIC, 55, struct rose_vine_export)
+#define ROSE_VINE_STATUS     _IOR (ROSE_MAGIC, 56, struct rose_vine_status)
 #define ROSE_VINE_PROFILE    _IOR (ROSE_MAGIC, 52, struct rose_vine_profile)
 #define ROSE_MIRROR_PUT      _IOWR(ROSE_MAGIC, 51, struct rose_mirror_put)
 

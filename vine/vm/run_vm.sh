@@ -32,7 +32,7 @@ insmod /rose_core.ko arena_mb=${ARENA_MB:-256} host_nodes=32 || { echo "INSMOD F
 /t/test_mirror --dump /own.profile >/dev/null && echo "PROFILE_HEX \$(od -An -v -tx1 /own.profile | tr -d ' \n')"
 /t/test_mirror --remote /remote.profile
 echo "##### kernel log"
-dmesg | grep -iE "BUG|WARNING|Oops|RIP:|Call Trace|general protection|refcount|ROSE: mirror refused|rose.*(fail|error)" | head -20
+dmesg | grep -iE "BUG|WARNING|Oops|RIP:|Call Trace|general protection|refcount|ROSE: remote host refused|rose.*(fail|error)" | head -20
 echo "##### VM_DONE"
 poweroff -f
 INIT

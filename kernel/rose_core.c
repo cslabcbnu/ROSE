@@ -353,6 +353,9 @@ struct rose_pubentry {
  * extra refs then outlive it, as every ref did before this list existed). */
 #define ROSE_SUB_HELD_MAX 32
 
+struct rose_vine_link;
+static void rose_vine_kick(struct rose_vine_link *l);
+
 struct rose_sub {
 	bool   valid;
 	int    sub_node_id;
@@ -362,6 +365,7 @@ struct rose_sub {
 	int    efd_fd;          /* the eventfd's descriptor in the owner, for TAKE_DRAIN */
 	struct file *owner;
 	struct io_uring_cmd *ucmd;   /* an asynchronous take waiting for a message */
+	struct rose_vine_link *klink; /* a Vine link reads this subscription: kick it on publish */
 	struct { int node_id; u32 slot_id; } held[ROSE_SUB_HELD_MAX];
 	u32    held_n;
 };
@@ -1499,50 +1503,45 @@ clash:
 
 /* CREATE_TOPIC: find-or-create a topic label. There is no per-topic arena or
  * layout; the topic just needs to exist with a QoS-sized publish ring. */
-static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinfo)
+static int rose_do_create_topic(struct file *f, struct rose_topic_info *ip)
 {
-	struct rose_topic_info info;
 	struct rose_topic *t;
 	int i;
 
-	if (copy_from_user(&info, uinfo, sizeof(info)))
-		return -EFAULT;
-	info.topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
-	info.type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
+	ip->topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
+	ip->type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
 
 	mutex_lock(&g_topics_lock);
-	t = rose_find_topic_locked(info.topic_name);
+	t = rose_find_topic_locked(ip->topic_name);
 	if (!t) {
-		t = rose_alloc_topic_locked(info.topic_name, info.type_name,
-					    info.layout_hash, &info.qos);
+		t = rose_alloc_topic_locked(ip->topic_name, ip->type_name,
+					    ip->layout_hash, &ip->qos);
 		if (!t) {
 			mutex_unlock(&g_topics_lock);
 			return -ENOMEM;
 		}
 		pr_info("ROSE: topic created [id=%d name=%s type=%s ring=%u durability=%u]\n",
 			t->id, t->name, t->type_name, t->entry_cap, t->qos.durability);
-	} else if (rose_topic_type_clash(t, &info)) {
+	} else if (rose_topic_type_clash(t, ip)) {
 		mutex_unlock(&g_topics_lock);
-		if (copy_to_user(uinfo, &info, sizeof(info)))
-			return -EFAULT;
 		return -EPROTO;
 	} else {
 		/* Retention is a publisher-side promise, so a publisher declaring
 		 * TRANSIENT_LOCAL upgrades a topic label that was created volatile
 		 * (subscriber-first, or by an earlier volatile publisher). Never
 		 * downgrades: an existing promise is not one caller's to withdraw. */
-		if (info.qos.durability == ROSE_DURABILITY_TRANSIENT_LOCAL)
+		if (ip->qos.durability == ROSE_DURABILITY_TRANSIENT_LOCAL)
 			t->qos.durability = ROSE_DURABILITY_TRANSIENT_LOCAL;
 		pr_info("ROSE: topic found [id=%d name=%s]\n", t->id, t->name);
 	}
-	info.topic_id = t->id;
+	ip->topic_id = t->id;
 	/* Actual durability in force, which rmw reports to rclcpp verbatim. */
-	info.qos.durability = t->qos.durability;
+	ip->qos.durability = t->qos.durability;
 	/* Report the ring size actually in force. On the find path this is the
 	 * first creator's clamped depth, not this caller's request — that is
 	 * what "actual QoS" means, and rmw reports it to rclcpp verbatim.
 	 * Leaving it 0 makes rclcpp reject KEEP_LAST(0) endpoints. */
-	info.ring_depth = t->entry_cap;
+	ip->ring_depth = t->entry_cap;
 	mutex_unlock(&g_topics_lock);
 
 	/* Register this publisher against its fd (see struct rose_pub). */
@@ -1571,44 +1570,53 @@ static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinf
 	}
 	mutex_unlock(&t->lock);
 
+	return 0;
+}
+
+/* The ioctl: -EPROTO still hands the caller the type the topic has. */
+static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinfo)
+{
+	struct rose_topic_info info;
+	int ret;
+
+	if (copy_from_user(&info, uinfo, sizeof(info)))
+		return -EFAULT;
+	ret = rose_do_create_topic(f, &info);
+	if (ret && ret != -EPROTO)
+		return ret;
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
-	return 0;
+	return ret;
 }
 
 /* SUBSCRIBE: register a subscriber (with its eventfd) on a topic. Creates the
  * topic label if it does not exist yet (subscriber-first). */
-static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
+static int rose_do_subscribe(struct file *f, struct rose_topic_info *ip)
 {
-	struct rose_topic_info info;
 	struct rose_topic *t;
 	struct eventfd_ctx *efd = NULL;
 	int i, sub_slot = -1;
 
-	if (copy_from_user(&info, uinfo, sizeof(info)))
-		return -EFAULT;
-	info.topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
-	info.type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
+	ip->topic_name[ROSE_TOPIC_NAME_MAX - 1] = '\0';
+	ip->type_name[ROSE_MAX_TYPE_NAME - 1] = '\0';
 
 	mutex_lock(&g_topics_lock);
-	t = rose_find_topic_locked(info.topic_name);
+	t = rose_find_topic_locked(ip->topic_name);
 	if (!t) {
-		t = rose_alloc_topic_locked(info.topic_name, info.type_name,
-					    info.layout_hash, &info.qos);
+		t = rose_alloc_topic_locked(ip->topic_name, ip->type_name,
+					    ip->layout_hash, &ip->qos);
 		if (!t) {
 			mutex_unlock(&g_topics_lock);
 			return -ENOMEM;
 		}
-	} else if (rose_topic_type_clash(t, &info)) {
+	} else if (rose_topic_type_clash(t, ip)) {
 		mutex_unlock(&g_topics_lock);
-		if (copy_to_user(uinfo, &info, sizeof(info)))
-			return -EFAULT;
 		return -EPROTO;
 	}
 	mutex_unlock(&g_topics_lock);
 
-	if (info.eventfd >= 0) {
-		efd = eventfd_ctx_fdget(info.eventfd);
+	if (ip->eventfd >= 0) {
+		efd = eventfd_ctx_fdget(ip->eventfd);
 		if (IS_ERR(efd))
 			return PTR_ERR(efd);
 	}
@@ -1627,31 +1635,30 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 		return -ENOMEM;
 	}
 	t->subs[sub_slot].valid       = true;
-	t->subs[sub_slot].sub_node_id = info.node_id;
+	t->subs[sub_slot].sub_node_id = ip->node_id;
 	t->subs[sub_slot].tail        = t->head;   /* start at current head */
 	t->subs[sub_slot].since       = t->head;   /* unrecv_subs counts it from here */
 	t->subs[sub_slot].held_n      = 0;
+	t->subs[sub_slot].klink       = NULL;
 	/* TRANSIENT_LOCAL reader on a TRANSIENT_LOCAL topic: a late joiner is
 	 * entitled to the retained history, so start behind head instead of at it.
 	 * Nothing else is needed — the retained entries are ordinary ring entries
 	 * whose slots are pinned, so the existing take path delivers them, and it
 	 * delivers them zero-copy. */
-	if (info.qos.durability == ROSE_DURABILITY_TRANSIENT_LOCAL &&
+	if (ip->qos.durability == ROSE_DURABILITY_TRANSIENT_LOCAL &&
 	    rose_topic_retains(t) && t->retain_count)
 		t->subs[sub_slot].tail =
 			t->head - min_t(u32, t->head, t->retain_count);
 	t->subs[sub_slot].efd         = efd;
-	t->subs[sub_slot].efd_fd      = efd ? info.eventfd : -1;
+	t->subs[sub_slot].efd_fd      = efd ? ip->eventfd : -1;
 	t->subs[sub_slot].owner       = f;
 	t->sub_count++;
 	mutex_unlock(&t->lock);
 
-	info.topic_id   = t->id;
-	info.sub_id     = sub_slot;
-	info.ring_depth = t->entry_cap;   /* see rose_create_topic */
-	info.qos.durability = t->qos.durability;
-	if (copy_to_user(uinfo, &info, sizeof(info)))
-		return -EFAULT;
+	ip->topic_id   = t->id;
+	ip->sub_id     = sub_slot;
+	ip->ring_depth = t->entry_cap;   /* see rose_create_topic */
+	ip->qos.durability = t->qos.durability;
 
 	/* A late joiner starts with messages already pending, and the only thing
 	 * that ever wakes a subscriber is a publish. Nudge its own eventfd so the
@@ -1662,10 +1669,26 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 		rose_eventfd_signal(efd);
 
 	pr_info("ROSE: subscribed [topic=%d name=%s sub_id=%d req_dur=%u topic_dur=%u retained=%u tail=%u head=%u]\n",
-		t->id, t->name, sub_slot, info.qos.durability,
+		t->id, t->name, sub_slot, ip->qos.durability,
 		t->qos.durability, t->retain_count, t->subs[sub_slot].tail,
 		t->head);
 	return 0;
+}
+
+/* The ioctl: -EPROTO still hands the caller the type the topic has. */
+static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
+{
+	struct rose_topic_info info;
+	int ret;
+
+	if (copy_from_user(&info, uinfo, sizeof(info)))
+		return -EFAULT;
+	ret = rose_do_subscribe(f, &info);
+	if (ret && ret != -EPROTO)
+		return ret;
+	if (copy_to_user(uinfo, &info, sizeof(info)))
+		return -EFAULT;
+	return ret;
 }
 
 static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo)
@@ -2470,6 +2493,8 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
 		if (t->subs[i].valid && t->subs[i].efd && !t->subs[i].ucmd)
 			rose_eventfd_signal(t->subs[i].efd);
+		if (t->subs[i].valid && t->subs[i].klink)
+			rose_vine_kick(t->subs[i].klink);
 	}
 
 	mutex_unlock(&t->lock);
@@ -4732,7 +4757,7 @@ static int rose_vine_profile_check(const struct rose_vine_profile *r)
 	rose_vine_fill_profile(&l);
 #define ROSE_VINE_SAME(field, fmt) do {						\
 	if (r->field != l.field) {						\
-		pr_warn("ROSE: mirror refused, hosts differ in " #field		\
+		pr_warn("ROSE: remote host refused, hosts differ in " #field		\
 			" [remote=" fmt " local=" fmt "]\n",			\
 			r->field, l.field);					\
 		return -EPROTO;							\
@@ -4752,27 +4777,25 @@ static int rose_vine_profile_check(const struct rose_vine_profile *r)
 	return 0;
 }
 
-static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *uarg)
+static int rose_do_mirror_create(struct file *f, u32 node_id,
+				 const struct rose_vine_profile *remote, const char *name)
 {
-	struct rose_mirror_create m;
 	struct rose_node *n;
 	int ret;
 
-	if (copy_from_user(&m, uarg, sizeof(m)))
-		return -EFAULT;
-	if (m.node_id >= MAX_NODES || m._pad)
+	if (node_id >= MAX_NODES)
 		return -EINVAL;
-	if ((int)m.node_id >= ROSE_LOCAL_LO && (int)m.node_id < ROSE_LOCAL_HI)
+	if ((int)node_id >= ROSE_LOCAL_LO && (int)node_id < ROSE_LOCAL_HI)
 		return -EINVAL;      /* this host's own band: nothing to mirror */
-	ret = rose_vine_profile_check(&m.remote);
+	ret = rose_vine_profile_check(remote);
 	if (ret)
 		return ret;
 	/* The band has to belong to the host the profile describes. */
-	if (m.remote.host_id == host_id || m.node_id / host_nodes != m.remote.host_id)
+	if (remote->host_id == host_id || node_id / host_nodes != remote->host_id)
 		return -EINVAL;
 
 	mutex_lock(&g_nodes_lock);
-	n = &g_nodes[m.node_id];
+	n = &g_nodes[node_id];
 	if (n->valid) {
 		mutex_unlock(&g_nodes_lock);
 		return -EEXIST;
@@ -4783,12 +4806,11 @@ static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *
 	init_waitqueue_head(&n->io_wq);
 	n->valid  = true;
 	n->mirror = true;
-	n->id     = m.node_id;
+	n->id     = node_id;
 	n->pid    = current->pid;
 	n->owner  = f;
 	INIT_WORK(&n->teardown_work, rose_node_teardown_work);
-	m.name[ROSE_NODE_NAME_MAX - 1] = '\0';
-	strscpy(n->name, m.name[0] ? m.name : "mirror", ROSE_NODE_NAME_MAX);
+	strscpy(n->name, name && name[0] ? name : "mirror", ROSE_NODE_NAME_MAX);
 	mutex_unlock(&g_nodes_lock);
 
 	ret = rose_ensure_node_arena(n);
@@ -4809,9 +4831,21 @@ static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *
 	mutex_unlock(&n->lock);
 
 	pr_info("ROSE: mirror created [id=%u name=%s host=%u base=0x%llx]\n",
-		m.node_id, n->name, m.remote.host_id,
-		(unsigned long long)ROSE_NODE_BASE_VADDR(m.node_id));
+		node_id, n->name, remote->host_id,
+		(unsigned long long)ROSE_NODE_BASE_VADDR(node_id));
 	return 0;
+}
+
+static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *uarg)
+{
+	struct rose_mirror_create m;
+
+	if (copy_from_user(&m, uarg, sizeof(m)))
+		return -EFAULT;
+	if (m._pad)
+		return -EINVAL;
+	m.name[ROSE_NODE_NAME_MAX - 1] = '\0';
+	return rose_do_mirror_create(f, m.node_id, &m.remote, m.name);
 }
 
 /* Give back slots rose_mirror_put() set up but could not publish. They are
@@ -4827,34 +4861,39 @@ static void rose_mirror_unwind(struct rose_node *n, const u32 *sids, u32 cnt)
 	mutex_unlock(&n->lock);
 }
 
-static int rose_mirror_put(struct file *f, struct rose_mirror_put __user *uarg)
-{
-	struct rose_mirror_put m;
-	struct rose_p2_publish p;
+/* A message being placed in a mirror: where its segments go and the slots
+ * set up for them. Filled by rose_mirror_begin(). */
+struct rose_mirror_msg {
 	struct rose_node *n;
-	unsigned long idx[ROSE_MIRROR_MAX_SEGS], nr[ROSE_MIRROR_MAX_SEGS];
-	u32 gen[ROSE_MIRROR_MAX_SEGS], sids[ROSE_MIRROR_MAX_SEGS];
+	u32 seg_count;
+	u64 virt_off[ROSE_MIRROR_MAX_SEGS];
+	u64 size[ROSE_MIRROR_MAX_SEGS];
+	unsigned long idx[ROSE_MIRROR_MAX_SEGS];   /* first arena page of each segment */
+	u32 sids[ROSE_MIRROR_MAX_SEGS];
+};
+
+/* Admit a message to mirror n at the sender's addresses (mm->virt_off, size,
+ * seg_count set by the caller) and set up its slots, BORROWED and owned by f.
+ * Nothing is changed unless every segment is admitted. -EADDRINUSE: a local
+ * reader still holds a page one of the segments needs. */
+static int rose_mirror_begin(struct file *f, struct rose_node *n, struct rose_mirror_msg *mm)
+{
+	unsigned long nr[ROSE_MIRROR_MAX_SEGS];
+	u32 gen[ROSE_MIRROR_MAX_SEGS];
 	u32 i, j, found = 0;
 	int ret;
 
-	if (copy_from_user(&m, uarg, sizeof(m)))
-		return -EFAULT;
-	if (!m.seg_count || m.seg_count > ROSE_MIRROR_MAX_SEGS)
+	if (!mm->seg_count || mm->seg_count > ROSE_MIRROR_MAX_SEGS)
 		return -EINVAL;
-	if (m.topic_id >= MAX_TOPICS || !g_topics[m.topic_id].valid)
-		return -EINVAL;
-	n = rose_get_owned_node(f, m.node_id);
-	if (!n || !n->mirror)
-		return -ENODEV;
 	if (rose_ensure_node_arena(n))
 		return -ENOMEM;
+	mm->n = n;
 
 	mutex_lock(&n->lock);
 
-	/* 1) where each segment goes, and whether it may go there. Nothing is
-	 * changed until every segment has been admitted. */
-	for (i = 0; i < m.seg_count; i++) {
-		u64 off = m.seg[i].virt_off, size = m.seg[i].size, rel;
+	/* 1) where each segment goes, and whether it may go there. */
+	for (i = 0; i < mm->seg_count; i++) {
+		u64 off = mm->virt_off[i], size = mm->size[i], rel;
 
 		ret = -EINVAL;
 		if (!size || (off & ~PAGE_MASK) || off < n->payload_off ||
@@ -4864,45 +4903,45 @@ static int rose_mirror_put(struct file *f, struct rose_mirror_put __user *uarg)
 		gen[i] = (u32)(rel / n->payload_size);
 		if (gen[i] >= n->gen_max)
 			goto out_unlock;
-		idx[i] = (unsigned long)((rel % n->payload_size) >> PAGE_SHIFT);
+		mm->idx[i] = (unsigned long)((rel % n->payload_size) >> PAGE_SHIFT);
 		nr[i]  = (unsigned long)(ALIGN(size, PAGE_SIZE) >> PAGE_SHIFT);
-		if (nr[i] > n->lut_pages || idx[i] > n->lut_pages - nr[i])
+		if (nr[i] > n->lut_pages || mm->idx[i] > n->lut_pages - nr[i])
 			goto out_unlock;
 		for (j = 0; j < i; j++)
-			if (idx[i] < idx[j] + nr[j] && idx[j] < idx[i] + nr[i])
+			if (mm->idx[i] < mm->idx[j] + nr[j] && mm->idx[j] < mm->idx[i] + nr[i])
 				goto out_unlock;   /* two segments of one message overlap */
 		/* The address is the sender's, the lifetime is ours: a page still
 		 * marked here belongs to an earlier message some local reader has not
 		 * returned. Its bytes cannot be replaced under that reader, and the
 		 * new message cannot live anywhere else, so the new one is dropped. */
-		if (find_next_bit(n->pmap, idx[i] + nr[i], idx[i]) < idx[i] + nr[i]) {
+		if (find_next_bit(n->pmap, mm->idx[i] + nr[i], mm->idx[i]) < mm->idx[i] + nr[i]) {
 			mirror_conflict_total++;
 			ret = -EADDRINUSE;
 			goto out_unlock;
 		}
 	}
-	for (i = 0; i < n->slot_cap && found < m.seg_count; i++)
+	for (i = 0; i < n->slot_cap && found < mm->seg_count; i++)
 		if (n->slots[i].state == ROSE_S_FREE)
-			sids[found++] = i;
-	if (found < m.seg_count) {
+			mm->sids[found++] = i;
+	if (found < mm->seg_count) {
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
 
 	/* 2) the slots, exactly as rose_alloc_one() leaves them, but at the
 	 * sender's addresses. */
-	for (i = 0; i < m.seg_count; i++) {
-		struct rose_slot *s = &n->slots[sids[i]];
+	for (i = 0; i < mm->seg_count; i++) {
+		struct rose_slot *s = &n->slots[mm->sids[i]];
 		unsigned long pg;
 
-		bitmap_set(n->pmap, idx[i], nr[i]);
-		for (pg = idx[i]; pg < idx[i] + nr[i]; pg++)
+		bitmap_set(n->pmap, mm->idx[i], nr[i]);
+		for (pg = mm->idx[i]; pg < mm->idx[i] + nr[i]; pg++)
 			n->pgen[pg] = gen[i];
 		s->state       = ROSE_S_BORROWED;
 		s->topic_id    = -1;
-		s->payload_off = n->payload_off + ((u64)idx[i] << PAGE_SHIFT);
-		s->virt_off    = m.seg[i].virt_off;
-		s->size        = m.seg[i].size;
+		s->payload_off = n->payload_off + ((u64)mm->idx[i] << PAGE_SHIFT);
+		s->virt_off    = mm->virt_off[i];
+		s->size        = mm->size[i];
 		s->seq         = 0;
 		s->unrecv_subs = 0;
 		s->owner       = f;
@@ -4914,71 +4953,129 @@ static int rose_mirror_put(struct file *f, struct rose_mirror_put __user *uarg)
 		s->dmabuf_pins = 0;
 		s->watch_efd   = NULL;
 		s->is_import   = false;
-		rose_lut_stamp(n, s->payload_off, s->size, sids[i]);
+		rose_lut_stamp(n, s->payload_off, s->size, mm->sids[i]);
 	}
+	ret = 0;
+out_unlock:
 	mutex_unlock(&n->lock);
+	return ret;
+}
 
-	/* 3) the bytes. The slots are BORROWED and owned by this fd, so nothing
-	 * else can take or free them while the lock is down. This is the one copy
-	 * of the receive path: from where the bytes arrived to where the message
-	 * lives. */
+/* The page that holds byte `off` of segment `seg`. The slots are BORROWED and
+ * owned by the caller, so nothing else can take or free them meanwhile. */
+static struct page *rose_mirror_page(struct rose_mirror_msg *mm, u32 seg, u64 off)
+{
+	return rose_payload_page(mm->n, mm->idx[seg] + (unsigned long)(off >> PAGE_SHIFT));
+}
+
+/* Register a filled message in a local topic's ring, releasing it to its
+ * readers in the same step. From here it is an ordinary published message. */
+static int rose_mirror_commit(struct file *f, struct rose_mirror_msg *mm, u32 topic_id,
+			      u64 msg_size, u32 *seq)
+{
+	struct rose_p2_publish p;
+	struct rose_node *n = mm->n;
+	u32 i;
+	int ret;
+
+	/* A page may have carried an earlier message: do not leave its tail
+	 * readable behind this one. */
+	for (i = 0; i < mm->seg_count; i++) {
+		u32 tail = (u32)(mm->size[i] & ~PAGE_MASK);
+		struct page *page;
+		void *dst;
+
+		if (!tail)
+			continue;
+		page = rose_mirror_page(mm, i, mm->size[i] - 1);
+		if (!page)
+			return -ENOMEM;
+		dst = kmap_local_page(page);
+		memset(dst + tail, 0, PAGE_SIZE - tail);
+		kunmap_local(dst);
+		flush_dcache_page(page);
+	}
+
+	memset(&p, 0, sizeof(p));
+	p.slot_id   = mm->sids[0];
+	p.topic_id  = topic_id;
+	p.node_id   = n->id;
+	p.flags     = ROSE_P2_PUB_RELEASE | ROSE_P2_PUB_RELEASE_REFS;
+	p.msg_size  = msg_size;
+	p.ref_count = mm->seg_count - 1;
+	for (i = 1; i < mm->seg_count; i++)
+		p.ref_vaddrs[i - 1] = ROSE_NODE_BASE_VADDR(n->id) + mm->virt_off[i];
+	ret = rose_do_publish(f, &p, current->mm);
+	if (ret)
+		return ret;
+	mirror_put_total++;
+	if (seq)
+		*seq = p.seq;
+	return 0;
+}
+
+static int rose_mirror_put(struct file *f, struct rose_mirror_put __user *uarg)
+{
+	struct rose_mirror_put m;
+	struct rose_mirror_msg mm;
+	struct rose_node *n;
+	u32 i;
+	int ret;
+
+	if (copy_from_user(&m, uarg, sizeof(m)))
+		return -EFAULT;
+	if (!m.seg_count || m.seg_count > ROSE_MIRROR_MAX_SEGS)
+		return -EINVAL;
+	if (m.topic_id >= MAX_TOPICS || !g_topics[m.topic_id].valid)
+		return -EINVAL;
+	n = rose_get_owned_node(f, m.node_id);
+	if (!n || !n->mirror)
+		return -ENODEV;
+
+	mm.seg_count = m.seg_count;
+	for (i = 0; i < m.seg_count; i++) {
+		mm.virt_off[i] = m.seg[i].virt_off;
+		mm.size[i]     = m.seg[i].size;
+	}
+	ret = rose_mirror_begin(f, n, &mm);
+	if (ret)
+		return ret;
+
+	/* The bytes: the one copy of the receive path, from where they arrived
+	 * to where the message lives. */
 	for (i = 0; i < m.seg_count; i++) {
 		const void __user *src = u64_to_user_ptr(m.seg[i].data);
 		u64 done = 0, size = m.seg[i].size;
-		unsigned long pg = idx[i];
 
 		while (done < size) {
 			size_t chunk = min_t(u64, size - done, PAGE_SIZE);
-			struct page *page = rose_payload_page(n, pg);
+			struct page *page = rose_mirror_page(&mm, i, done);
 			void *dst;
 
-			if (!page) {
-				ret = -ENOMEM;
+			ret = -ENOMEM;
+			if (!page)
 				goto out_unwind;
-			}
 			dst = kmap_local_page(page);
 			if (copy_from_user(dst, src + done, chunk)) {
 				kunmap_local(dst);
 				ret = -EFAULT;
 				goto out_unwind;
 			}
-			/* The page may have carried an earlier message: do not leave
-			 * its tail readable behind this one. */
-			if (chunk < PAGE_SIZE)
-				memset(dst + chunk, 0, PAGE_SIZE - chunk);
 			kunmap_local(dst);
 			flush_dcache_page(page);
 			done += chunk;
-			pg++;
 		}
 	}
 
-	/* 4) register in the local ring, releasing the message to its readers in
-	 * the same step. From here it is an ordinary published message. */
-	memset(&p, 0, sizeof(p));
-	p.slot_id   = sids[0];
-	p.topic_id  = m.topic_id;
-	p.node_id   = n->id;
-	p.flags     = ROSE_P2_PUB_RELEASE | ROSE_P2_PUB_RELEASE_REFS;
-	p.msg_size  = m.msg_size;
-	p.ref_count = m.seg_count - 1;
-	for (i = 1; i < m.seg_count; i++)
-		p.ref_vaddrs[i - 1] = ROSE_NODE_BASE_VADDR(n->id) + m.seg[i].virt_off;
-	ret = rose_do_publish(f, &p, current->mm);
+	ret = rose_mirror_commit(f, &mm, m.topic_id, m.msg_size, &m.seq);
 	if (ret)
 		goto out_unwind;
-
-	mirror_put_total++;
-	m.seq = p.seq;
 	if (copy_to_user(uarg, &m, sizeof(m)))
 		return -EFAULT;
 	return 0;
 
 out_unwind:
-	rose_mirror_unwind(n, sids, m.seg_count);
-	return ret;
-out_unlock:
-	mutex_unlock(&n->lock);
+	rose_mirror_unwind(n, mm.sids, m.seg_count);
 	return ret;
 }
 
@@ -5490,6 +5587,8 @@ static int rose_write_slot(struct file *f, struct rose_p2_write __user *uarg)
 	return ret < 0 ? (int)ret : 0;
 }
 
+#include "rose_vine.c"
+
 static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	void __user *uarg = (void __user *)arg;
@@ -5517,6 +5616,10 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_IMPORT_DMABUF:  return rose_import_dmabuf(f, uarg);
 	case ROSE_SLOT_INFO:      return rose_slot_info(f, uarg);
 	case ROSE_VINE_PROFILE:   return rose_vine_profile(uarg);
+	case ROSE_VINE_LISTEN:    return rose_vine_open(f, uarg, ROSE_VINE_ROLE_RX);
+	case ROSE_VINE_CONNECT:   return rose_vine_open(f, uarg, ROSE_VINE_ROLE_TX);
+	case ROSE_VINE_EXPORT:    return rose_vine_export(f, uarg);
+	case ROSE_VINE_STATUS:    return rose_vine_status(f, uarg);
 	case ROSE_MIRROR_CREATE:  return rose_mirror_create(f, uarg);
 	case ROSE_MIRROR_PUT:     return rose_mirror_put(f, uarg);
 	default:
@@ -5532,6 +5635,7 @@ static int rose_open(struct inode *ino, struct file *f)
 
 static int rose_release(struct inode *ino, struct file *f)
 {
+	rose_vine_close(f);
 	rose_release_owner(f);
 	return 0;
 }

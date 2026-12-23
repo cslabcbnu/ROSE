@@ -49,8 +49,8 @@ unchanged. What is new:
 - A mirror has no allocator, no quarantine and no huge zone: where a message
   goes and when its address is reused are the sender's decisions.
 
-The bytes come from the caller in this step, which is what a test needs; the
-receive path of step 2 will call the same kernel function.
+`ROSE_MIRROR_PUT` takes the bytes from the caller, which is what a test needs;
+the receive path of step 2 uses the same kernel functions underneath.
 
 `kernel/test_mirror.c` checks placement at the sender's address, pointers
 inside a message, the conflict rule, and that the copy's lifetime is the
@@ -92,10 +92,81 @@ vine/vm/run_vm.sh --pair b.profile a.profile
 sudo kernel/test_mirror --remote a.profile
 ```
 
-Limits of this step: the band region still has 256 bands in total
+## Step 2: links between hosts (implemented, over TCP and UDP)
+
+A link carries the messages of exported topics from one host to another, in
+one direction. `kernel/rose_vine.c`; the wire format is in
+`kernel/rose_vine_wire.h`.
+
+```
+host A                                         host B
+publisher --PUBLISH--> topic ring              topic ring --TAKE--> subscriber
+                          |  (kernel thread reads it          ^
+                          v   as a subscriber)                | registered here
+                       sending end  == TCP or UDP ==>  receiving end
+                                                       places the message in the
+                                                       mirror of its band, at the
+                                                       address it had on A
+```
+
+- Sending host: `ROSE_VINE_CONNECT` (peer address, TCP or UDP), then
+  `ROSE_VINE_EXPORT` per topic. Receiving host: `ROSE_VINE_LISTEN`.
+  `ROSE_VINE_STATUS` reports state and counters. The fd owns the link; closing
+  it ends the link and drops what it held.
+- The two ends exchange profiles first (HELLO) and carry nothing if they
+  differ. Topics are announced by name, type and layout hash (TOPIC) and go
+  through the receiving host's ordinary type check; a topic that clashes is
+  refused, the others are unaffected.
+- A message is its master slot plus the slots it points into, each sent with
+  the band-relative address it had on the sender (DATA). The receiving end
+  creates the band's mirror when its first message arrives.
+- The publish ring is the link's queue. A link slower than the publisher does
+  not slow the publisher: the ring laps the link and it continues with the
+  newest message.
+- A message that arrived over a link is not sent on.
+
+Three layers, of which only the last differs between transports: the wire
+messages, what each end does with them, and how bytes move (`struct
+rose_vine_xport`: a stream or datagrams). TCP delivers every message it
+accepts, in order. UDP sends a message as fragments of at most one Ethernet
+frame and resends nothing: a message with a lost fragment is dropped
+(`rx_incomplete`). A transport of our own is a later question; this step is
+about whether the structure works.
+
+Checked with `kernel/test_vine.c` (a publisher and a subscriber that know
+nothing of the network; the subscriber verifies address, bytes, order and the
+pointer inside each message):
+
+```
+vine/vm/run_pair.sh                      # two VMs on a virtual cable: 5 cases each over TCP and UDP
+ARENA_B=128 vine/vm/run_pair.sh          # a host built differently: both links refused, the field named
+PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=/root/vine_kernel \
+  vine/vm/run_peer.sh eno2 10.77.1.3     # a VM on a real NIC and a real second machine, both directions at once
+```
+
+Between this x86-64 host (VM on the NIC) and a Raspberry Pi 4 over a direct
+cable, all cases pass in both directions on both transports: every message at
+the sender's address with the sender's bytes, pointers valid, in order; held
+messages unchanged while messages for their addresses were dropped. Also
+checked between two VMs: a receiver killed and replaced under a running
+sender, a sender killed in the middle of large messages, and a publisher far
+faster than the link. The VM runs say that the path works, not how fast it is.
+
+Limits of this step:
+- Both ends copy (pages to socket, socket to pages). Sending page references
+  needs the slot held until the network stack lets go of the pages.
+- A band is mirrored by one receiving link, and a receiving link serves one
+  sending host: one link per pair of hosts and direction, carrying all topics.
+- The peer is given by address; there is no discovery. IPv4 only.
+- Nothing authenticates the peer: hosts are assumed to trust each other.
+- Messages in imported device buffers are not sent.
+- A receive thread per link places messages; it is woken per datagram on UDP.
+- Sequence numbers on the receiving host are its own ring's.
+- rmw_rose_cpp does not use links yet; only the kernel-level test does.
+
+Limits of step 1: the band region still has 256 bands in total
 (`ROSE_MAX_NODES`), so `host_nodes` times the number of hosts is at most 256;
-sequence numbers are the local ring's, not the sender's; a mirror is owned by
-the fd that created it (the kernel-owned receive path comes with step 2).
+sequence numbers are the local ring's, not the sender's.
 
 ## Layout
 
