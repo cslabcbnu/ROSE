@@ -39,8 +39,8 @@ unchanged. What is new:
   hosts: host h owns ids `[h*host_nodes, (h+1)*host_nodes)`. Local nodes are
   created inside that range only. The defaults give one host every band, which
   is the behaviour before Vine.
-- `ROSE_MIRROR_CREATE` creates the mirror of a remote band. It refuses a band
-  of this host and a remote arena of another size.
+- `ROSE_MIRROR_CREATE` creates the mirror of a remote band, given the profile
+  of the host that owns it (below). It refuses a band of this host.
 - `ROSE_MIRROR_PUT` places a message (its slot and the slots it points into) at
   the addresses it had on the sender, registers it in a local topic's ring and
   releases it to the subscribers. If a local reader still holds a page of an
@@ -60,6 +60,36 @@ Run it in a throw-away VM, not on a host that has ROSE loaded for other work:
 ```
 cd kernel && make && cd ..
 vine/vm/run_vm.sh      # regression tests with defaults, then the mirror tests
+```
+
+### Host profiles: which hosts can exchange messages
+
+A message crosses hosts as the bytes it has in memory, so nothing is converted
+on the way, and two hosts can exchange ROSE messages only if those bytes and
+their addresses mean the same on both. `ROSE_VINE_PROFILE` returns what that
+depends on for this host: byte order, pointer width, page size (slots are whole
+pages), where the band region and a band's payload area are, the arena size,
+how bands are divided between hosts, and the ROSE interface version.
+`ROSE_MIRROR_CREATE` compares the remote host's profile with its own and
+refuses with `EPROTO` if any field differs; the kernel log names the field.
+
+The target is 64-bit Linux hosts of either architecture: an x86-64 machine and
+an aarch64 one agree on all of it when they run the same ROSE with the same
+`arena_mb` and `host_nodes`. A 32-bit or big-endian host, or one with another
+page size, is refused rather than served wrongly. The layout of a message type
+is a separate question, decided by the compiler and the C++ library and checked
+per topic through its layout hash.
+
+Until there is a network path, two machines are checked against each other by
+handing each the other's profile:
+
+```
+# on machine B (module loaded with host_id=1 host_nodes=32)
+sudo kernel/test_mirror --dump b.profile
+# on machine A, in the VM as host 0
+vine/vm/run_vm.sh --pair b.profile a.profile
+# back on B
+sudo kernel/test_mirror --remote a.profile
 ```
 
 Limits of this step: the band region still has 256 bands in total

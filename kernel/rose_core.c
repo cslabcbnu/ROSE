@@ -824,22 +824,33 @@ static void rose_free_node_arena(struct rose_node *n)
 }
 
 /* Allocate + initialize a node's arena, slot table, and page->slot LUT. */
-static int rose_init_node_arena(struct rose_node *n)
+/* Where the payload area of an arena starts. A function of the arena size, the
+ * page size and the PMD size only, so two hosts that agree on those lay their
+ * arenas out identically; the Vine profile carries the result so that they can
+ * check instead of assume. */
+static u64 rose_arena_payload_start(void)
 {
-	u64 lut_bytes, payload_start, max_pages;
-	u32 i;
-
-	n->shm_size = ROSE_ARENA_SIZE;
+	u64 max_pages, lut_bytes;
 
 	/* LUT: one u32 per payload page (a u16 capped the arena at 256 MB, since
 	 * a 257 MB arena has more pages than 16 bits of slot id). Sized for the
 	 * whole region (slight over-estimate) to keep offset math simple. */
-	max_pages = n->shm_size >> PAGE_SHIFT;
+	max_pages = ROSE_ARENA_SIZE >> PAGE_SHIFT;
 	lut_bytes = ALIGN(max_pages * sizeof(u32), PAGE_SIZE);
 	/* PMD-aligned so a huge-zone chunk is PMD-aligned in every process: the
 	 * band base is 4 GB-aligned and payload_size stays a whole number of
 	 * chunks for an even arena_mb. Address space only. */
-	payload_start = ALIGN(ROSE_P2_LUT_OFF + lut_bytes, PMD_SIZE);
+	return ALIGN(ROSE_P2_LUT_OFF + lut_bytes, PMD_SIZE);
+}
+
+static int rose_init_node_arena(struct rose_node *n)
+{
+	u64 payload_start;
+	u32 i;
+
+	n->shm_size = ROSE_ARENA_SIZE;
+
+	payload_start = rose_arena_payload_start();
 	if (payload_start >= n->shm_size)
 		return -ENOMEM;
 
@@ -4684,6 +4695,63 @@ static int rose_topic_counts(struct file *f, struct rose_topic_counts __user *ua
  * new operation is rose_mirror_put(): slots at addresses the sender chose.
  * ═════════════════════════════════════════════════════════════ */
 
+static void rose_vine_fill_profile(struct rose_vine_profile *p)
+{
+	memset(p, 0, sizeof(*p));
+	p->version      = ROSE_VINE_PROFILE_VERSION;
+	p->byte_order   = ROSE_VINE_BYTE_ORDER;
+	p->word_bits    = BITS_PER_LONG;
+	p->page_size    = PAGE_SIZE;
+	p->host_id      = host_id;
+	p->host_nodes   = host_nodes;
+	p->abi          = rose_abi_signature();
+	p->system_base  = ROSE_SYSTEM_BASE;
+	p->node_stride  = ROSE_NODE_STRIDE;
+	p->arena_bytes  = ROSE_ARENA_SIZE;
+	p->payload_off  = rose_arena_payload_start();
+	p->payload_size = ROSE_ARENA_SIZE - p->payload_off;
+}
+
+static int rose_vine_profile(struct rose_vine_profile __user *uarg)
+{
+	struct rose_vine_profile p;
+
+	rose_vine_fill_profile(&p);
+	return copy_to_user(uarg, &p, sizeof(p)) ? -EFAULT : 0;
+}
+
+/* May a band of the host described by r be mirrored here? Every field has to
+ * agree: nothing is converted on the way, so a difference in any of them means
+ * the bytes or the addresses would mean something else on this host. Names the
+ * first field that differs, since "incompatible" alone is no help in bringing
+ * two machines together. */
+static int rose_vine_profile_check(const struct rose_vine_profile *r)
+{
+	struct rose_vine_profile l;
+
+	rose_vine_fill_profile(&l);
+#define ROSE_VINE_SAME(field, fmt) do {						\
+	if (r->field != l.field) {						\
+		pr_warn("ROSE: mirror refused, hosts differ in " #field		\
+			" [remote=" fmt " local=" fmt "]\n",			\
+			r->field, l.field);					\
+		return -EPROTO;							\
+	} } while (0)
+	ROSE_VINE_SAME(version,      "%u");
+	ROSE_VINE_SAME(byte_order,   "0x%08x");
+	ROSE_VINE_SAME(word_bits,    "%u");
+	ROSE_VINE_SAME(page_size,    "%u");
+	ROSE_VINE_SAME(host_nodes,   "%u");
+	ROSE_VINE_SAME(abi,          "0x%08x");
+	ROSE_VINE_SAME(system_base,  "0x%llx");
+	ROSE_VINE_SAME(node_stride,  "0x%llx");
+	ROSE_VINE_SAME(arena_bytes,  "%llu");
+	ROSE_VINE_SAME(payload_off,  "%llu");
+	ROSE_VINE_SAME(payload_size, "%llu");
+#undef ROSE_VINE_SAME
+	return 0;
+}
+
 static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *uarg)
 {
 	struct rose_mirror_create m;
@@ -4696,10 +4764,11 @@ static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *
 		return -EINVAL;
 	if ((int)m.node_id >= ROSE_LOCAL_LO && (int)m.node_id < ROSE_LOCAL_HI)
 		return -EINVAL;      /* this host's own band: nothing to mirror */
-	/* The arena layout (where the payload area starts, how large one
-	 * generation is) follows from the arena size, and every offset the sender
-	 * hands out is relative to that layout. */
-	if (m.arena_bytes && m.arena_bytes != ROSE_ARENA_SIZE)
+	ret = rose_vine_profile_check(&m.remote);
+	if (ret)
+		return ret;
+	/* The band has to belong to the host the profile describes. */
+	if (m.remote.host_id == host_id || m.node_id / host_nodes != m.remote.host_id)
 		return -EINVAL;
 
 	mutex_lock(&g_nodes_lock);
@@ -4723,30 +4792,24 @@ static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *
 	mutex_unlock(&g_nodes_lock);
 
 	ret = rose_ensure_node_arena(n);
-	if (!ret) {
-		/* No huge zone: its chunks are populated by the allocating side's
-		 * worker, and a mirror never allocates. Every page arrives through
-		 * rose_payload_page(), so the whole payload area is the 4 KB zone. */
-		mutex_lock(&n->lock);
-		bitmap_free(n->hmap);
-		n->hmap = NULL;
-		n->huge_chunks = 0;
-		n->huge_zone_start = n->lut_pages;
-		m.payload_off  = n->payload_off;
-		m.payload_size = n->payload_size;
-		mutex_unlock(&n->lock);
-		if (copy_to_user(uarg, &m, sizeof(m)))
-			ret = -EFAULT;
-	}
 	if (ret) {
 		mutex_lock(&g_nodes_lock);
 		rose_free_node_arena(n);
 		mutex_unlock(&g_nodes_lock);
 		return ret;
 	}
+	/* No huge zone: its chunks are populated by the allocating side's worker,
+	 * and a mirror never allocates. Every page arrives through
+	 * rose_payload_page(), so the whole payload area is the 4 KB zone. */
+	mutex_lock(&n->lock);
+	bitmap_free(n->hmap);
+	n->hmap = NULL;
+	n->huge_chunks = 0;
+	n->huge_zone_start = n->lut_pages;
+	mutex_unlock(&n->lock);
 
 	pr_info("ROSE: mirror created [id=%u name=%s host=%u base=0x%llx]\n",
-		m.node_id, n->name, m.node_id / host_nodes,
+		m.node_id, n->name, m.remote.host_id,
 		(unsigned long long)ROSE_NODE_BASE_VADDR(m.node_id));
 	return 0;
 }
@@ -5453,6 +5516,7 @@ static long rose_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	case ROSE_EXPORT_DMABUF:  return rose_export_dmabuf(f, uarg);
 	case ROSE_IMPORT_DMABUF:  return rose_import_dmabuf(f, uarg);
 	case ROSE_SLOT_INFO:      return rose_slot_info(f, uarg);
+	case ROSE_VINE_PROFILE:   return rose_vine_profile(uarg);
 	case ROSE_MIRROR_CREATE:  return rose_mirror_create(f, uarg);
 	case ROSE_MIRROR_PUT:     return rose_mirror_put(f, uarg);
 	default:

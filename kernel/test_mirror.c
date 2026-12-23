@@ -15,7 +15,14 @@
  *
  * Needs the module loaded with room for another host's bands, e.g.
  *   insmod rose_core.ko host_nodes=32
- * Build with `make tests`, run with sudo. */
+ * Build with `make tests`, run with sudo.
+ *
+ *   test_mirror                      the "remote" host is made up: this host's profile under another host number
+ *   test_mirror --dump FILE          write this host's profile to FILE and stop
+ *   test_mirror --remote FILE        mirror a band of the host whose profile is in FILE (written by --dump there)
+ *
+ * The last two are how two real machines are checked against each other
+ * before there is a network path: each mirrors the other from its profile. */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -41,6 +48,15 @@ static unsigned long param(const char *name)
 	f = fopen(path, "r");
 	if (f) { if (fscanf(f, "%lu", &v) != 1) v = 0; fclose(f); }
 	return v;
+}
+
+static void show(const char *who, const struct rose_vine_profile *p)
+{
+	printf("  %s: host %u of %u-band hosts, %u-bit, %s-endian, page %u, abi %08x, arena %llu MB, payload at +%llu (%llu bytes)\n",
+	       who, p->host_id, p->host_nodes, p->word_bits,
+	       p->byte_order == ROSE_VINE_BYTE_ORDER ? "same" : "other", p->page_size, p->abi,
+	       (unsigned long long)(p->arena_bytes >> 20), (unsigned long long)p->payload_off,
+	       (unsigned long long)p->payload_size);
 }
 
 static void fill(uint8_t *b, size_t n, uint8_t seed)
@@ -77,13 +93,13 @@ static int give_back(int fd, const struct rose_p2_take *tk)
 	return ioctl(fd, ROSE_RETURN_SLOT_P2, &rt);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	const long PG = getpagesize();
 	unsigned long host_id = param("host_id"), host_nodes = param("host_nodes");
 	unsigned long local_lo = host_id * host_nodes, local_hi = local_lo + host_nodes;
-	uint64_t arena_bytes = (uint64_t)param("arena_mb") << 20;
-	int fm, fs, fs2;
+	int fm, fs, fs2, real_remote = 0;
+	struct rose_vine_profile lp, rp;
 	struct rose_mirror_create mc, bad;
 	struct rose_node_info ni, ni2;
 	struct rose_topic_info si, si2, nt;
@@ -96,34 +112,76 @@ int main(void)
 	unsigned long c0;
 	int i, r;
 
+	fm = open("/dev/rose", O_RDWR); fs = open("/dev/rose", O_RDWR); fs2 = open("/dev/rose", O_RDWR);
+	if (fm < 0 || fs < 0 || fs2 < 0) { perror("open /dev/rose"); return 1; }
+	if (ioctl(fm, ROSE_VINE_PROFILE, &lp)) { perror("VINE_PROFILE"); return 1; }
+
+	if (argc == 3 && !strcmp(argv[1], "--dump")) {
+		FILE *o = fopen(argv[2], "wb");
+
+		if (!o || fwrite(&lp, sizeof(lp), 1, o) != 1) { perror(argv[2]); return 1; }
+		fclose(o);
+		show("this host", &lp);
+		return 0;
+	}
 	if (host_nodes >= ROSE_MAX_NODES) {
 		printf("  [SKIP] this host owns every band (host_nodes=%lu); load with e.g. host_nodes=32\n", host_nodes);
 		printf("summary: fail=0 (skipped)\n");
 		return 0;
 	}
-	/* a band of the next host over: its node 8 */
-	MID = (uint32_t)((local_hi + 8) % ROSE_MAX_NODES);
-	if (MID >= local_lo && MID < local_hi) MID = (uint32_t)((local_hi + 8 + host_nodes) % ROSE_MAX_NODES);
-	base = ROSE_NODE_BASE_VADDR(MID);
+	if (argc == 3 && !strcmp(argv[1], "--remote")) {
+		FILE *in = fopen(argv[2], "rb");
 
-	fm = open("/dev/rose", O_RDWR); fs = open("/dev/rose", O_RDWR); fs2 = open("/dev/rose", O_RDWR);
-	if (fm < 0 || fs < 0 || fs2 < 0) { perror("open /dev/rose"); return 1; }
+		/* the bytes of the other machine's struct, as it wrote them: reading
+		 * them into ours is itself part of what is being checked */
+		if (!in || fread(&rp, sizeof(rp), 1, in) != 1) { perror(argv[2]); return 1; }
+		fclose(in);
+		real_remote = 1;
+	} else {
+		rp = lp;                                   /* a made-up neighbour: the next host over */
+		rp.host_id = (uint32_t)((host_id + 1) % (ROSE_MAX_NODES / host_nodes));
+	}
+	show("this host  ", &lp);
+	show(real_remote ? "remote host" : "made-up remote", &rp);
+	/* node 8 of the remote host */
+	MID = (uint32_t)(rp.host_id * host_nodes + 8);
+	base = ROSE_NODE_BASE_VADDR(MID);
 
 	printf("mirror of band %u (host %lu) on host %lu, which owns [%lu, %lu)\n",
 	       MID, MID / host_nodes, host_id, local_lo, local_hi);
 
 	/* ── creating the mirror ── */
-	memset(&mc, 0, sizeof(mc)); mc.node_id = MID; mc.arena_bytes = arena_bytes; strcpy(mc.name, "mirror_test");
-	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &mc) == 0, "mirror created for a remote band");
-	P = mc.payload_off;
-	CHECK(mc.payload_off > 0 && mc.payload_size > 0 && (mc.payload_off % PG) == 0, "layout reported (payload area start and size)");
+	CHECK(lp.version == ROSE_VINE_PROFILE_VERSION && lp.byte_order == ROSE_VINE_BYTE_ORDER && lp.word_bits == 64 &&
+	      lp.page_size == (uint32_t)PG && lp.host_id == host_id && lp.host_nodes == host_nodes &&
+	      lp.payload_off > 0 && (lp.payload_off % PG) == 0 && lp.payload_off + lp.payload_size == lp.arena_bytes,
+	      "this host reports its profile");
+	if (real_remote)
+		CHECK(rp.host_id != lp.host_id, "the two hosts have different host numbers");
+	memset(&mc, 0, sizeof(mc)); mc.node_id = MID; mc.remote = rp; strcpy(mc.name, "mirror_test");
+	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &mc) == 0,
+	      real_remote ? "the remote host's profile is accepted: its band is mirrored here" : "mirror created for a remote band");
+	P = rp.payload_off;     /* offsets below are the sender's, taken from the sender's profile */
 	bad = mc;
 	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &bad) == -1 && errno == EEXIST, "a band has one mirror: second create is EEXIST");
 	bad = mc; bad.node_id = (uint32_t)local_lo;
 	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &bad) == -1 && errno == EINVAL, "this host's own band cannot be mirrored");
-	bad = mc; bad.node_id = (MID + 1) % ROSE_MAX_NODES; bad.arena_bytes = arena_bytes + (1 << 20);
-	if (bad.node_id >= local_lo && bad.node_id < local_hi) bad.node_id = (MID + ROSE_MAX_NODES - 1) % ROSE_MAX_NODES;
-	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &bad) == -1 && errno == EINVAL, "a remote arena of another size is refused");
+	/* each of these describes a host whose memory image would not mean the same here */
+#define REFUSED(change, what) do { bad = mc; bad.node_id = MID + 1; change; \
+	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &bad) == -1 && errno == EPROTO, what); } while (0)
+	REFUSED(bad.remote.arena_bytes += 1 << 20, "refused: another arena size");
+	REFUSED(bad.remote.payload_off += PG, "refused: the payload area starts elsewhere");
+	REFUSED(bad.remote.page_size = 16384, "refused: another page size");
+	REFUSED(bad.remote.byte_order = __builtin_bswap32(ROSE_VINE_BYTE_ORDER), "refused: the other byte order");
+	REFUSED(bad.remote.word_bits = 32, "refused: a 32-bit host");
+	REFUSED(bad.remote.host_nodes = host_nodes * 2, "refused: bands divided differently");
+	REFUSED(bad.remote.abi ^= 1, "refused: another ROSE interface version");
+	REFUSED(bad.remote.version += 1, "refused: another profile version");
+#undef REFUSED
+	bad = mc; bad.node_id = MID + 1; bad.remote.host_id = (uint32_t)host_id;
+	CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &bad) == -1 && errno == EINVAL, "a profile with this host's own number is not a remote");
+	bad = mc; bad.node_id = (uint32_t)((MID + host_nodes) % ROSE_MAX_NODES);
+	if (!(bad.node_id >= local_lo && bad.node_id < local_hi))
+		CHECK(ioctl(fm, ROSE_MIRROR_CREATE, &bad) == -1 && errno == EINVAL, "a band has to belong to the host the profile describes");
 	memset(&al, 0, sizeof(al)); al.node_id = MID; al.size = 4096;
 	CHECK(ioctl(fm, ROSE_ALLOC_SLOT_P2, &al) == -1 && errno == EPERM, "the local allocator does not run in a mirror");
 
@@ -261,7 +319,7 @@ int main(void)
 	fm = open("/dev/rose", O_RDWR);
 	r = -1;
 	for (i = 0; i < 100 && r; i++) {        /* the teardown runs from a work item */
-		memset(&mc, 0, sizeof(mc)); mc.node_id = MID; mc.arena_bytes = arena_bytes;
+		memset(&mc, 0, sizeof(mc)); mc.node_id = MID; mc.remote = rp;
 		r = ioctl(fm, ROSE_MIRROR_CREATE, &mc);
 		if (r) usleep(10000);
 	}

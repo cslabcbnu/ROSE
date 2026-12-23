@@ -644,25 +644,55 @@ struct rose_slot_watch {
  * the defaults (host_id=0, host_nodes=ROSE_MAX_NODES) a host owns every band
  * and no mirror can be created, which is today's single-host behaviour.
  *
- * These two commands are not part of rose_abi_signature(): they are additive,
+ * The Vine commands are not part of rose_abi_signature(): they are additive,
  * and an rmw built without them keeps matching the kernel.
  *
  * Step 1 has no network. MIRROR_PUT takes the bytes from the caller, which is
  * what a test program needs; the receive path will call the same kernel code.
  * ═══════════════════════════════════════════════════════════════════════ */
 
+/* VINE_PROFILE: what a host has to have in common with another for a message
+ * image to mean the same thing on both. Messages cross hosts unconverted, so
+ * nothing here is negotiated or translated: two hosts either agree on all of it
+ * or do not exchange ROSE messages. A host hands its profile to the other when
+ * they connect, and MIRROR_CREATE checks the one it is given.
+ *
+ * This covers what the kernel decides (where bands and payload areas are, how
+ * slots are sized) and the machine properties a memory image depends on. It
+ * does not cover the layout of a message type, which the compiler and the C++
+ * library decide; that is checked per topic through its layout hash. Hosts
+ * that follow the same 64-bit C++ ABI (x86-64 and aarch64 Linux with the same
+ * library do) agree on both. */
+#define ROSE_VINE_PROFILE_VERSION  1
+#define ROSE_VINE_BYTE_ORDER       0x01020304u   /* stored natively: reads back swapped on the other endianness */
+
+struct rose_vine_profile {
+	__u32 version;       /* ROSE_VINE_PROFILE_VERSION */
+	__u32 byte_order;    /* ROSE_VINE_BYTE_ORDER as this host stores it */
+	__u32 word_bits;     /* pointer width: 64 */
+	__u32 page_size;     /* slots are whole pages, so offsets are multiples of it */
+	__u32 host_id;       /* this host's number */
+	__u32 host_nodes;    /* bands per host */
+	__u32 abi;           /* rose_abi_signature() of the kernel */
+	__u32 _pad;
+	__u64 system_base;   /* ROSE_SYSTEM_BASE */
+	__u64 node_stride;   /* ROSE_NODE_STRIDE */
+	__u64 arena_bytes;   /* per-node arena size */
+	__u64 payload_off;   /* where the payload area starts in a band */
+	__u64 payload_size;  /* size of one generation of the payload area */
+};
+
 /* MIRROR_CREATE: create the mirror of remote band node_id, owned by this fd
- * (closing the fd drops it like any node). -EINVAL if node_id is in this
- * host's own range or the remote arena size differs from the local one (the
- * arena layout, and so every offset, depends on it); -EEXIST if the band
- * already has a mirror. */
+ * (closing the fd drops it like any node). remote is the profile of the host
+ * that owns the band.
+ *   -EINVAL  node_id is in this host's own range, or not in remote's
+ *   -EPROTO  the two hosts' profiles differ; the kernel log names the field
+ *   -EEXIST  the band already has a mirror */
 struct rose_mirror_create {
 	__u32 node_id;       /* in:  band id on the publishing host */
 	__u32 _pad;          /* zero */
-	__u64 arena_bytes;   /* in:  the remote node's arena size; 0 = do not check */
-	__u64 payload_off;   /* out: start of the payload area, band-relative */
-	__u64 payload_size;  /* out: size of one generation of the payload area */
-	char  name[ROSE_NODE_NAME_MAX];   /* in: label for logs */
+	struct rose_vine_profile remote;   /* in: the publishing host's profile */
+	char  name[ROSE_NODE_NAME_MAX];    /* in: label for logs */
 };
 
 /* MIRROR_PUT: place one message in a mirror arena at the addresses it had on
@@ -698,6 +728,7 @@ struct rose_mirror_put {
 };
 
 #define ROSE_MIRROR_CREATE   _IOWR(ROSE_MAGIC, 50, struct rose_mirror_create)
+#define ROSE_VINE_PROFILE    _IOR (ROSE_MAGIC, 52, struct rose_vine_profile)
 #define ROSE_MIRROR_PUT      _IOWR(ROSE_MAGIC, 51, struct rose_mirror_put)
 
 /* ─────────────────────────────────────────────────────────────
