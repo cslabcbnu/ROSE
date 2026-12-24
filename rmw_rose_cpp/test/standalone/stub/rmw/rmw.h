@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+/* Copyright (c) 2026 Heeseung Jo, AngryOvO */
 #pragma once
 typedef struct rosidl_message_type_support_t {
   const char * typesupport_identifier;

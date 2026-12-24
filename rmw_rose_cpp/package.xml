@@ -7,8 +7,8 @@
     Hybrid rmw: kernel-owned data plane for topics listed in ROSE_TOPICS,
     rmw_fastrtps_cpp for everything else.
   </description>
-  <maintainer email="rose@example.com">ROSE</maintainer>
-  <license>Apache-2.0</license>
+  <maintainer email="heesn.jo@gmail.com">Heeseung Jo</maintainer>
+  <license>PolyForm-Noncommercial-1.0.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 

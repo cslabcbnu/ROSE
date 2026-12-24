@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* ROSE_GET_TOPICS: lists live topics with type and counts, reports the total
  * even when the caller's array is too small, and reflects publisher and
  * subscriber registrations. Build with `make tests`, run with sudo. */

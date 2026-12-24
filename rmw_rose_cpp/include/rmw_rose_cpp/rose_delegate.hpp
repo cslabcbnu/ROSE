@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // Delegate table for the fallback rmw (rmw_fastrtps_cpp).
 //

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // Graph queries: the delegate's answer merged with the kernel's. Topics on the
 // ROSE data plane never enter DDS discovery, so the delegate does not know

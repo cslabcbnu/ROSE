@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* Negative test for the fd-ownership checks: a second fd must not be able to
  * destroy another fd's node, unsubscribe its subscription, or return a slot on
  * a topic it does not subscribe to. */

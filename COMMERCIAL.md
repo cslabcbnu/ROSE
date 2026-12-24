@@ -5,6 +5,9 @@ ROSE is free for noncommercial use under the [PolyForm Noncommercial License 1.0
 
 ROSE는 비상업적 용도로는 무료입니다. **상업적으로 이용하려면 별도의 상업용 라이선스가 필요합니다.**
 
+The commercial license covers ROSE's userspace components (`rmw_rose_cpp`, `heaphook`, and tools),
+which are needed to use ROSE with ROS 2. The kernel modules are GPL-2.0 and need no commercial license.
+
 ## When do I need a commercial license?
 
 You need one if you use ROSE, in whole or in part, for example:

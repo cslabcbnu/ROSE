@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /*
  * rose_dmatest.c — does a REAL device behind an IOMMU accept ROSE's arena pages?
  *

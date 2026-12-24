@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // (De)serialization and serialized take, forwarded to the delegate. ROSE-native
 // topics never serialize (a subscriber reads the publisher's bytes in place),

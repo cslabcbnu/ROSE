@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/* Copyright (c) 2026 Heeseung Jo, AngryOvO */
 /*
  * rose_cp210x.h - user/kernel contract of rose_cp210x.ko, a CP210x USB-UART
  * bridge driver that receives into ROSE slots.

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 #ifndef RMW_ROSE_CPP__ROSE_URING_HPP_
 #define RMW_ROSE_CPP__ROSE_URING_HPP_
 

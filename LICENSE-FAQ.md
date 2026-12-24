@@ -40,6 +40,16 @@ That needs a commercial license.
 **Can my company evaluate ROSE before buying?**
 Please email first. Short evaluations can usually be arranged as part of the conversation about a license.
 
+**Why are the kernel modules GPL-2.0?**
+Linux only lets GPL-licensed modules use the kernel interfaces ROSE needs (such as dma-buf), so
+`rose_core`, `rose_cp210x` and `rose_dmatest` are GPL-2.0, and anyone may use them under GPL-2.0 terms.
+Using ROSE with ROS 2 also needs the userspace components (`rmw_rose_cpp`, `heaphook`), which are
+under the PolyForm Noncommercial License, so commercial use of ROSE as a whole still needs a commercial license.
+
+**Can I use older releases under Apache-2.0?**
+Yes. Releases up to and including v1.4.1 were published under Apache-2.0 (userspace) and GPL-2.0 (kernel),
+and those releases stay under those terms. The PolyForm terms apply to later versions.
+
 ## About the commercial license
 
 **How much does it cost?**

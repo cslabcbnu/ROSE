@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* Best-effort loss is counted: a subscriber that lags more than the ring depth
  * skips the overwritten entries, and lapped_total rises by one per skipped
  * entry. Depth 2, six publishes before the first take: four are gone, the two

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /*
  * rose_core.c - ROSE kernel transport: node-owned arenas, zero-copy publish.
  *

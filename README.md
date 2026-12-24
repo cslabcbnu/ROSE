@@ -375,7 +375,19 @@ loaded module was built from the same contract.
 <!-- the below is for license. Dont modify it. Heeseung -->
 ## License
 
-ROSE is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+ROSE is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE),
+except for the Linux kernel modules, which are GPL-2.0 as the kernel requires:
+
+| Component | License |
+|---|---|
+| `rmw_rose_cpp/`, `heaphook/`, userspace tools and tests in `kernel/`, scripts | [PolyForm Noncommercial 1.0.0](LICENSE) |
+| Kernel modules: `kernel/rose_core.c`, `rose_cp210x.c`, `rose_dmatest.c` | [GPL-2.0](LICENSES/GPL-2.0.txt) |
+| Kernel/userspace headers: `kernel/rose_ioctl.h`, `rose_cp210x.h`, `rose_dmatest.h` | GPL-2.0 WITH [Linux-syscall-note](LICENSES/Linux-syscall-note.txt) |
+
+Each source file states its license in its `SPDX-License-Identifier` line.
+Releases up to and including v1.4.1 were published under Apache-2.0 (userspace) and GPL-2.0 (kernel) and remain available under those terms.
+
+For the PolyForm-licensed components:
 
 | Use | License |
 |---|---|
@@ -397,7 +409,7 @@ Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md). A one
 
 ---
 
-Required Notice: Copyright (c) 2026 Heeseung Jo (heesn.jo@gmail.com)
+Required Notice: Copyright (c) 2026 Heeseung Jo, AngryOvO (heesn.jo@gmail.com)
 
 
 

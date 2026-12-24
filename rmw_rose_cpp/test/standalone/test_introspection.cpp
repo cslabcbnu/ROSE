@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 // Unit test for the VarEntry v2 flatten/restore path, run against stub
 // introspection headers. Covers: inline payloads, arena-referenced payloads
 // (band-mapped memory + ensure_mapped callback), empty members, and

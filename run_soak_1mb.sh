@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # ROSE soak test: 1MB payloads for more messages than one arena holds, so the
 # page allocator wraps and reuses freed pages while the listener verifies bytes.
 # Talker is not assumed to terminate: both nodes run in background and the

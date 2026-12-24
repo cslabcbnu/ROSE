@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* ROSE_PUBLISH_FENCED against sw_sync fences (debugfs, CONFIG_SW_SYNC): a
  * publish behind an unsignalled fence is deferred and lands the moment the
  * fence signals; an already-signalled fence publishes immediately; a fence

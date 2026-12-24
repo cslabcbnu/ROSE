@@ -21,8 +21,10 @@ Pull requests can't be merged until the CLA is signed. Under the CLA you keep th
 4. **Add the license header** to new source files:
    ```
    // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-   // Copyright (c) 2026 Heeseung Jo
+   // Copyright (c) 2026 Heeseung Jo, AngryOvO
    ```
+   Kernel module sources in `kernel/` use `GPL-2.0` instead, and headers shared
+   between the kernel and userspace use `GPL-2.0 WITH Linux-syscall-note`.
 5. **Describe your change** in the pull request: what it does, and why.
 
 ## Reporting bugs

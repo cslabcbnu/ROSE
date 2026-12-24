@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* ROSE_SLOT_WATCH: the eventfd fires exactly when the slot is reclaimed - not
  * at publish, not at take, but when the last reader has returned it; a FREE
  * slot cannot be watched, a slot has one watcher, and tearing the owner's fd

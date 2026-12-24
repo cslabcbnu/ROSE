@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // On-new callbacks: the entry points rclcpp's EventsExecutor uses instead of a
 // wait set. The executor registers one callback per entity and the rmw calls it,

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // Message image code for the node-arena data plane. See rose_introspection.hpp
 // for the slot layout and the VAR_INLINE / VAR_ARENA_REF / VAR_MSGSEQ contract.

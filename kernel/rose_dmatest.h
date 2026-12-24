@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/* Copyright (c) 2026 Heeseung Jo, AngryOvO */
 /*
  * Shared contract for rose_dmatest: hand the module a dma-buf fd and the BDF of a real
  * PCIe device, get back what that device's IOMMU did with the pages. See rose_dmatest.c

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* ROSE_QUERY: the module's ABI signature must equal the one this header
  * computes, and the reported geometry must agree with the module parameters
  * and the address-band constants. Build with `make tests`, run with sudo. */

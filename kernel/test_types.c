@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* Type identity on a topic label: the first endpoint fixes type_name and
  * layout_hash, a later endpoint that disagrees is refused with EPROTO and told
  * what the topic carries, unknown (empty / 0) is always accepted and filled in.

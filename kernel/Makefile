@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # ROSE kernel module build
 #
 #   make            # build rose_core.ko (and rose_dmatest.ko) against the running kernel

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* ROSE_DMABUF_READER: a subscriber exports a message it has taken as a
  * read-only dma-buf, the bytes match what the publisher wrote, the pin keeps
  * the pages alive after the reader returns the slot until the fd closes, and

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased - license change
+
+From this version on, ROSE is distributed under two licenses (see the License section of README.md):
+
+- Userspace (`rmw_rose_cpp/`, `heaphook/`, tools, tests, scripts): **PolyForm Noncommercial 1.0.0**,
+  with commercial licenses available (COMMERCIAL.md). These files were Apache-2.0 up to v1.4.1.
+- Kernel modules (`rose_core.c`, `rose_cp210x.c`, `rose_dmatest.c`): **GPL-2.0**, unchanged.
+  `rose_dmatest.c` was wrongly marked Apache-2.0 in its SPDX line while declaring `MODULE_LICENSE("GPL")`.
+- Kernel/userspace headers (`rose_ioctl.h`, `rose_cp210x.h`, `rose_dmatest.h`):
+  **GPL-2.0 WITH Linux-syscall-note**, so userspace code may include them.
+
+Releases up to and including v1.4.1 remain available under their original terms.
+Every source file now carries an SPDX line and a copyright line. Contributions require the CLA (CLA.md).
+
 ## v1.4.1 (2026-11-04) - the code the full paper was measured on
 
 `main` at v1.4 was not what ran under the paper's experiments: the modules

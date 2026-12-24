@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // Helpers shared by rmw_create_publisher and rmw_create_subscription for
 // ROSE-native endpoints: the type name handed to the kernel, and the warning

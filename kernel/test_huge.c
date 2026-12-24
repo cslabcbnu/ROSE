@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* Huge-page zone: the first huge_after large allocations take 4 KB pages
  * (and queue the zone's population), later ones come from the zone, rounded to
  * 2 MB, and touching such a slot costs a handful of faults instead of one per

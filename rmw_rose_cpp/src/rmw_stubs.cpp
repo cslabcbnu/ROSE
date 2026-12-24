@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 //
 // GENERATED - do not edit by hand. Regenerated from the rmw headers of the target
 // ROS 2 distribution if signatures drift (every function defined in the

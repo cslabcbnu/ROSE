@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 // Smoke test for rose_cp210x.ko (ring version) without ROS: dma-heap buffers, prints packets.
 // usage: rcp_test DEV BAUD SECS [start-hex-bytes...]   e.g. rcp_test /dev/rose_cp210x_1-1.4 230400 5 AA 55 F0 0F
 #include <stdio.h>

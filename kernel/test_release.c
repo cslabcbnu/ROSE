@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* Lifetime accounting when a process goes away (the v1.4.1 fixes):
  *
  *   1. a subscription that ends (UNSUBSCRIBE, or its fd closing) no longer

@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # Standalone (no-ROS) unit test for rose_introspection flatten/restore.
 # Compiles against stub rosidl/rmw headers; rose_ioctl.h and the
 # rose_introspection sources come from the repo itself.

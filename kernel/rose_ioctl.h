@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/* Copyright (c) 2026 Heeseung Jo, AngryOvO */
 /*
  * rose_ioctl.h - the kernel/userspace contract for ROSE.
  *

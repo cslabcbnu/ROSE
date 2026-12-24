@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 #pragma once
 #include <cstdint>
 namespace rosidl_typesupport_introspection_cpp {

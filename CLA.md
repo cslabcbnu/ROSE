@@ -1,8 +1,8 @@
 # ROSE Contributor License Agreement
 
-Thank you for contributing to ROSE ("the Project"), maintained by Heeseung Jo ("the Maintainer").
+Thank you for contributing to ROSE ("the Project"), maintained by Heeseung Jo and AngryOvO (together, "the Maintainers").
 
-ROSE is offered under the PolyForm Noncommercial License 1.0.0 and also under separate commercial licenses. So that your contributions can be included in both, please read and agree to the terms below. By signing (for example, by commenting on or approving the CLA check on your pull request), you accept this agreement for all your past and future Contributions to the Project.
+ROSE is offered under the PolyForm Noncommercial License 1.0.0 (its kernel modules under GPL-2.0) and also under separate commercial licenses. So that your contributions can be included in both, please read and agree to the terms below. By signing (for example, by commenting on or approving the CLA check on your pull request), you accept this agreement for all your past and future Contributions to the Project.
 
 ## 1. Definitions
 
@@ -15,11 +15,11 @@ You keep the copyright in Your Contributions. This agreement grants a license; i
 
 ## 3. Copyright license
 
-You grant the Maintainer, and anyone receiving software distributed by the Maintainer, a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute Your Contributions and such derivative works, **under any license terms, including the PolyForm Noncommercial License, proprietary commercial licenses, and any other license, with or without charge**.
+You grant the Maintainers, and anyone receiving software distributed by the Maintainers, a perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute Your Contributions and such derivative works, **under any license terms, including the PolyForm Noncommercial License, proprietary commercial licenses, and any other license, with or without charge**.
 
 ## 4. Patent license
 
-You grant the Maintainer, and anyone receiving software distributed by the Maintainer, a perpetual, worldwide, non-exclusive, royalty-free, irrevocable patent license to make, have made, use, sell, offer to sell, import, and otherwise transfer Your Contributions, where such license applies only to patent claims licensable by You that are necessarily infringed by Your Contribution alone or by its combination with the Project.
+You grant the Maintainers, and anyone receiving software distributed by the Maintainers, a perpetual, worldwide, non-exclusive, royalty-free, irrevocable patent license to make, have made, use, sell, offer to sell, import, and otherwise transfer Your Contributions, where such license applies only to patent claims licensable by You that are necessarily infringed by Your Contribution alone or by its combination with the Project.
 
 ## 5. Your representations
 
@@ -31,8 +31,8 @@ You confirm that:
 
 ## 6. No obligation and no warranty
 
-The Maintainer is not required to use any Contribution. Except as stated in Section 5, Contributions are provided "as is", without warranties of any kind.
+The Maintainers are not required to use any Contribution. Except as stated in Section 5, Contributions are provided "as is", without warranties of any kind.
 
 ## 7. Revenue
 
-You understand that the Maintainer may earn money from commercial licenses that include Your Contributions, and that You are not entitled to any payment for them.
+You understand that the Maintainers may earn money from commercial licenses that include Your Contributions, and that You are not entitled to any payment for them.

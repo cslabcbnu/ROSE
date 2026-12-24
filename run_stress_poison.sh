@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # ROSE pinning stress: sustained publish under page reuse, poison build.
 # Runs for a fixed message budget at the talker's natural rate; if the talker
 # publishes too slowly for a stress test, remove/shrink its sleep and rebuild.
