@@ -355,6 +355,7 @@ struct rose_pubentry {
 
 struct rose_vine_link;
 static void rose_vine_kick(struct rose_vine_link *l);
+static void rose_vine_local_change(bool pub);
 
 struct rose_sub {
 	bool   valid;
@@ -1584,6 +1585,8 @@ static int rose_create_topic(struct file *f, struct rose_topic_info __user *uinf
 	ret = rose_do_create_topic(f, &info);
 	if (ret && ret != -EPROTO)
 		return ret;
+	if (!ret)
+		rose_vine_local_change(true);
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
 	return ret;
@@ -1686,6 +1689,8 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 	ret = rose_do_subscribe(f, &info);
 	if (ret && ret != -EPROTO)
 		return ret;
+	if (!ret)
+		rose_vine_local_change(false);
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
 	return ret;

@@ -184,8 +184,12 @@ asks for it.
    with none it says so once and sends nothing more.
 3. The sending end checks the layout hash and subscribes to the topic in the
    kernel, like a local subscriber.
-4. Every advertisement repeats the check, so a subscriber that appears later is
-   noticed within a second and a request is renewed while a subscriber remains.
+4. A change is acted on at once: a new local publisher makes the sending end
+   advertise immediately, and a new local subscriber makes the receiving end
+   tell the other host ("my subscribers changed"), which advertises immediately
+   and gets the request back. The sending end is woken by what arrives on its
+   socket. The periodic advertisement remains as the fallback, and as what
+   renews a request while a subscriber remains.
    A request not renewed for 3.5 s lapses and the sending end unsubscribes; a
    link that fails ends all of its requests.
 
@@ -225,6 +229,31 @@ first two rows.
 
 Kernel logs on both machines: no warnings. Regression (`vm/run_vm.sh`): no
 failures.
+
+A subscriber started on the Pi while the server publishes at 200 Hz gets its
+first message 10 to 14 ms after subscribing (UDP and TCP, two runs each).
+
+Per message at 1 kHz, 64 B and 4 KB, counted on each host as for the other
+middlewares (`/root/netpath_bench/anat`, the benchmark's own pacing excluded):
+
+| Side | | Fast DDS UDP | Vine (UDP, TCP) |
+|---|---|---|---|
+| Publisher | threads woken in the process | 1.6 to 2.2 | 0 |
+| | system calls | 6.4 to 12.1 | 2 (two ioctls) |
+| | kernel link thread woken | none | 1 |
+| Subscriber | threads woken in the process | 2.3 to 2.4 | 2 |
+| | system calls | 5.2 to 5.9 | 2.5 to 3 |
+| | kernel link thread woken | none | 1 (2 for 4 KB over UDP on the server) |
+
+So the subscriber side wakes more threads in total than Fast DDS: the two in the
+process are what local ROSE does today, and the link thread is added to them.
+CPU time of the link threads was not measured.
+
+No CDR: over 400 messages the publisher and subscriber made 0 calls to the
+type's `cdr_serialize` / `cdr_deserialize` (Fast DDS: 400 to 800). What remains
+with the ordinary `publish(msg)` and callback API is one copy on each side
+(`build_loanable` into the slot, `copy_loanable` out of it); loaned messages
+remove those.
 
 Found on the way, outside Vine: on the server (rclcpp 28.1.23) a subscriber
 with loaned messages enabled (`ROS_DISABLE_LOANED_MESSAGES=0`) and a

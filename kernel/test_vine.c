@@ -133,6 +133,7 @@ static int verify(uint64_t vaddr, uint32_t *seq_out, int *addr_ok)
 
 static int do_recv(int argc, char **argv)
 {
+	double t_sub = 0, t_first = 0;
 	struct rose_vine_endpoint ep;
 	struct rose_node_info ni;
 	struct rose_topic_info si;
@@ -160,6 +161,7 @@ static int do_recv(int argc, char **argv)
 	si.node_id = ni.node_id; si.eventfd = efd;
 	si.qos.history = ROSE_HISTORY_KEEP_LAST; si.qos.depth = 16;
 	if (ioctl(fs, ROSE_SUBSCRIBE, &si)) { perror("SUBSCRIBE"); return 2; }
+	t_sub = now_s();
 
 	while (got < expect && now_s() < deadline && !(got && now_s() - last_rx > 3.0)) {
 		struct pollfd p = { .fd = efd, .events = POLLIN };
@@ -184,7 +186,7 @@ static int do_recv(int argc, char **argv)
 			else {
 				if (!aok) addr_bad++;
 				if (got && seq <= last) order_bad++;
-				if (!got) first = seq;
+				if (!got) { first = seq; t_first = now_s(); }
 				last = seq;
 				if (((const struct tmsg *)(uintptr_t)tk.vaddr)->ref) ptr_msgs++;
 			}
@@ -209,6 +211,8 @@ static int do_recv(int argc, char **argv)
 	}
 	memset(&st, 0, sizeof(st));
 	if (link) status_line(fl, "receiving");
+	if (t_first > 0)
+		printf("  first message %.1f ms after subscribing\n", (t_first - t_sub) * 1e3);
 	printf("RECV %s %s: got %d of %d (seq %u..%u), corrupt %d, wrong address %d, out of order %d, with pointer %d, held %d (changed while held %u)\n",
 	       argv[2], argv[4], got, expect, first, last, bad, addr_bad, order_bad, ptr_msgs, nheld, held_bad);
 	close(fs); if (link) close(fl);

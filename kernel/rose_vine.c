@@ -129,6 +129,9 @@ struct rose_vine_link {
 	struct task_struct *task;
 	wait_queue_head_t wq;
 	atomic_t kicked;
+	struct list_head links;         /* g_vine_links */
+	struct mutex ctl_lock;          /* rx: one control message at a time on the socket */
+	void (*saved_data_ready)(struct sock *sk);   /* tx: the socket's own, see vine_tx_data_ready() */
 
 	/* sending end. exp[] is the thread's alone. */
 	struct mutex lock;              /* names[] */
@@ -179,12 +182,55 @@ static void rose_vine_kick(struct rose_vine_link *l)
 	wake_up(&l->wq);
 }
 
+/* Every link of this host, for the two events that should not wait for the
+ * next periodic advertisement: a publisher or a subscriber appearing here. */
+static LIST_HEAD(g_vine_links);
+static DEFINE_MUTEX(g_vine_links_lock);
+
 static bool vine_stop(struct rose_vine_link *l)
 {
 	return kthread_should_stop() || READ_ONCE(l->stopping);
 }
 
 /* ── sockets ── */
+
+/* The sending end sleeps on its wait queue, not on the socket, so what the
+ * other host sends against the data (a request, "my subscribers changed")
+ * has to wake it: otherwise it is noticed at the next tick. */
+static void vine_tx_data_ready(struct sock *sk)
+{
+	struct rose_vine_link *l;
+	void (*ready)(struct sock *sk) = NULL;
+
+	read_lock_bh(&sk->sk_callback_lock);
+	l = sk->sk_user_data;
+	if (l) {
+		ready = l->saved_data_ready;
+		rose_vine_kick(l);
+	}
+	read_unlock_bh(&sk->sk_callback_lock);
+	if (ready)
+		ready(sk);
+}
+
+static void vine_sock_hook(struct rose_vine_link *l, struct socket *s)
+{
+	write_lock_bh(&s->sk->sk_callback_lock);
+	l->saved_data_ready = s->sk->sk_data_ready;
+	s->sk->sk_user_data = l;
+	s->sk->sk_data_ready = vine_tx_data_ready;
+	write_unlock_bh(&s->sk->sk_callback_lock);
+}
+
+static void vine_sock_unhook(struct rose_vine_link *l, struct socket *s)
+{
+	write_lock_bh(&s->sk->sk_callback_lock);
+	if (s->sk->sk_user_data == l) {
+		s->sk->sk_data_ready = l->saved_data_ready;
+		s->sk->sk_user_data = NULL;
+	}
+	write_unlock_bh(&s->sk->sk_callback_lock);
+}
 
 static void vine_sock_drop(struct rose_vine_link *l)
 {
@@ -194,8 +240,10 @@ static void vine_sock_drop(struct rose_vine_link *l)
 	s = l->sock;
 	l->sock = NULL;
 	mutex_unlock(&l->sock_lock);
-	if (s)
+	if (s) {
+		vine_sock_unhook(l, s);
 		sock_release(s);
+	}
 }
 
 /* Install a socket the thread just opened, unless the link is going away. */
@@ -415,8 +463,10 @@ static void vine_send_request(struct rose_vine_link *l, struct socket *s, u32 re
 		.layout_hash = cpu_to_le64(t ? t->layout_hash : 0),
 	};
 
+	mutex_lock(&l->ctl_lock);
 	(void)vine_send_ctrl(l, s, ROSE_VINE_W_REQUEST, &q, sizeof(q),
 			     l->x->stream ? NULL : &l->peer_addr);
+	mutex_unlock(&l->ctl_lock);
 }
 
 /* An advertisement. If a program on this host subscribes to the topic, this
@@ -719,6 +769,11 @@ static int vine_rx_dispatch(struct rose_vine_link *l, struct socket *s,
 			break;
 		if (READ_ONCE(l->state) == ROSE_VINE_ST_UP)
 			vine_tx_request(l, s, (const void *)th);
+		return vine_src_skip(src);
+	case ROSE_VINE_W_CHANGED:
+		if (hdr_len != sizeof(__le32) || l->role != ROSE_VINE_ROLE_TX)
+			break;
+		l->announce_now = true;
 		return vine_src_skip(src);
 	case ROSE_VINE_W_DATA:
 		if (l->role != ROSE_VINE_ROLE_RX)
@@ -1473,6 +1528,7 @@ static int vine_tx_open(struct rose_vine_link *l)
 		sock_release(s);
 		return ret;
 	}
+	vine_sock_hook(l, s);
 	ret = vine_sock_set(l, s);
 	if (ret)
 		return ret;
@@ -1555,9 +1611,16 @@ static int vine_tx_thread(void *arg)
 			vine_tx_fail(l);
 			continue;
 		}
-		if (!handled)
+		if (!handled) {
+			/* A publish, the socket and a local change all wake us; the
+			 * timeout is only for the next advertisement, and for
+			 * messages whose pages the stack may still read. */
+			long left = (long)(l->next_announce - jiffies);
+
 			wait_event_timeout(l->wq, atomic_xchg(&l->kicked, 0) || vine_stop(l) ||
-					   l->announce_now, l->held_n ? 1 : HZ / 10);
+					   l->announce_now,
+					   l->held_n ? 1 : clamp_t(long, left, 1, ROSE_VINE_ANNOUNCE));
+		}
 	}
 	vine_tx_fail(l);
 	while (!kthread_should_stop())
@@ -1623,6 +1686,8 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 	l->addr.sin_addr.s_addr = ep.addr;
 	l->addr.sin_port = htons(ep.port);
 	mutex_init(&l->sock_lock);
+	mutex_init(&l->ctl_lock);
+	INIT_LIST_HEAD(&l->links);
 	mutex_init(&l->lock);
 	init_waitqueue_head(&l->wq);
 	l->buf = kmalloc(2048, GFP_KERNEL);
@@ -1676,6 +1741,9 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 		f->private_data = NULL;
 		goto err;
 	}
+	mutex_lock(&g_vine_links_lock);
+	list_add_tail(&l->links, &g_vine_links);
+	mutex_unlock(&g_vine_links_lock);
 	pr_info("ROSE: vine %s link opened [%s %pI4:%u]\n",
 		role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->x->name,
 		&l->addr.sin_addr, ep.port);
@@ -1683,6 +1751,39 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 err:
 	vine_link_free(l);
 	return ret;
+}
+
+/* A program on this host began to publish (pub) or to subscribe. Sending ends
+ * advertise at once; receiving ends tell the other host to advertise at once,
+ * and its advertisement is what this host answers with a request. Without
+ * this either would wait for the next periodic advertisement. */
+static void rose_vine_local_change(bool pub)
+{
+	struct rose_vine_link *l;
+
+	mutex_lock(&g_vine_links_lock);
+	list_for_each_entry(l, &g_vine_links, links) {
+		if (pub) {
+			if (l->role != ROSE_VINE_ROLE_TX)
+				continue;
+			l->announce_now = true;
+			wake_up(&l->wq);
+			continue;
+		}
+		if (l->role != ROSE_VINE_ROLE_RX || READ_ONCE(l->state) != ROSE_VINE_ST_UP)
+			continue;
+		mutex_lock(&l->sock_lock);
+		if (l->sock && !l->stopping) {
+			__le32 zero = 0;
+
+			mutex_lock(&l->ctl_lock);
+			(void)vine_send_ctrl(l, l->sock, ROSE_VINE_W_CHANGED, &zero, sizeof(zero),
+					     l->x->stream ? NULL : &l->peer_addr);
+			mutex_unlock(&l->ctl_lock);
+		}
+		mutex_unlock(&l->sock_lock);
+	}
+	mutex_unlock(&g_vine_links_lock);
 }
 
 static int rose_vine_export(struct file *f, struct rose_vine_export __user *uarg)
@@ -1760,6 +1861,9 @@ static void rose_vine_close(struct file *f)
 
 	if (!l)
 		return;
+	mutex_lock(&g_vine_links_lock);
+	list_del_init(&l->links);
+	mutex_unlock(&g_vine_links_lock);
 	/* By now the sending thread has returned what it held and ended its
 	 * subscriptions (vine_tx_fail); the loop below finds nothing unless that
 	 * could not be done. */

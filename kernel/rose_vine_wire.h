@@ -23,6 +23,7 @@ enum {
 	ROSE_VINE_W_TOPIC = 2,   /* type header: struct rose_vine_wtopic */
 	ROSE_VINE_W_DATA  = 3,   /* type header: struct rose_vine_wdata + segment table; body: payload bytes */
 	ROSE_VINE_W_REQUEST = 4, /* type header: struct rose_vine_wreq; travels against the data */
+	ROSE_VINE_W_CHANGED = 5, /* type header: one reserved __le32; against the data: "my subscribers changed, advertise now" */
 };
 
 struct rose_vine_whdr {
