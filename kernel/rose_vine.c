@@ -1126,7 +1126,8 @@ static void vine_tx_request(struct rose_vine_link *l, struct socket *s,
 /* The message's segments: the master slot and the slots it points into. The
  * subscription's take holds them all, so the description stays true until the
  * return. */
-static int vine_tx_collect(struct rose_node *sn, u32 slot_id, struct vine_seg *segs, u32 *cnt)
+static int vine_tx_collect(struct rose_node *sn, u32 slot_id, u64 msg_size,
+			   struct vine_seg *segs, u32 *cnt)
 {
 	struct rose_slot *ms;
 	u32 i, n = 0;
@@ -1156,7 +1157,10 @@ static int vine_tx_collect(struct rose_node *sn, u32 slot_id, struct vine_seg *s
 		if (k < n)
 			continue;
 		segs[n].virt_off = s->virt_off;
-		segs[n].size     = s->size;
+		/* The message's own slot travels up to the message's end: a slot
+		 * from the huge zone is rounded up to 2 MB, and the rest of it
+		 * holds nothing. */
+		segs[n].size     = (!i && msg_size && msg_size < s->size) ? msg_size : s->size;
 		segs[n].pg0      = (unsigned long)((s->payload_off - sn->payload_off) >> PAGE_SHIFT);
 		n++;
 	}
@@ -1204,7 +1208,7 @@ static int vine_tx_msg(struct rose_vine_link *l, struct socket *s, int topic_id,
 	void *p;
 	int ret;
 
-	ret = vine_tx_collect(sn, tk->slot_id, segs, &segc);
+	ret = vine_tx_collect(sn, tk->slot_id, tk->msg_size, segs, &segc);
 	if (ret)
 		goto skip;
 	th_len = sizeof(hd.w) + segc * sizeof(hd.seg[0]);

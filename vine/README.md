@@ -255,6 +255,25 @@ with the ordinary `publish(msg)` and callback API is one copy on each side
 (`build_loanable` into the slot, `copy_loanable` out of it); loaned messages
 remove those.
 
+Latency against the other middlewares, same harness and nodes as the page of
+earlier measurements (`/root/netpath_bench/twohost/run_all_vine.sh`, results in
+`out/vine`): at 16 KB to 4 MB the median is 5 to 30% below Fast DDS, Cyclone DDS
+and Zenoh and within about 10% of a bare TCP socket; at 4 KB and below all are
+within 0.1 ms of each other, and a 64 B message published on the Pi is slowest
+on Vine (0.38 ms against 0.25 to 0.32). Two things this run found:
+
+- **1 MB and larger were not delivered at all with the default module
+  parameters.** The sender reuses the address of a freed slot of that size at
+  once (`quarantine_mb=1`), the subscriber on the other host still holds the
+  previous message until its next take, so every following message is refused
+  as an address conflict and the next take never comes. The large sizes were
+  measured with `quarantine_mb=32` on both hosts. That is a setting, not a fix.
+- The link sent the whole slot of a message, which for a slot from the huge
+  zone is rounded up to 2 MB (4.1 MB for a 2 MB message). It now sends the
+  message's own slot up to the message's end.
+
+UDP has no retransmission: 4 MB to the Pi arrived 78 to 81% of the time.
+
 Found on the way, outside Vine: on the server (rclcpp 28.1.23) a subscriber
 with loaned messages enabled (`ROS_DISABLE_LOANED_MESSAGES=0`) and a
 `ConstSharedPtr` callback never returns its loans, locally as well; the Pi
