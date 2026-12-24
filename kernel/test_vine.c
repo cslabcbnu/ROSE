@@ -3,10 +3,18 @@
  *
  *   test_vine recv tcp|udp PORT TOPIC EXPECT SECONDS [HOLD]
  *   test_vine send tcp|udp IP PORT TOPIC COUNT SIZE HZ [REFSIZE]
+ *   test_vine sub  TOPIC EXPECT SECONDS [HOLD]        the subscriber alone
+ *   test_vine pub  TOPIC COUNT SIZE HZ [REFSIZE]      the publisher alone
+ *
+ * sub and pub open no link: they are what a program on a host with links
+ * already up (see rose_vine_tool.c) looks like. pub waits VINE_PUB_DELAY
+ * seconds (default 3) before its first message.
  *
  * send: a publisher that knows nothing about the network (CREATE_NODE,
  * ALLOC_SLOT, PUBLISH) and, on a second fd, the link (VINE_CONNECT,
- * VINE_EXPORT). Each message records the address it lives at; with REFSIZE it
+ * VINE_EXPORT). It publishes once the other host has asked for the topic, or
+ * after VINE_WAIT_REQ seconds (default 10) regardless, in which case nothing
+ * should be sent. Each message records the address it lives at; with REFSIZE it
  * also points into a second slot, as a message with a data vector does.
  *
  * recv: the link's receiving end (VINE_LISTEN) and, on a second fd, an
@@ -93,9 +101,9 @@ static void status_line(int fl, const char *who)
 
 	if (ioctl(fl, ROSE_VINE_STATUS, &s))
 		return;
-	printf("  %s link: %s, peer host %u | tx %llu msgs %llu bytes skipped %llu | rx %llu msgs %llu bytes, dropped: conflict %llu incomplete %llu refused %llu bad %llu\n",
-	       who, s.state < 3 ? st[s.state] : "?", s.peer.host_id,
-	       (unsigned long long)s.tx_msgs, (unsigned long long)s.tx_bytes, (unsigned long long)s.tx_skipped,
+	printf("  %s link: %s, peer host %u, topics %u asked %u | tx %llu msgs in %llu sends (%llu pieces) %llu bytes skipped %llu | rx %llu msgs %llu bytes, dropped: conflict %llu incomplete %llu refused %llu bad %llu\n",
+	       who, s.state < 3 ? st[s.state] : "?", s.peer.host_id, s.exports, s.requested,
+	       (unsigned long long)s.tx_msgs, (unsigned long long)s.tx_sends, (unsigned long long)s.tx_records, (unsigned long long)s.tx_bytes, (unsigned long long)s.tx_skipped,
 	       (unsigned long long)s.rx_msgs, (unsigned long long)s.rx_bytes, (unsigned long long)s.rx_conflict,
 	       (unsigned long long)s.rx_incomplete, (unsigned long long)s.rx_refused, (unsigned long long)s.rx_bad);
 }
@@ -129,18 +137,20 @@ static int do_recv(int argc, char **argv)
 	struct rose_node_info ni;
 	struct rose_topic_info si;
 	struct rose_vine_status st;
-	int fl, fs, efd, expect = atoi(argv[5]), hold = argc > 7 ? atoi(argv[7]) : 0;
+	int link = !strcmp(argv[1], "recv");
+	int fl = -1, fs, efd, expect = atoi(argv[5]), hold = argc > 7 ? atoi(argv[7]) : 0;
 	double deadline = now_s() + atof(argv[6]), last_rx = 0;
 	unsigned char mapped[ROSE_MAX_NODES] = { 0 };
 	struct { uint32_t node, slot; uint64_t vaddr; uint32_t seq; } held[64];
 	int got = 0, bad = 0, addr_bad = 0, order_bad = 0, ptr_msgs = 0, nheld = 0, i;
 	uint32_t first = 0, last = 0, held_bad = 0;
 
-	if (endpoint(&ep, argv[2], NULL, argv[3])) { fprintf(stderr, "bad endpoint\n"); return 2; }
+	if (link && endpoint(&ep, argv[2], NULL, argv[3])) { fprintf(stderr, "bad endpoint\n"); return 2; }
 	if (hold > 64) hold = 64;
-	fl = open("/dev/rose", O_RDWR); fs = open("/dev/rose", O_RDWR);
-	if (fl < 0 || fs < 0) { perror("open /dev/rose"); return 2; }
-	if (ioctl(fl, ROSE_VINE_LISTEN, &ep)) { perror("VINE_LISTEN"); return 2; }
+	fs = open("/dev/rose", O_RDWR);
+	if (link) fl = open("/dev/rose", O_RDWR);
+	if ((link && fl < 0) || fs < 0) { perror("open /dev/rose"); return 2; }
+	if (link && ioctl(fl, ROSE_VINE_LISTEN, &ep)) { perror("VINE_LISTEN"); return 2; }
 
 	memset(&ni, 0, sizeof(ni)); strcpy(ni.name, "vine_recv");
 	if (ioctl(fs, ROSE_CREATE_NODE, &ni)) { perror("CREATE_NODE"); return 2; }
@@ -197,11 +207,11 @@ static int do_recv(int argc, char **argv)
 
 		if (verify(held[i].vaddr, &seq, &aok) || seq != held[i].seq || !aok) held_bad++;
 	}
-	memset(&st, 0, sizeof(st)); ioctl(fl, ROSE_VINE_STATUS, &st);
-	status_line(fl, "receiving");
+	memset(&st, 0, sizeof(st));
+	if (link) status_line(fl, "receiving");
 	printf("RECV %s %s: got %d of %d (seq %u..%u), corrupt %d, wrong address %d, out of order %d, with pointer %d, held %d (changed while held %u)\n",
 	       argv[2], argv[4], got, expect, first, last, bad, addr_bad, order_bad, ptr_msgs, nheld, held_bad);
-	close(fs); close(fl);
+	close(fs); if (link) close(fl);
 	return (bad || addr_bad || order_bad || held_bad || !got) ? 1 : 0;
 }
 
@@ -213,13 +223,15 @@ static int do_send(int argc, char **argv)
 	struct rose_node_info ni;
 	struct rose_topic_info ti;
 	uint64_t base = 0, size = strtoull(argv[7], NULL, 0), ref = argc > 9 ? strtoull(argv[9], NULL, 0) : 0;
-	int fl, fp, count = atoi(argv[6]), i, tries;
-	double hz = atof(argv[8]), t0;
+	int link = !strcmp(argv[1], "send");
+	int fl = -1, fp, count = atoi(argv[6]), i, tries;
+	double hz = atof(argv[8]), t0, wait_req = getenv("VINE_WAIT_REQ") ? atof(getenv("VINE_WAIT_REQ")) : 10.0;
 
-	if (endpoint(&ep, argv[2], argv[3], argv[4])) { fprintf(stderr, "bad endpoint\n"); return 2; }
+	if (link && endpoint(&ep, argv[2], argv[3], argv[4])) { fprintf(stderr, "bad endpoint\n"); return 2; }
 	if (size < 16) size = 16;
-	fl = open("/dev/rose", O_RDWR); fp = open("/dev/rose", O_RDWR);
-	if (fl < 0 || fp < 0) { perror("open /dev/rose"); return 2; }
+	fp = open("/dev/rose", O_RDWR);
+	if (link) fl = open("/dev/rose", O_RDWR);
+	if ((link && fl < 0) || fp < 0) { perror("open /dev/rose"); return 2; }
 
 	/* the publisher: nothing here knows about the link */
 	memset(&ni, 0, sizeof(ni)); strcpy(ni.name, "vine_send");
@@ -234,23 +246,33 @@ static int do_send(int argc, char **argv)
 	if (ioctl(fp, ROSE_CREATE_TOPIC, &ti)) { perror("CREATE_TOPIC"); return 2; }
 
 	/* the link */
-	if (ioctl(fl, ROSE_VINE_CONNECT, &ep)) { perror("VINE_CONNECT"); return 2; }
-	memset(&ex, 0, sizeof(ex));
-	snprintf(ex.topic_name, sizeof(ex.topic_name), "%s", argv[5]);
-	ex.qos = ti.qos;
-	if (ioctl(fl, ROSE_VINE_EXPORT, &ex)) { perror("VINE_EXPORT"); return 2; }
-	for (tries = 0; tries < 150; tries++) {
-		memset(&st, 0, sizeof(st)); ioctl(fl, ROSE_VINE_STATUS, &st);
-		if (st.state != ROSE_VINE_ST_IDLE) break;
-		usleep(100000);
+	memset(&st, 0, sizeof(st));
+	if (link) {
+		if (ioctl(fl, ROSE_VINE_CONNECT, &ep)) { perror("VINE_CONNECT"); return 2; }
+		memset(&ex, 0, sizeof(ex));
+		snprintf(ex.topic_name, sizeof(ex.topic_name), "%s", argv[5]);
+		if (ioctl(fl, ROSE_VINE_EXPORT, &ex)) { perror("VINE_EXPORT"); return 2; }
+		for (tries = 0; tries < 150; tries++) {
+			memset(&st, 0, sizeof(st)); ioctl(fl, ROSE_VINE_STATUS, &st);
+			if (st.state != ROSE_VINE_ST_IDLE) break;
+			usleep(100000);
+		}
+		if (st.state != ROSE_VINE_ST_UP) {
+			status_line(fl, "sending");
+			printf("SEND %s %s: link not up (%s)\n", argv[2], argv[5],
+			       st.state == ROSE_VINE_ST_REFUSED ? "refused: profiles differ" : "no answer");
+			return st.state == ROSE_VINE_ST_REFUSED ? 3 : 4;
+		}
+		/* nothing is sent until the other host asks for the topic */
+		for (t0 = now_s(); now_s() - t0 < wait_req; usleep(50000)) {
+			memset(&st, 0, sizeof(st)); ioctl(fl, ROSE_VINE_STATUS, &st);
+			if (st.requested) break;
+		}
+		if (!st.requested)
+			printf("SEND %s %s: the other host has not asked for the topic; publishing anyway\n", argv[2], argv[5]);
+	} else {
+		usleep((useconds_t)((getenv("VINE_PUB_DELAY") ? atof(getenv("VINE_PUB_DELAY")) : 3.0) * 1e6));
 	}
-	if (st.state != ROSE_VINE_ST_UP) {
-		status_line(fl, "sending");
-		printf("SEND %s %s: link not up (%s)\n", argv[2], argv[5],
-		       st.state == ROSE_VINE_ST_REFUSED ? "refused: profiles differ" : "no answer");
-		return st.state == ROSE_VINE_ST_REFUSED ? 3 : 4;
-	}
-	usleep(300000);      /* let the topic announcement land before the first message */
 
 	t0 = now_s();
 	for (i = 0; i < count; i++) {
@@ -284,29 +306,44 @@ static int do_send(int argc, char **argv)
 		if (ioctl(fp, ROSE_PUBLISH_P2, &pm)) { perror("PUBLISH"); return 2; }
 	}
 	/* publishing does not wait for the link; give it time to drain */
-	for (tries = 0; tries < 100; tries++) {
+	for (tries = 0; link && tries < 100; tries++) {
 		uint64_t before;
 
 		memset(&st, 0, sizeof(st)); ioctl(fl, ROSE_VINE_STATUS, &st);
 		before = st.tx_msgs + st.tx_skipped;
 		usleep(100000);
 		memset(&st, 0, sizeof(st)); ioctl(fl, ROSE_VINE_STATUS, &st);
-		if (st.tx_msgs + st.tx_skipped == before && tries >= 3) break;
+		if (st.tx_msgs + st.tx_skipped == before && !st.held && tries >= 3) break;
 	}
-	status_line(fl, "sending");
-	printf("SEND %s %s: published %d x %llu bytes%s at %.0f Hz in %.2f s, link sent %llu\n", argv[2], argv[5],
-	       count, (unsigned long long)size, ref ? " + referenced slot" : "", hz, now_s() - t0,
-	       (unsigned long long)st.tx_msgs);
-	close(fp); close(fl);
+	if (link) status_line(fl, "sending");
+	else sleep(2);       /* stay a publisher until a link has read the last messages */
+	printf("SEND %s %s: published %d x %llu bytes%s at %.0f Hz in %.2f s", argv[2], argv[5],
+	       count, (unsigned long long)size, ref ? " + referenced slot" : "", hz, now_s() - t0);
+	if (link) printf(", link sent %llu, still held %u", (unsigned long long)st.tx_msgs, st.held);
+	printf("\n");
+	close(fp); if (link) close(fl);
 	return 0;
 }
 
 int main(int argc, char **argv)
 {
+	char *a[11] = { argv[0], argv[1], "local", "-", "-" };
+	int i;
+
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc >= 7 && !strcmp(argv[1], "recv")) return do_recv(argc, argv);
 	if (argc >= 9 && !strcmp(argv[1], "send")) return do_send(argc, argv);
+	if (argc >= 5 && argc <= 6 && !strcmp(argv[1], "sub")) {
+		for (i = 2; i < argc; i++) a[i + 2] = argv[i];
+		return do_recv(argc + 2, a);
+	}
+	if (argc >= 6 && argc <= 7 && !strcmp(argv[1], "pub")) {
+		for (i = 2; i < argc; i++) a[i + 3] = argv[i];
+		return do_send(argc + 3, a);
+	}
 	fprintf(stderr, "usage: %s recv tcp|udp PORT TOPIC EXPECT SECONDS [HOLD]\n"
-			"       %s send tcp|udp IP PORT TOPIC COUNT SIZE HZ [REFSIZE]\n", argv[0], argv[0]);
+			"       %s send tcp|udp IP PORT TOPIC COUNT SIZE HZ [REFSIZE]\n"
+			"       %s sub TOPIC EXPECT SECONDS [HOLD]\n"
+			"       %s pub TOPIC COUNT SIZE HZ [REFSIZE]\n", argv[0], argv[0], argv[0], argv[0]);
 	return 2;
 }

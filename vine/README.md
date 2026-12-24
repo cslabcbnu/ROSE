@@ -94,8 +94,8 @@ sudo kernel/test_mirror --remote a.profile
 
 ## Step 2: links between hosts (implemented, over TCP and UDP)
 
-A link carries the messages of exported topics from one host to another, in
-one direction. `kernel/rose_vine.c`; the wire format is in
+A link carries the messages of the topics the other host has asked for (step
+3) from one host to another, in one direction. `kernel/rose_vine.c`; the wire format is in
 `kernel/rose_vine_wire.h`.
 
 ```
@@ -110,7 +110,8 @@ publisher --PUBLISH--> topic ring              topic ring --TAKE--> subscriber
 ```
 
 - Sending host: `ROSE_VINE_CONNECT` (peer address, TCP or UDP), then
-  `ROSE_VINE_EXPORT` per topic. Receiving host: `ROSE_VINE_LISTEN`.
+  `ROSE_VINE_EXPORT` per topic to advertise (or every topic, with
+  `ROSE_VINE_F_ALL`). Receiving host: `ROSE_VINE_LISTEN`.
   `ROSE_VINE_STATUS` reports state and counters. The fd owns the link; closing
   it ends the link and drops what it held.
 - The two ends exchange profiles first (HELLO) and carry nothing if they
@@ -167,6 +168,73 @@ Limits of this step:
 Limits of step 1: the band region still has 256 bands in total
 (`ROSE_MAX_NODES`), so `host_nodes` times the number of hosts is at most 256;
 sequence numbers are the local ring's, not the sender's.
+
+## Step 3: advertise and request, reference sends, real nodes (implemented)
+
+What the two figures show and step 2 left out.
+
+**Advertise, request, renew.** Nothing is sent for a topic until the other host
+asks for it.
+
+1. The sending end looks once a second for topics that have a local publisher
+   (all of them with `ROSE_VINE_F_ALL`, or the ones named by `VINE_EXPORT`) and
+   advertises each: name, type, layout hash, QoS.
+2. The receiving end checks its own subscribers. With one, it registers as the
+   topic's publisher here and sends a request (layout hash, depth, host number);
+   with none it says so once and sends nothing more.
+3. The sending end checks the layout hash and subscribes to the topic in the
+   kernel, like a local subscriber.
+4. Every advertisement repeats the check, so a subscriber that appears later is
+   noticed within a second and a request is renewed while a subscriber remains.
+   A request not renewed for 3.5 s lapses and the sending end unsubscribes; a
+   link that fails ends all of its requests.
+
+**Sends by reference.** The sending end hands the network stack the arena pages
+themselves (`MSG_SPLICE_PAGES`), not a copy. A sent message stays held, as a
+subscriber holds a message it has taken, until the stack will not read its
+pages again: on a stream when the other host has acknowledged its last byte, on
+datagrams when nothing the socket was given is still with the stack or the
+device. `vine_zerocopy=0` goes back to copying.
+
+**Several messages per datagram.** A UDP datagram is filled with whatever is
+waiting and fits (1472 bytes); it is sent when nothing more is waiting, never
+held back to wait for more.
+
+**A buffer referenced by many messages.** A publisher that keeps its message
+object publishes the same data buffer again (a point cloud's vector). Each
+message names that slot; the receiving end writes it again in place instead of
+treating it as an address in use, which is what readers on the sending host
+see too.
+
+**Nodes need no change.** `kernel/rose_vine` holds a host's links
+(`rose_vine --listen --peer IP`, `--udp` or `--tcp`); ROS 2 nodes on
+`rmw_rose_cpp` publish and subscribe as they do locally.
+
+### Checked on the two real machines, no VM
+
+x86-64 server (44 cores, 6.8.0-90) and Raspberry Pi 4 (aarch64, 6.8.0-1048)
+on a direct cable, the same module build loaded on both
+(`arena_mb=256 host_nodes=32`, `host_id` 0 and 1). `vine/run_hosts.sh` runs the
+first two rows.
+
+| Check | Result |
+|---|---|
+| Ten link cases, both directions at once (TCP and UDP: 64 B, pointer to a 64 KB slot, 4 KB, 4 MB / 1 MB, subscriber holding 8) | 20 of 20: every message at the sender's address, intact, in order; nothing left held |
+| Sequence with `rose_vine` holding the links: no subscriber / late subscriber that leaves / other direction / 20,000 x 64 B burst | no subscriber: advertised, 0 sent. Late subscriber: sending starts within a second and stops after it leaves. Burst over UDP: about three messages per datagram |
+| ROS 2 nodes (`np_pub`, `np_sub` on `rmw_rose_cpp`, not rebuilt): Array64 at 1 kHz, Array4k at 500 Hz, Array64k at 100 Hz, Array1m and PointCloud2 1 MB at 20 Hz; both directions; UDP and TCP | 20 of 20 runs. The links carried 5,100 of 5,100 messages each way with no drops; the subscriber (KeepLast 1) saw all of them except 6 to 13 of 3,000 at 1 kHz |
+
+Kernel logs on both machines: no warnings. Regression (`vm/run_vm.sh`): no
+failures.
+
+Found on the way, outside Vine: on the server (rclcpp 28.1.23) a subscriber
+with loaned messages enabled (`ROS_DISABLE_LOANED_MESSAGES=0`) and a
+`ConstSharedPtr` callback never returns its loans, locally as well; the Pi
+(rclcpp 28.1.16) does. Across hosts that shows as address conflicts once the
+publisher reuses addresses, so the server's subscribers ran with loans off.
+
+Not done: the sender's sequence number is carried on the wire but the
+receiving ring numbers messages itself; speed has not been measured; a topic
+keeps its type for as long as the module is loaded.
 
 ## Layout
 
@@ -254,8 +322,10 @@ Not yet measured: a real NIC, zero-copy transmit, loss.
 
 ## Development environment
 
-`rose_core` is loaded on the x86 measurement host, which also runs other
-services. Do not load an experimental module there. KVM, QEMU and libvirt are
+The paper-version `rose_core` is loaded on the x86 measurement host, which also
+runs other services. Check in VMs first; for a run on the real machines, swap
+the module in and put the paper version back afterwards
+(`insmod kernel/rose_core.ko arena_mb=1024 huge_mb=64` from `main`). KVM, QEMU and libvirt are
 installed and no virtual machines are defined yet; two VMs are the intended
 place for kernel work, with the x86 host and the Raspberry Pi for measurements.
 

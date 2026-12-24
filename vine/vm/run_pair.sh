@@ -29,9 +29,10 @@ udp /v/udp_4k 200 4096 200 0 0
 udp /v/udp_large 30 1048576 15 0 0
 udp /v/udp_hold 400 4096 200 0 8"}
 gcc -O2 -Wall -static -I$K $K/test_vine.c -o $W/test_vine
+gcc -O2 -Wall -static -I$K $K/rose_vine_tool.c -o $W/rose_vine
 mk() {   # mk <name> <host_id> <arena_mb> <ip> <script body>
   local R=$W/$1; mkdir -p $R/{bin,proc,sys,dev,t}
-  cp "$(command -v busybox)" $R/bin/busybox; cp $K/rose_core.ko $R/; cp $W/test_vine $R/t/
+  cp "$(command -v busybox)" $R/bin/busybox; cp $K/rose_core.ko $R/; cp $W/test_vine $W/rose_vine $R/t/
   { cat <<INIT
 #!/bin/busybox sh
 /bin/busybox --install -s /bin

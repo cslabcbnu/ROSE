@@ -1691,35 +1691,33 @@ static int rose_subscribe(struct file *f, struct rose_topic_info __user *uinfo)
 	return ret;
 }
 
-static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo)
+static int rose_do_unsubscribe(struct file *f, int topic_id, int sub_id)
 {
-	struct rose_topic_info info;
 	struct rose_topic *t;
 	struct io_uring_cmd *ucmd = NULL;
 	int ret = 0;
 
-	if (copy_from_user(&info, uinfo, sizeof(info)))
-		return -EFAULT;
-	if (info.topic_id < 0 || info.topic_id >= MAX_TOPICS)
+	if (topic_id < 0 || topic_id >= MAX_TOPICS)
 		return -EINVAL;
 
-	if (info.sub_id < 0 || info.sub_id >= ROSE_MAX_SUBS)
+	if (sub_id < 0 || sub_id >= ROSE_MAX_SUBS)
 		return -EINVAL;
 
-	t = &g_topics[info.topic_id];
+	t = &g_topics[topic_id];
 	mutex_lock(&t->lock);
-	if (!t->subs[info.sub_id].valid) {
+	if (!t->subs[sub_id].valid) {
 		ret = -ENODEV;
-	} else if (t->subs[info.sub_id].owner != f) {
+	} else if (t->subs[sub_id].owner != f) {
 		/* Same rule as TAKE: a subscription belongs to the fd that made it. */
 		ret = -EPERM;
 	} else {
-		ucmd = rose_uring_detach(t, &t->subs[info.sub_id]);
-		rose_sub_settle(t, &t->subs[info.sub_id]);
-		if (t->subs[info.sub_id].efd)
-			eventfd_ctx_put(t->subs[info.sub_id].efd);
-		t->subs[info.sub_id].valid = false;
-		t->subs[info.sub_id].efd = NULL;
+		ucmd = rose_uring_detach(t, &t->subs[sub_id]);
+		rose_sub_settle(t, &t->subs[sub_id]);
+		if (t->subs[sub_id].efd)
+			eventfd_ctx_put(t->subs[sub_id].efd);
+		t->subs[sub_id].valid = false;
+		t->subs[sub_id].efd = NULL;
+		t->subs[sub_id].klink = NULL;
 		t->sub_count--;
 	}
 	mutex_unlock(&t->lock);
@@ -1728,6 +1726,15 @@ static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo
 	if (ucmd)
 		rose_uring_cancel_cmd(ucmd, IO_URING_F_UNLOCKED);
 	return ret;
+}
+
+static int rose_unsubscribe(struct file *f, struct rose_topic_info __user *uinfo)
+{
+	struct rose_topic_info info;
+
+	if (copy_from_user(&info, uinfo, sizeof(info)))
+		return -EFAULT;
+	return rose_do_unsubscribe(f, info.topic_id, info.sub_id);
 }
 
 /* ═════════════════════════════════════════════════════════════
@@ -4848,29 +4855,51 @@ static int rose_mirror_create(struct file *f, struct rose_mirror_create __user *
 	return rose_do_mirror_create(f, m.node_id, &m.remote, m.name);
 }
 
-/* Give back slots rose_mirror_put() set up but could not publish. They are
- * BORROWED and nobody has seen them, so releasing ownership frees them. */
-static void rose_mirror_unwind(struct rose_node *n, const u32 *sids, u32 cnt)
-{
-	u32 i;
-
-	mutex_lock(&n->lock);
-	for (i = 0; i < cnt; i++)
-		if (n->slots[sids[i]].state == ROSE_S_BORROWED)
-			rose_slot_release_owner(n, &n->slots[sids[i]]);
-	mutex_unlock(&n->lock);
-}
-
 /* A message being placed in a mirror: where its segments go and the slots
  * set up for them. Filled by rose_mirror_begin(). */
 struct rose_mirror_msg {
 	struct rose_node *n;
 	u32 seg_count;
+	u32 shared;            /* bit i: segment i is a slot an earlier message left here */
 	u64 virt_off[ROSE_MIRROR_MAX_SEGS];
 	u64 size[ROSE_MIRROR_MAX_SEGS];
 	unsigned long idx[ROSE_MIRROR_MAX_SEGS];   /* first arena page of each segment */
 	u32 sids[ROSE_MIRROR_MAX_SEGS];
 };
+
+/* Drop the hold rose_mirror_begin() put on the shared segments. */
+static void rose_mirror_unshare(struct rose_mirror_msg *mm)
+{
+	struct rose_node *n = mm->n;
+	u32 i;
+
+	for (i = 0; i < mm->seg_count; i++) {
+		struct rose_slot *s = &n->slots[mm->sids[i]];
+
+		if (!(mm->shared & BIT(i)))
+			continue;
+		if (atomic_read(&s->ref_count) > 0)
+			atomic_dec(&s->ref_count);
+		rose_try_reclaim(n, mm->sids[i]);
+	}
+	mm->shared = 0;
+}
+
+/* Give back what rose_mirror_begin() set up for a message that will not be
+ * published. Its own slots are BORROWED and nobody has seen them, so
+ * releasing ownership frees them. */
+static void rose_mirror_unwind(struct rose_mirror_msg *mm)
+{
+	struct rose_node *n = mm->n;
+	u32 i;
+
+	mutex_lock(&n->lock);
+	for (i = 0; i < mm->seg_count; i++)
+		if (!(mm->shared & BIT(i)) && n->slots[mm->sids[i]].state == ROSE_S_BORROWED)
+			rose_slot_release_owner(n, &n->slots[mm->sids[i]]);
+	rose_mirror_unshare(mm);
+	mutex_unlock(&n->lock);
+}
 
 /* Admit a message to mirror n at the sender's addresses (mm->virt_off, size,
  * seg_count set by the caller) and set up its slots, BORROWED and owned by f.
@@ -4888,6 +4917,7 @@ static int rose_mirror_begin(struct file *f, struct rose_node *n, struct rose_mi
 	if (rose_ensure_node_arena(n))
 		return -ENOMEM;
 	mm->n = n;
+	mm->shared = 0;
 
 	mutex_lock(&n->lock);
 
@@ -4910,20 +4940,59 @@ static int rose_mirror_begin(struct file *f, struct rose_node *n, struct rose_mi
 		for (j = 0; j < i; j++)
 			if (mm->idx[i] < mm->idx[j] + nr[j] && mm->idx[j] < mm->idx[i] + nr[i])
 				goto out_unlock;   /* two segments of one message overlap */
+		/* A publisher that keeps its message object publishes the same
+		 * referenced buffer again and again (a point cloud's data vector):
+		 * every message names that one slot, and on the sender each reader of
+		 * an earlier message sees what the publisher has written since. The
+		 * same here: a referenced segment that is exactly a slot an earlier
+		 * message left is that slot, written again in place. */
+		if (i) {
+			u32 sid = rose_lut_lookup(n, n->payload_off + ((u64)mm->idx[i] << PAGE_SHIFT));
+
+			if (sid < n->slot_cap && n->slots[sid].state != ROSE_S_FREE &&
+			    n->slots[sid].state != ROSE_S_BORROWED &&
+			    !n->slots[sid].is_import && n->slots[sid].virt_off == off &&
+			    n->slots[sid].size == size) {
+				mm->shared |= BIT(i);
+				mm->sids[i] = sid;
+				continue;
+			}
+		}
 		/* The address is the sender's, the lifetime is ours: a page still
 		 * marked here belongs to an earlier message some local reader has not
 		 * returned. Its bytes cannot be replaced under that reader, and the
 		 * new message cannot live anywhere else, so the new one is dropped. */
 		if (find_next_bit(n->pmap, mm->idx[i] + nr[i], mm->idx[i]) < mm->idx[i] + nr[i]) {
+			unsigned long pg = find_next_bit(n->pmap, mm->idx[i] + nr[i], mm->idx[i]);
+			u32 sid = rose_lut_lookup(n, n->payload_off + ((u64)pg << PAGE_SHIFT));
+
 			mirror_conflict_total++;
+			if (sid < n->slot_cap)
+				pr_info_ratelimited("ROSE: mirror %d: 0x%llx+%llu is in use [slot %u state %d topic %d seq %u size %llu, %u subscribers have not taken it, %d hold it, retained %u]\n",
+					n->id, off, size, sid, n->slots[sid].state, n->slots[sid].topic_id,
+					n->slots[sid].seq, n->slots[sid].size, n->slots[sid].unrecv_subs,
+					atomic_read(&n->slots[sid].ref_count), n->slots[sid].retain_pins);
+			else
+				pr_info_ratelimited("ROSE: mirror %d: 0x%llx+%llu is in use [page %lu, no slot]\n",
+					n->id, off, size, pg);
 			ret = -EADDRINUSE;
 			goto out_unlock;
 		}
 	}
-	for (i = 0; i < n->slot_cap && found < mm->seg_count; i++)
-		if (n->slots[i].state == ROSE_S_FREE)
-			mm->sids[found++] = i;
+	for (i = 0, j = 0; j < mm->seg_count; j++) {
+		if (mm->shared & BIT(j)) {
+			found++;
+			continue;
+		}
+		while (i < n->slot_cap && n->slots[i].state != ROSE_S_FREE)
+			i++;
+		if (i == n->slot_cap)
+			break;
+		mm->sids[j] = i++;
+		found++;
+	}
 	if (found < mm->seg_count) {
+		mm->shared = 0;
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
@@ -4934,6 +5003,12 @@ static int rose_mirror_begin(struct file *f, struct rose_node *n, struct rose_mi
 		struct rose_slot *s = &n->slots[mm->sids[i]];
 		unsigned long pg;
 
+		if (mm->shared & BIT(i)) {
+			/* held until the message is published or given up, so the
+			 * slot cannot go while its bytes are being replaced */
+			atomic_inc(&s->ref_count);
+			continue;
+		}
 		bitmap_set(n->pmap, mm->idx[i], nr[i]);
 		for (pg = mm->idx[i]; pg < mm->idx[i] + nr[i]; pg++)
 			n->pgen[pg] = gen[i];
@@ -4957,7 +5032,15 @@ static int rose_mirror_begin(struct file *f, struct rose_node *n, struct rose_mi
 	}
 	ret = 0;
 out_unlock:
+	if (ret)
+		mm->shared = 0;
 	mutex_unlock(&n->lock);
+	if (ret && ret != -EADDRINUSE)
+		pr_info_ratelimited("ROSE: mirror %d: message not admitted (%d) [%u segments: 0x%llx+%llu, 0x%llx+%llu, 0x%llx+%llu; payload from 0x%llx]\n",
+			n->id, ret, mm->seg_count, mm->virt_off[0], mm->size[0],
+			mm->seg_count > 1 ? mm->virt_off[1] : 0, mm->seg_count > 1 ? mm->size[1] : 0,
+			mm->seg_count > 2 ? mm->virt_off[2] : 0, mm->seg_count > 2 ? mm->size[2] : 0,
+			(u64)n->payload_off);
 	return ret;
 }
 
@@ -5008,6 +5091,11 @@ static int rose_mirror_commit(struct file *f, struct rose_mirror_msg *mm, u32 to
 	ret = rose_do_publish(f, &p, current->mm);
 	if (ret)
 		return ret;
+	if (mm->shared) {
+		mutex_lock(&n->lock);
+		rose_mirror_unshare(mm);     /* the message's own pins hold them now */
+		mutex_unlock(&n->lock);
+	}
 	mirror_put_total++;
 	if (seq)
 		*seq = p.seq;
@@ -5075,7 +5163,7 @@ static int rose_mirror_put(struct file *f, struct rose_mirror_put __user *uarg)
 	return 0;
 
 out_unwind:
-	rose_mirror_unwind(n, mm.sids, m.seg_count);
+	rose_mirror_unwind(&mm);
 	return ret;
 }
 

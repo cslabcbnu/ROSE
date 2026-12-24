@@ -756,14 +756,18 @@ struct rose_vine_endpoint {
 	__u32 proto;     /* ROSE_VINE_TCP or ROSE_VINE_UDP */
 	__u32 addr;      /* IPv4 address in network byte order; LISTEN: local address, 0 = any */
 	__u16 port;      /* host byte order */
-	__u16 _pad[3];   /* zero */
+	__u16 flags;     /* CONNECT: ROSE_VINE_F_* */
+	__u16 _pad[2];   /* zero */
 };
 
-/* VINE_EXPORT: send a local topic's messages over this (connected) link. The
- * topic is created if it does not exist yet, as SUBSCRIBE does; type_name and
- * layout_hash may be empty and are then the topic's. Messages that live in
- * imported device buffers, and messages that arrived over a link, are not
- * sent. */
+/* CONNECT: advertise every topic that has a publisher on this host, without a
+ * VINE_EXPORT per topic. */
+#define ROSE_VINE_F_ALL   1
+
+/* VINE_EXPORT: advertise a topic over this (connecting) link, by name. Nothing
+ * is sent until the other host asks for the topic, which it does while it has a
+ * subscriber on it; the topic need not exist yet. The other fields are unused
+ * (the topic's own type and QoS are advertised). */
 struct rose_vine_export {
 	char  topic_name[ROSE_TOPIC_NAME_MAX];
 	char  type_name[ROSE_MAX_TYPE_NAME];
@@ -779,7 +783,9 @@ struct rose_vine_status {
 	__u32 role;          /* 0 none, 1 sending, 2 receiving */
 	__u32 proto;
 	__u32 state;         /* ROSE_VINE_ST_* */
-	__u32 exports;       /* sending: topics exported */
+	__u32 exports;       /* sending: topics advertised to the other host */
+	__u32 requested;     /* sending: of those, asked for by it; receiving: topics asked of it */
+	__u32 held;          /* sending: messages whose pages the network stack still refers to */
 	struct rose_vine_profile peer;   /* valid once state is UP or REFUSED */
 	__u64 tx_msgs;       /* messages sent */
 	__u64 tx_bytes;      /* their payload bytes */
@@ -790,6 +796,8 @@ struct rose_vine_status {
 	__u64 rx_incomplete; /* dropped: a fragment never arrived (UDP) */
 	__u64 rx_refused;    /* dropped: unknown or refused topic, foreign band */
 	__u64 rx_bad;        /* malformed wire messages */
+	__u64 tx_sends;      /* send calls that carried messages (UDP: datagrams) */
+	__u64 tx_records;    /* messages or fragments in them */
 };
 
 #define ROSE_MIRROR_CREATE   _IOWR(ROSE_MAGIC, 50, struct rose_mirror_create)

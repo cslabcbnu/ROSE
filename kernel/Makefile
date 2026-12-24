@@ -42,11 +42,16 @@ BENCH = bench_dmabuf bench_v4l2
 tests: $(TESTS)
 bench: $(BENCH)
 
+# rose_vine keeps this host's links to other hosts up (see rose_vine_tool.c).
+vine: rose_vine
+rose_vine: rose_vine_tool.c rose_ioctl.h
+	$(CC) -O2 -Wall -Wextra -I. $< -o $@
+
 $(TESTS) $(BENCH): %: %.c rose_ioctl.h
 	$(CC) -O2 -Wall -I. $< -o $@
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f rose_dmatest_tool $(TESTS) $(BENCH)
+	rm -f rose_dmatest_tool rose_vine $(TESTS) $(BENCH)
 
-.PHONY: all dmatest tests bench clean
+.PHONY: all dmatest tests bench vine clean
