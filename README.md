@@ -370,3 +370,39 @@ figures/       the evaluation figures above
 `rose_ioctl.h` has one source of truth in `kernel/`; the rmw package and the heap
 hook include that same file, and `ROSE_QUERY` verifies at start-up that the
 loaded module was built from the same contract.
+
+
+<!-- the below is for license. Dont modify it. Heeseung -->
+## License
+
+ROSE is **source-available** under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+
+| Use | License |
+|---|---|
+| Personal projects, hobby, study | ✅ Free |
+| Research, education, nonprofits, government institutions | ✅ Free |
+| Use at or for a for-profit company (including internal tools) | 💼 Commercial license |
+| Products, services, or SaaS that earn revenue | 💼 Commercial license |
+| Client or freelance work | 💼 Commercial license |
+
+For commercial use, see [COMMERCIAL.md](COMMERCIAL.md). Pricing is negotiated case by case.
+Not sure which applies? Check the [License FAQ](LICENSE-FAQ.md) or email **heesn.jo@gmail.com**.
+
+> Free for personal, research, educational, and non-profit use; a separate license is required for commercial use. Inquiries: heesn.jo@gmail.com
+> 개인·연구·교육·비영리 용도는 무료이고, 상업적 이용은 별도 라이선스가 필요합니다. 문의: heesn.jo@gmail.com
+
+### Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md). A one-time [CLA](CLA.md) signature is required.
+
+---
+
+Required Notice: Copyright (c) 2026 Heeseung Jo (heesn.jo@gmail.com)
+
+
+
+
+
+
+
+
