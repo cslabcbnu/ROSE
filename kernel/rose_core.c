@@ -2305,6 +2305,7 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	struct rose_pubentry *e;
 	u32 ref_sids[ROSE_P2_MAX_REFS];
 	u32 seq;
+	u64 vine_bytes = 0;     /* referenced slots, for the inline-send decision */
 	/* Ranges to write-protect once the locks are down: the master plus every
 	 * slot it references. */
 	struct { u64 off, size; } retain_r[ROSE_P2_MAX_REFS + 1];
@@ -2426,6 +2427,7 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 		 * message's data vector is such a referenced slot */
 		n->slots[ref_sids[i]].topic_id = p.topic_id;
 		slot->ref_slots[slot->ref_cnt++] = ref_sids[i];
+		vine_bytes += n->slots[ref_sids[i]].size;
 		pr_debug("ROSE: pin [master=%u ref=%u unrecv=%u]\n",
 			 p.slot_id, ref_sids[i],
 			 n->slots[ref_sids[i]].unrecv_subs);
@@ -2518,10 +2520,12 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 		if (t->subs[i].valid && t->subs[i].klink) {
 			/* A small message leaves from here, in the publisher's
 			 * context, when the link is free; otherwise its thread
-			 * is woken. Grabbed under the topic lock, which is what
+			 * is woken. Small counts what will be sent: the message
+			 * and the slots it points into (a point cloud is a few
+			 * hundred bytes with megabytes behind a pointer). Grabbed under the topic lock, which is what
 			 * keeps the link alive until it is let go below. */
 			if (vn < ROSE_VINE_INLINE_LINKS &&
-			    rose_vine_tx_grab(t->subs[i].klink, p.msg_size)) {
+			    rose_vine_tx_grab(t->subs[i].klink, p.msg_size + vine_bytes)) {
 				vl[vn] = t->subs[i].klink;
 				vsub[vn++] = i;
 			} else {

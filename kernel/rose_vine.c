@@ -223,6 +223,8 @@ struct rose_vine_link {
 	s16 *tmap;                      /* peer's topic_ref -> local topic id + 1; 0 unknown, -1 refused */
 	unsigned long *lreg;            /* local topics this link is registered on as publisher */
 	unsigned long *asked;           /* peer's topic_refs we have asked for */
+	struct { u32 seq; bool has; } *done;   /* per topic_ref: the last message registered (datagram links) */
+	u64 rx_stale;                   /* dropped: older than one already registered */
 	u32 asked_n;
 	struct rose_vine_asm *parts;
 	u8 *buf;                        /* a datagram, or a stream's headers and skipped bytes */
@@ -297,14 +299,15 @@ static void vine_wk_refresh(struct rose_vine_link *l)
 	vine_wk_drop(l, NULL);
 	for_each_set_bit(id, l->lreg, MAX_TOPICS) {
 		struct rose_topic *t = &g_topics[id];
+		bool readers = false;
 
-		topics++;
 		mutex_lock(&t->lock);
 		for (i = 0; t->valid && i < ROSE_MAX_SUBS; i++) {
 			struct rose_sub *sub = &t->subs[i];
 
 			if (!sub->valid || sub->klink)
 				continue;
+			readers = true;
 			if (!sub->efd || sub->ucmd) {
 				direct = false;
 				continue;
@@ -320,6 +323,11 @@ static void vine_wk_refresh(struct rose_vine_link *l)
 			spin_unlock_bh(&g_vine_wk_lock);
 		}
 		mutex_unlock(&t->lock);
+		/* lreg keeps every topic this link ever published here; what
+		 * counts is those somebody reads now, so that a link is back to
+		 * one topic when the readers of its second one have gone. */
+		if (readers)
+			topics++;
 	}
 	/* What arrives is not known to be for a topic until it is read, so waking
 	 * readers directly wakes those of every topic of the link: with 8 topics
@@ -593,6 +601,7 @@ static void vine_rx_reset(struct rose_vine_link *l)
 	memset(l->tmap, 0, MAX_TOPICS * sizeof(*l->tmap));
 	bitmap_zero(l->asked, MAX_TOPICS);
 	l->asked_n = 0;
+	memset(l->done, 0, MAX_TOPICS * sizeof(*l->done));
 }
 
 /* A HELLO arrived. The link is up only if the other host's profile equals
@@ -761,8 +770,10 @@ static void vine_rx_topic(struct rose_vine_link *l, struct socket *s,
 			info.topic_name, l->peer.host_id, t->id);
 	}
 	l->tmap[ref] = (s16)(t->id + 1);
-	if (!test_and_set_bit(ref, l->asked))
+	if (!test_and_set_bit(ref, l->asked)) {
 		l->asked_n++;
+		l->done[ref].has = false;    /* asked anew: whatever comes is news */
+	}
 	vine_send_request(l, s, ref, true, t);
 	vine_wk_refresh(l);
 }
@@ -803,6 +814,14 @@ static struct rose_vine_asm *vine_asm_get(struct rose_vine_link *l,
 		}
 		if (!oldest || time_before(c->stamp, oldest->stamp))
 			oldest = c;
+	}
+	/* Datagrams can overtake each other. A message older than one already
+	 * registered would be handed to the readers after it, and at an address
+	 * the newer one may now occupy: it is too late for it. (Far behind is
+	 * not old but a topic that started over on the sender.) */
+	if (!l->x->stream && l->done[ref].has && (u32)(l->done[ref].seq - seq) < 4096) {
+		l->rx_stale++;
+		return NULL;
 	}
 	if (!a) {
 		if (!oldest->dropped)
@@ -961,6 +980,8 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 		} else {
 			l->rx_msgs++;
 			l->rx_bytes += a->total;
+			l->done[a->topic_ref].seq = a->msg_seq;
+			l->done[a->topic_ref].has = true;
 			vine_asm_free(l, a, false);
 		}
 	}
@@ -2064,6 +2085,7 @@ static void vine_link_free(struct rose_vine_link *l)
 	kvfree(l->tmap);
 	bitmap_free(l->lreg);
 	bitmap_free(l->asked);
+	kvfree(l->done);
 	vine_out_reset(&l->out);
 	kvfree(l->names);
 	kvfree(l->scan_hash);
@@ -2124,7 +2146,8 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 		l->tmap = kvcalloc(MAX_TOPICS, sizeof(*l->tmap), GFP_KERNEL);
 		l->lreg = bitmap_zalloc(MAX_TOPICS, GFP_KERNEL);
 		l->asked = bitmap_zalloc(MAX_TOPICS, GFP_KERNEL);
-		if (!l->parts || !l->tmap || !l->lreg || !l->asked)
+		l->done = kvcalloc(MAX_TOPICS, sizeof(*l->done), GFP_KERNEL);
+		if (!l->parts || !l->tmap || !l->lreg || !l->asked || !l->done)
 			goto err;
 		ret = sock_create_kern(l->net, AF_INET, l->x->sock_type, l->x->sock_proto, &s);
 		if (ret)
@@ -2321,9 +2344,9 @@ static void rose_vine_close(struct file *f)
 	mutex_lock(&l->tx_lock);
 	mutex_unlock(&l->tx_lock);
 	f->private_data = NULL;
-	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB]\n",
+	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB stale=%llu]\n",
 		l->role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->tx_msgs, l->rx_msgs,
 		l->rx_conflict, l->rx_incomplete, l->rx_refused, l->rx_bad,
-		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10);
+		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10, l->rx_stale);
 	vine_link_free(l);
 }
