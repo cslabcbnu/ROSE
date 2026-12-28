@@ -27,6 +27,12 @@
  * to the end and then reads them again: whatever arrives for their addresses
  * meanwhile must have been dropped, not written over them.
  *
+ * VINE_REUSE_REF=1 (both ends): the sender keeps ONE referenced slot and fills
+ * it again for every message, as a publisher that keeps its message object
+ * does. A reader of an earlier message then sees the later data, here as on
+ * the sender; what it must never be left with is a mix of two messages. The
+ * receiver counts referenced data that stays such a mix ("torn").
+ *
  * Both ends need the module loaded with a range of their own, e.g.
  *   insmod rose_core.ko host_id=0 host_nodes=32     (and host_id=1 on the other) */
 #include <arpa/inet.h>
@@ -109,6 +115,20 @@ static void status_line(int fl, const char *who)
 	       (unsigned long long)s.rx_incomplete, (unsigned long long)s.rx_refused, (unsigned long long)s.rx_bad);
 }
 
+static int reuse_ref;
+
+/* With a reused buffer: 0 if the referenced data is one message's, whole. */
+static int ref_whole(const uint8_t *r, uint64_t len)
+{
+	uint8_t s = (uint8_t)((uint8_t)(r[0] - 2) * 223);   /* 31 * 223 = 1 (mod 256) */
+	uint64_t i;
+
+	for (i = 0; i < len; i++)
+		if (r[i] != pat(s, i, 2))
+			return 1;
+	return 0;
+}
+
 /* 0 if the message at vaddr is exactly what the sender wrote for its seq. */
 static int verify(uint64_t vaddr, uint32_t *seq_out, int *addr_ok)
 {
@@ -125,6 +145,12 @@ static int verify(uint64_t vaddr, uint32_t *seq_out, int *addr_ok)
 	if (m->ref) {
 		const uint8_t *r = (const void *)(uintptr_t)m->ref;
 
+		if (reuse_ref) {
+			/* being replaced right now is not torn: look again */
+			for (i = 0; i < 10 && ref_whole(r, m->ref_len); i++)
+				usleep(10000);
+			return i < 10 ? 0 : 4;
+		}
 		for (i = 0; i < m->ref_len; i++)
 			if (r[i] != pat(m->seq, i, 2))
 				return 3;
@@ -145,7 +171,7 @@ static int do_recv(int argc, char **argv)
 	unsigned char mapped[ROSE_MAX_NODES] = { 0 };
 	struct { uint32_t node, slot; uint64_t vaddr; uint32_t seq; } held[64];
 	int got = 0, bad = 0, addr_bad = 0, order_bad = 0, ptr_msgs = 0, nheld = 0, i;
-	uint32_t first = 0, last = 0, held_bad = 0;
+	uint32_t first = 0, last = 0, held_bad = 0, torn = 0;
 
 	if (link && endpoint(&ep, argv[2], NULL, argv[3])) { fprintf(stderr, "bad endpoint\n"); return 2; }
 	if (hold > 64) hold = 64;
@@ -168,8 +194,16 @@ static int do_recv(int argc, char **argv)
 		struct pollfd p = { .fd = efd, .events = POLLIN };
 		uint64_t v;
 
-		poll(&p, 1, 100);
+		poll(&p, 1, reuse_ref ? 50 : 100);
 		if (read(efd, &v, sizeof(v)) < 0 && errno != EAGAIN) break;
+		/* A message given up half-way leaves its mark until the next whole
+		 * one arrives: look in between (send slowly for this). */
+		for (i = 0; reuse_ref && i < nheld; i++) {
+			uint32_t seq = 0;
+			int aok = 0;
+
+			if (verify(held[i].vaddr, &seq, &aok) == 4) { torn++; break; }
+		}
 		for (;;) {
 			struct rose_p2_take tk;
 			uint32_t seq = 0;
@@ -183,6 +217,7 @@ static int do_recv(int argc, char **argv)
 				mapped[tk.src_node_id] = 1;
 			}
 			r = verify(tk.vaddr, &seq, &aok);
+			if (r == 4) torn++;
 			if (r) bad++;
 			else {
 				if (!aok) addr_bad++;
@@ -208,14 +243,17 @@ static int do_recv(int argc, char **argv)
 		uint32_t seq = 0;
 		int aok = 0;
 
-		if (verify(held[i].vaddr, &seq, &aok) || seq != held[i].seq || !aok) held_bad++;
+		int r = verify(held[i].vaddr, &seq, &aok);
+
+		if (r == 4) torn++;
+		if (r || seq != held[i].seq || !aok) held_bad++;
 	}
 	memset(&st, 0, sizeof(st));
 	if (link) status_line(fl, "receiving");
 	if (t_first > 0)
 		printf("  first message %.1f ms after subscribing\n", (t_first - t_sub) * 1e3);
-	printf("RECV %s %s: got %d of %d (seq %u..%u), corrupt %d, wrong address %d, out of order %d, with pointer %d, held %d (changed while held %u)\n",
-	       argv[2], argv[4], got, expect, first, last, bad, addr_bad, order_bad, ptr_msgs, nheld, held_bad);
+	printf("RECV %s %s: got %d of %d (seq %u..%u), corrupt %d, wrong address %d, out of order %d, with pointer %d, held %d (changed while held %u), torn %u\n",
+	       argv[2], argv[4], got, expect, first, last, bad, addr_bad, order_bad, ptr_msgs, nheld, held_bad, torn);
 	close(fs); if (link) close(fl);
 	return (bad || addr_bad || order_bad || held_bad || !got) ? 1 : 0;
 }
@@ -230,6 +268,7 @@ static int do_send(int argc, char **argv)
 	uint64_t base = 0, size = strtoull(argv[7], NULL, 0), ref = argc > 9 ? strtoull(argv[9], NULL, 0) : 0;
 	int link = !strcmp(argv[1], "send");
 	int fl = -1, fp, count = atoi(argv[6]), i, tries;
+	uint8_t *keep_ref = NULL;
 	double hz = atof(argv[8]), t0, wait_req = getenv("VINE_WAIT_REQ") ? atof(getenv("VINE_WAIT_REQ")) : 10.0;
 
 	if (link && endpoint(&ep, argv[2], argv[3], argv[4])) { fprintf(stderr, "bad endpoint\n"); return 2; }
@@ -298,16 +337,21 @@ static int do_send(int argc, char **argv)
 		if (ref) {
 			uint8_t *rp;
 
-			memset(&r, 0, sizeof(r)); r.node_id = ni.node_id; r.size = ref;
-			if (ioctl(fp, ROSE_ALLOC_SLOT_P2, &r)) { perror("ALLOC ref"); return 2; }
-			rp = (void *)(uintptr_t)(base + r.payload_off);
+			if (keep_ref) {
+				rp = keep_ref;
+			} else {
+				memset(&r, 0, sizeof(r)); r.node_id = ni.node_id; r.size = ref;
+				if (ioctl(fp, ROSE_ALLOC_SLOT_P2, &r)) { perror("ALLOC ref"); return 2; }
+				rp = (void *)(uintptr_t)(base + r.payload_off);
+				if (reuse_ref) keep_ref = rp;
+			}
 			for (k = 0; k < ref; k++) rp[k] = pat((uint32_t)i, k, 2);
 			m->ref = (uint64_t)(uintptr_t)rp; m->ref_len = ref;
 			pm.ref_vaddrs[0] = m->ref; pm.ref_count = 1;
 		}
 		pm.slot_id = a.slot_id; pm.topic_id = ti.topic_id; pm.node_id = ni.node_id;
 		pm.msg_size = sizeof(*m) + body;
-		pm.flags = ROSE_P2_PUB_RELEASE | ROSE_P2_PUB_RELEASE_REFS;
+		pm.flags = ROSE_P2_PUB_RELEASE | (reuse_ref ? 0 : ROSE_P2_PUB_RELEASE_REFS);
 		if (ioctl(fp, ROSE_PUBLISH_P2, &pm)) { perror("PUBLISH"); return 2; }
 	}
 	/* publishing does not wait for the link; give it time to drain */
@@ -336,6 +380,7 @@ int main(int argc, char **argv)
 	int i;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	reuse_ref = getenv("VINE_REUSE_REF") && atoi(getenv("VINE_REUSE_REF"));
 	if (argc >= 7 && !strcmp(argv[1], "recv")) return do_recv(argc, argv);
 	if (argc >= 9 && !strcmp(argv[1], "send")) return do_send(argc, argv);
 	if (argc >= 5 && argc <= 6 && !strcmp(argv[1], "sub")) {

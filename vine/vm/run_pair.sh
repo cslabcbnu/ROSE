@@ -8,6 +8,7 @@
 #   ARENA_B=128 vine/vm/run_pair.sh     # the receiving host built differently: the link must be refused
 #   CASES="tcp /t 100 4096 100 0 0" vine/vm/run_pair.sh     # proto topic count size hz refsize hold (one per line)
 #   SCRIPT_A=a.sh SCRIPT_B=b.sh vine/vm/run_pair.sh          # run these shell fragments on host 0 and host 1 instead
+#   SCRIPT_A=vine/vm/cases/reuse_send.sh SCRIPT_B=vine/vm/cases/reuse_recv.sh vine/vm/run_pair.sh   # reused buffer, lost fragments
 #                                                            # (test_vine is /t/test_vine, the other host 10.9.0.x)
 #
 # Each case has a link of its own here, and every sending process gets the same band, so a case must be over on the
@@ -19,7 +20,7 @@ set -e
 HERE=$(cd "$(dirname "$0")" && pwd); K=$HERE/../../kernel; KVER=${KVER:-$(uname -r)}
 W=$(mktemp -d /tmp/rose_pair.XXXXXX); trap 'kill $PB 2>/dev/null; rm -rf "$W"' EXIT
 [ "$(modinfo -F vermagic $K/rose_core.ko | cut -d' ' -f1)" = "$KVER" ] || { echo "rose_core.ko is not built for $KVER: run make in kernel/ first"; exit 1; }
-ARENA_A=${ARENA_A:-256}; ARENA_B=${ARENA_B:-256}; LINKPORT=$((20000 + RANDOM % 20000)); SECS=${SECS:-25}
+ARENA_A=${ARENA_A:-256}; ARENA_B=${ARENA_B:-256}; LINKPORT=$((20000 + RANDOM % 20000)); SECS=${SECS:-75}
 CASES=${CASES:-"tcp /v/tcp_small 300 64 300 0 0
 tcp /v/tcp_pointer 100 256 100 65536 0
 tcp /v/tcp_4k 200 4096 200 0 0
@@ -68,7 +69,7 @@ cat /r*.log"
 [ -n "$SCRIPT_A" ] && SA="echo '##### host 0'; $(cat "$SCRIPT_A")"
 [ -n "$SCRIPT_B" ] && RB="echo '##### host 1'; $(cat "$SCRIPT_B")"
 mk b 1 $ARENA_B 10.9.0.2 "$RB"; mk a 0 $ARENA_A 10.9.0.1 "$SA"
-vm() { timeout ${VM_TIMEOUT:-150} qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 4 -nographic -no-reboot \
+vm() { timeout ${VM_TIMEOUT:-240} qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 4 -nographic -no-reboot \
   -kernel /boot/vmlinuz-$KVER -initrd $W/$1.gz -append "console=ttyS0 quiet panic=-1 loglevel=4" \
   -netdev socket,id=n0,$2 -device virtio-net-pci,netdev=n0,mac=52:54:00:00:00:0$3 2>&1 | tr -d '\r' | sed -n '/#####/,$p'; }
 vm b listen=127.0.0.1:$LINKPORT 2 > $W/b.out & PB=$!

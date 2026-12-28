@@ -89,6 +89,20 @@ MODULE_PARM_DESC(vine_inline_rx, "Arriving Vine data wakes subscribers directly 
  * message behind can still be refused a message, as it can be lapped. */
 static bool vine_keep_last = true;
 module_param(vine_keep_last, bool, 0644);
+/* A referenced segment that is the slot an earlier message left (a publisher
+ * that keeps its data buffer) is written again in place, under whoever still
+ * reads the earlier message. If the new message is then given up, a fragment
+ * lost, the slot would stay part old, part new: the earlier message is damaged
+ * and nothing replaces it. Such a segment is therefore collected beside the
+ * arena and copied in once the message is whole, which costs one more copy of
+ * it. 0: never (write in place), 1: on datagram links, where giving up is
+ * ordinary, 2: on every link (a stream gives up only when it breaks, but
+ * writes for as long as the message takes to arrive). */
+static unsigned int vine_stage_shared = 1;
+module_param(vine_stage_shared, uint, 0644);
+/* Testing only: a receiving datagram link throws away every Nth data fragment. */
+static unsigned int vine_test_drop;
+module_param(vine_test_drop, uint, 0644);
 MODULE_PARM_DESC(vine_keep_last, "A sending Vine link keeps each topic's last sent message until the next is taken");
 
 static bool vine_zerocopy = true;
@@ -145,6 +159,7 @@ struct rose_vine_asm {
 	int  topic_id;
 	unsigned long *bits; /* fragments seen */
 	unsigned long stamp;
+	void *stage[ROSE_MIRROR_MAX_SEGS];   /* vine_stage_shared: a shared segment until the message is whole */
 	struct rose_mirror_msg mm;
 };
 
@@ -214,6 +229,8 @@ struct rose_vine_link {
 
 	u64 tx_msgs, tx_bytes, tx_skipped, tx_sends, tx_records;
 	u64 rx_msgs, rx_bytes, rx_conflict, rx_incomplete, rx_refused, rx_bad;
+	u64 rx_staged;                  /* bytes that went through a stage buffer */
+	u32 test_n;
 };
 
 static u32 g_vine_boot;
@@ -512,10 +529,48 @@ static int vine_send_hello(struct rose_vine_link *l, struct socket *s, struct so
 
 /* ── the peer ── */
 
+static void vine_asm_unstage(struct rose_vine_asm *a)
+{
+	u32 i;
+
+	for (i = 0; i < ROSE_MIRROR_MAX_SEGS; i++) {
+		kvfree(a->stage[i]);
+		a->stage[i] = NULL;
+	}
+}
+
+/* Move the staged segments to where they live. From the first byte to the
+ * last a reader of the earlier message sees a mix, as it does on the sending
+ * host while the publisher fills the buffer; it ends as the new message. */
+static int vine_asm_land(struct rose_vine_link *l, struct rose_vine_asm *a)
+{
+	u32 i;
+
+	for (i = 0; i < a->mm.seg_count; i++) {
+		u64 off;
+
+		if (!a->stage[i])
+			continue;
+		for (off = 0; off < a->mm.size[i]; off += PAGE_SIZE) {
+			struct page *page = rose_mirror_page(&a->mm, i, off);
+			u32 chunk = (u32)min_t(u64, PAGE_SIZE, a->mm.size[i] - off);
+
+			if (!page)
+				return -ENOMEM;
+			memcpy(page_address(page), a->stage[i] + off, chunk);
+			flush_dcache_page(page);
+		}
+		l->rx_staged += a->mm.size[i];
+	}
+	vine_asm_unstage(a);
+	return 0;
+}
+
 static void vine_asm_free(struct rose_vine_link *l, struct rose_vine_asm *a, bool unwind)
 {
 	if (!a->used)
 		return;
+	vine_asm_unstage(a);
 	if (unwind && !a->dropped)
 		rose_mirror_unwind(&a->mm);
 	bitmap_free(a->bits);
@@ -801,6 +856,19 @@ static struct rose_vine_asm *vine_asm_get(struct rose_vine_link *l,
 		l->rx_bad++;
 		return a;
 	}
+	if (vine_stage_shared > 1 || (vine_stage_shared && !l->x->stream)) {
+		for (i = 0; i < segc; i++) {
+			if (!(a->mm.shared & BIT(i)))
+				continue;
+			a->stage[i] = kvmalloc(a->mm.size[i], GFP_KERNEL);
+			if (!a->stage[i]) {
+				vine_asm_unstage(a);
+				rose_mirror_unwind(&a->mm);
+				l->rx_bad++;
+				return a;
+			}
+		}
+	}
 	a->dropped = false;
 	return a;
 }
@@ -837,6 +905,9 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 		return vine_src_skip(src);
 	}
 
+	if (vine_test_drop && !l->x->stream && ++l->test_n % vine_test_drop == 0)
+		return vine_src_skip(src);
+
 	a = vine_asm_get(l, w, segs, l->tmap[ref] - 1);
 	if (!a || a->dropped || a->frag_cnt != frag_cnt || test_and_set_bit(frag_idx, a->bits)) {
 		ret = vine_src_skip(src);
@@ -852,17 +923,22 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 		if (si >= segc || off >= a->mm.size[si])
 			goto bad_msg;
 		chunk = (u32)min3((u64)left, a->mm.size[si] - off, (u64)(PAGE_SIZE - (off & ~PAGE_MASK)));
-		page = rose_mirror_page(&a->mm, si, off);
-		if (!page)
-			goto bad_msg;
-		/* The one copy of the receive path: from the socket (or the
-		 * datagram) to where the message lives. */
-		ret = vine_src_read(src, page_address(page) + (off & ~PAGE_MASK), chunk);
+		if (a->stage[si]) {
+			ret = vine_src_read(src, a->stage[si] + off, chunk);
+		} else {
+			page = rose_mirror_page(&a->mm, si, off);
+			if (!page)
+				goto bad_msg;
+			/* The one copy of the receive path: from the socket (or
+			 * the datagram) to where the message lives. */
+			ret = vine_src_read(src, page_address(page) + (off & ~PAGE_MASK), chunk);
+			if (!ret)
+				flush_dcache_page(page);
+		}
 		if (ret) {
 			vine_asm_free(l, a, true);
 			return ret;
 		}
-		flush_dcache_page(page);
 		left -= chunk;
 		a->bytes += chunk;
 		off += chunk;
@@ -876,7 +952,7 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 	if (++a->got == a->frag_cnt) {
 		/* Every fragment is here; the bytes have to add up too, or part of
 		 * the message would be whatever the pages held before. */
-		if (a->bytes != a->total)
+		if (a->bytes != a->total || vine_asm_land(l, a))
 			goto bad_msg;
 		ret = rose_mirror_commit(l->f, &a->mm, (u32)a->topic_id, a->msg_size, NULL);
 		if (ret) {
@@ -892,6 +968,7 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 
 bad_msg:
 	l->rx_bad++;
+	vine_asm_unstage(a);
 	rose_mirror_unwind(&a->mm);
 	a->dropped = true;
 	ret = vine_src_skip(src);
@@ -2244,9 +2321,9 @@ static void rose_vine_close(struct file *f)
 	mutex_lock(&l->tx_lock);
 	mutex_unlock(&l->tx_lock);
 	f->private_data = NULL;
-	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu]\n",
+	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB]\n",
 		l->role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->tx_msgs, l->rx_msgs,
 		l->rx_conflict, l->rx_incomplete, l->rx_refused, l->rx_bad,
-		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline);
+		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10);
 	vine_link_free(l);
 }
