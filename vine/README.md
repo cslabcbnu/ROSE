@@ -433,3 +433,33 @@ and on UDP except 4 MB towards the Pi (78% and 91%: no retransmission on UDP).
 PointCloud2 4 MB to the Pi over TCP: 39.9 ms median (51.4 ms before the
 change to how pieces wake readers). Two VMs: 1 MB x60 and 4 MB x40 all
 delivered; regression 50 PASS.
+
+## One publisher, several subscribers on the other host
+
+x86 publishes one topic; 1, 2, 4, 8 subscriber processes on the Pi (real cable,
+default module parameters, one run each, 8 s window). Same programs and
+procedure as the earlier runs of the other middlewares
+(`/root/netpath_bench/twohost/run_all_fan_vine.sh`, results in
+`out/fan_vine`). Vine's CPU includes the link's kernel threads.
+
+PointCloud2 1 MB at 10 Hz, 8 subscribers:
+
+| | bytes on the wire per message | delivery (worst subscriber) | latency p50 | Pi CPU per message |
+|---|---|---|---|---|
+| Fast DDS UDP | - | 0% | - | - |
+| Fast DDS TCP | 12.0 MB | 73% | 96-105 ms | 417 ms |
+| Cyclone DDS UDP | 1.6 MB | 49% | 26-30 ms | 123 ms |
+| Zenoh TCP | 8.9 MB | 100% | 60-78 ms | 297 ms |
+| Vine UDP | 1.16 MB | 100% | 18-19 ms | 52 ms |
+| Vine TCP | 1.11 MB | 100% | 16-17 ms | 51 ms |
+
+The message crosses the cable once whatever the number of subscribers (1.11 MB
+at 1, 2, 4 and 8), and latency goes from 11 ms (one subscriber) to 17 ms
+(eight). The Pi's CPU still grows with subscribers (17 -> 51 ms per message):
+each subscriber copies the message out on take.
+
+PointCloud2 4 MB, 8 subscribers, TCP link: 100% delivered, 73-76 ms, but the Pi
+spends 400 ms of CPU per message (eight 4 MB copies at 10 Hz); at 4
+subscribers 48 ms and 105 ms. Array 1 KB at 1000 Hz, 8 subscribers: 0.28-0.51 ms
+and 99.1-99.5% delivered, against 0.48-0.59 ms for Cyclone DDS UDP, the best of
+the others.
