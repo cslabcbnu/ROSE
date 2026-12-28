@@ -274,6 +274,30 @@ on Vine (0.38 ms against 0.25 to 0.32). Two things this run found:
 
 UDP has no retransmission: 4 MB to the Pi arrived 78 to 81% of the time.
 
+### Two hand-offs fewer for a small message
+
+Stage times taken on both hosts (`/root/netpath_bench/vstage`) showed that a
+64 B message spent about half of its 0.3 to 0.4 ms waiting for a woken thread
+to run: publisher to the link's sending thread, packet to the link's receiving
+thread, receiving thread to the subscriber. The first two are now avoided:
+
+- `vine_inline_tx_kb` (default 16): a publish of up to this size sends on the
+  link from the publisher's own context when the link is free.
+- `vine_inline_rx` (default on): arriving data wakes the topic's subscribers
+  from the socket callback, and the first take places it (`rose_vine_pump`) and
+  then takes it. Placing it in the callback itself is not possible with the
+  module's sleeping locks. The receiving thread still handles what no take picks
+  up within a few milliseconds and stream messages that have not arrived whole.
+
+Median latency on the two real machines, both off and both on, one run each
+with tracing on (ms): 64 B 0.27 to 0.36 became 0.24 to 0.33; 4 KB 0.33 to 0.44
+became 0.26 to 0.40. The sending host's share fell from 80 to 110 us to 53 to
+65 us. What is left on the receiving host is mostly the subscriber itself
+getting from its wake-up to its take (80 to 100 us), which this does not touch.
+
+Known cost: a large message arriving in datagrams wakes the subscriber once per
+datagram.
+
 Found on the way, outside Vine: on the server (rclcpp 28.1.23) a subscriber
 with loaned messages enabled (`ROS_DISABLE_LOANED_MESSAGES=0`) and a
 `ConstSharedPtr` callback never returns its loans, locally as well; the Pi

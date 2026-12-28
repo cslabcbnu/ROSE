@@ -57,6 +57,23 @@ MODULE_PARM_DESC(vine_udp_rcvbuf_kb, "Receive buffer of a UDP Vine link, in KB (
 /* Send page references instead of copies (see vine_tx_reap for what that asks
  * of slot lifetime). 0 copies into the socket, as a user program's send does.
  * Read when a link is opened. */
+/* Two thread hand-offs a small message does not need.
+ *
+ * Sending: a publish of up to this many KB sends on the link from the
+ * publisher's own context when the link is free, instead of waking the link's
+ * thread to do it. 0 = always the thread.
+ *
+ * Receiving: when data arrives the socket wakes the topic's subscribers
+ * directly, and the first of them to call take places what arrived (see
+ * rose_vine_pump), instead of the link's thread being woken to place it and
+ * to wake them. The thread remains for what no take picks up. */
+static unsigned int vine_inline_tx_kb = 16;
+module_param(vine_inline_tx_kb, uint, 0644);
+MODULE_PARM_DESC(vine_inline_tx_kb, "Publishes up to this size are sent on a Vine link from the publisher's context (KB, 0 = never)");
+static bool vine_inline_rx = true;
+module_param(vine_inline_rx, bool, 0644);
+MODULE_PARM_DESC(vine_inline_rx, "Arriving Vine data wakes subscribers directly and is placed by their take");
+
 static bool vine_zerocopy = true;
 module_param(vine_zerocopy, bool, 0644);
 MODULE_PARM_DESC(vine_zerocopy, "Vine links send references to message pages instead of copying them");
@@ -131,6 +148,12 @@ struct rose_vine_link {
 	atomic_t kicked;
 	struct list_head links;         /* g_vine_links */
 	struct mutex ctl_lock;          /* rx: one control message at a time on the socket */
+	struct mutex tx_lock;           /* tx: the thread's pass, or a publisher sending inline */
+	struct mutex rx_lock;           /* rx: the thread, or a take, reading the socket */
+	atomic_t rx_pending;            /* rx: the socket has something nobody has read */
+	struct timer_list rx_timer;     /* rx: wakes the thread for what no take picked up */
+	bool wk_direct;                 /* rx: every local subscriber can be woken from the socket */
+	u64 tx_inline, rx_inline;
 	void (*saved_data_ready)(struct sock *sk);   /* tx: the socket's own, see vine_tx_data_ready() */
 
 	/* sending end. exp[] is the thread's alone. */
@@ -187,9 +210,122 @@ static void rose_vine_kick(struct rose_vine_link *l)
 static LIST_HEAD(g_vine_links);
 static DEFINE_MUTEX(g_vine_links_lock);
 
+/* Also asked from a publisher's or a reader's context (inline send, pump),
+ * which is no kernel thread. */
 static bool vine_stop(struct rose_vine_link *l)
 {
-	return kthread_should_stop() || READ_ONCE(l->stopping);
+	return READ_ONCE(l->stopping) ||
+	       ((current->flags & PF_KTHREAD) && kthread_should_stop());
+}
+
+/* The subscribers a receiving link's socket wakes directly: their eventfds.
+ * One table for all links, under a lock the socket callback can take. An entry
+ * is added under its topic's lock and removed, under the same lock, before the
+ * subscription's eventfd is let go (rose_vine_efd_gone). */
+#define ROSE_VINE_WK_MAX 64
+static DEFINE_SPINLOCK(g_vine_wk_lock);
+static struct { struct rose_vine_link *l; struct eventfd_ctx *e; } g_vine_wk[ROSE_VINE_WK_MAX];
+static u32 g_vine_wk_n;
+
+static void vine_wk_drop(struct rose_vine_link *l, struct eventfd_ctx *e)
+{
+	u32 i = 0;
+
+	spin_lock_bh(&g_vine_wk_lock);
+	while (i < g_vine_wk_n) {
+		if ((l && g_vine_wk[i].l == l) || (e && g_vine_wk[i].e == e))
+			g_vine_wk[i] = g_vine_wk[--g_vine_wk_n];
+		else
+			i++;
+	}
+	spin_unlock_bh(&g_vine_wk_lock);
+}
+
+static void rose_vine_efd_gone(struct eventfd_ctx *e)
+{
+	if (READ_ONCE(g_vine_wk_n))
+		vine_wk_drop(NULL, e);
+}
+
+/* Rebuild the link's entries from the subscribers of the topics it publishes
+ * here. Reads lreg without the link's lock: bits are only ever set. */
+static void vine_wk_refresh(struct rose_vine_link *l)
+{
+	bool direct = true;
+	u32 n = 0;
+	unsigned long id;
+	int i;
+
+	if (!vine_inline_rx || l->role != ROSE_VINE_ROLE_RX || !l->lreg)
+		return;
+	vine_wk_drop(l, NULL);
+	for_each_set_bit(id, l->lreg, MAX_TOPICS) {
+		struct rose_topic *t = &g_topics[id];
+
+		mutex_lock(&t->lock);
+		for (i = 0; t->valid && i < ROSE_MAX_SUBS; i++) {
+			struct rose_sub *sub = &t->subs[i];
+
+			if (!sub->valid || sub->klink)
+				continue;
+			if (!sub->efd || sub->ucmd) {
+				direct = false;
+				continue;
+			}
+			spin_lock_bh(&g_vine_wk_lock);
+			if (g_vine_wk_n < ROSE_VINE_WK_MAX) {
+				g_vine_wk[g_vine_wk_n].l = l;
+				g_vine_wk[g_vine_wk_n++].e = sub->efd;
+				n++;
+			} else {
+				direct = false;
+			}
+			spin_unlock_bh(&g_vine_wk_lock);
+		}
+		mutex_unlock(&t->lock);
+	}
+	WRITE_ONCE(l->wk_direct, direct && n);
+}
+
+/* Data for a receiving link. Its subscribers are woken from here and one of
+ * them places it; the timer wakes the thread for what is still unread a few
+ * milliseconds on (a subscriber busy in a callback, a message too large to
+ * place from a take). */
+static void vine_rx_data_ready(struct sock *sk)
+{
+	struct rose_vine_link *l;
+	void (*ready)(struct sock *sk) = NULL;
+	u32 i;
+
+	read_lock_bh(&sk->sk_callback_lock);
+	l = sk->sk_user_data;
+	if (l) {
+		ready = l->saved_data_ready;
+		atomic_set(&l->rx_pending, 1);
+		if (vine_inline_rx && READ_ONCE(l->wk_direct)) {
+			atomic_set(&g_vine_rx_hint, 1);
+			spin_lock_bh(&g_vine_wk_lock);
+			for (i = 0; i < g_vine_wk_n; i++)
+				if (g_vine_wk[i].l == l)
+					rose_eventfd_signal(g_vine_wk[i].e);
+			spin_unlock_bh(&g_vine_wk_lock);
+			if (!timer_pending(&l->rx_timer))
+				mod_timer(&l->rx_timer, jiffies + 2);
+		} else {
+			rose_vine_kick(l);
+		}
+	}
+	read_unlock_bh(&sk->sk_callback_lock);
+	if (ready)
+		ready(sk);
+}
+
+static void vine_rx_timer(struct timer_list *tm)
+{
+	struct rose_vine_link *l = from_timer(l, tm, rx_timer);
+
+	if (atomic_read(&l->rx_pending))
+		rose_vine_kick(l);
 }
 
 /* ── sockets ── */
@@ -218,7 +354,7 @@ static void vine_sock_hook(struct rose_vine_link *l, struct socket *s)
 	write_lock_bh(&s->sk->sk_callback_lock);
 	l->saved_data_ready = s->sk->sk_data_ready;
 	s->sk->sk_user_data = l;
-	s->sk->sk_data_ready = vine_tx_data_ready;
+	s->sk->sk_data_ready = l->role == ROSE_VINE_ROLE_TX ? vine_tx_data_ready : vine_rx_data_ready;
 	write_unlock_bh(&s->sk->sk_callback_lock);
 }
 
@@ -545,6 +681,7 @@ static void vine_rx_topic(struct rose_vine_link *l, struct socket *s,
 	if (!test_and_set_bit(ref, l->asked))
 		l->asked_n++;
 	vine_send_request(l, s, ref, true, t);
+	vine_wk_refresh(l);
 }
 
 /* The message a fragment belongs to, setting it up at its first fragment. */
@@ -821,7 +958,7 @@ static int vine_rx_dgram_one(struct rose_vine_link *l, struct socket *s)
 
 	msg.msg_name = &from;
 	msg.msg_namelen = sizeof(from);
-	r = kernel_recvmsg(s, &msg, &v, 1, 2048, l->role == ROSE_VINE_ROLE_TX ? MSG_DONTWAIT : 0);
+	r = kernel_recvmsg(s, &msg, &v, 1, 2048, MSG_DONTWAIT);
 	/* 0 is the socket being shut down under us, not a datagram. */
 	if (r == 0 || r == -EAGAIN || r == -EINTR || r == -ERESTARTSYS)
 		return -EAGAIN;
@@ -852,6 +989,75 @@ static int vine_rx_dgram_one(struct rose_vine_link *l, struct socket *s)
 	return 0;
 }
 
+/* Read what the socket holds. A take (block false) leaves a stream message
+ * that has not arrived whole to the thread, which may wait for the rest.
+ * 0: nothing more, 1: something left for the thread, <0: the stream failed. */
+static int vine_rx_drain(struct rose_vine_link *l, struct socket *s, bool block)
+{
+	int ret, n = 0;
+
+	if (!l->x->stream) {
+		while ((ret = vine_rx_dgram_one(l, s)) == 0)
+			if (!block && ++n == 64)
+				return 1;
+		return 0;
+	}
+	for (;;) {
+		struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
+		struct rose_vine_whdr h;
+		struct kvec v = { .iov_base = &h, .iov_len = sizeof(h) };
+		int r;
+
+		r = kernel_recvmsg(s, &msg, &v, 1, sizeof(h), MSG_PEEK | MSG_DONTWAIT);
+		if (r == -EAGAIN || r == -EINTR || r == -ERESTARTSYS)
+			return 0;
+		if (r == 0)
+			return -ECONNRESET;
+		if (r < 0)
+			return r;
+		if (!block) {
+			u64 need = sizeof(h) + le16_to_cpu(h.hdr_len) + (u64)le32_to_cpu(h.body_len);
+
+			if (r < (int)sizeof(h) || !vine_whdr_ok(&h) || tcp_inq(s->sk) < need || ++n == 64)
+				return 1;
+		}
+		ret = vine_rx_stream_one(l, s);
+		if (ret)
+			return ret;
+	}
+}
+
+/* Called by a take when a receiving link's socket has data (g_vine_rx_hint):
+ * the reader the socket woke places it, in its own context, and then takes
+ * it. A link whose thread or another take is already reading is left to it. */
+static void rose_vine_pump(void)
+{
+	struct rose_vine_link *l;
+
+	if (!atomic_xchg(&g_vine_rx_hint, 0))
+		return;
+	mutex_lock(&g_vine_links_lock);
+	list_for_each_entry(l, &g_vine_links, links) {
+		struct socket *s;
+
+		if (l->role != ROSE_VINE_ROLE_RX || !atomic_read(&l->rx_pending))
+			continue;
+		if (!mutex_trylock(&l->rx_lock))
+			continue;
+		atomic_set(&l->rx_pending, 0);
+		s = l->sock;
+		if (s && !READ_ONCE(l->stopping)) {
+			l->rx_inline++;
+			if (vine_rx_drain(l, s, false)) {
+				atomic_set(&l->rx_pending, 1);
+				rose_vine_kick(l);
+			}
+		}
+		mutex_unlock(&l->rx_lock);
+	}
+	mutex_unlock(&g_vine_links_lock);
+}
+
 static int vine_rx_thread(void *arg)
 {
 	struct rose_vine_link *l = arg;
@@ -860,13 +1066,7 @@ static int vine_rx_thread(void *arg)
 	while (!vine_stop(l)) {
 		struct socket *s = l->sock;
 
-		if (!l->x->stream) {
-			ret = vine_rx_dgram_one(l, s);
-			if (ret && ret != -EAGAIN)
-				msleep(100);
-			continue;
-		}
-		if (!s) {
+		if (l->x->stream && !s) {
 			struct socket *ns;
 
 			/* One sending host at a time: the next is accepted when
@@ -878,11 +1078,22 @@ static int vine_rx_thread(void *arg)
 				continue;
 			}
 			vine_sock_tune(l, ns);
-			(void)vine_sock_set(l, ns);
+			vine_sock_hook(l, ns);
+			if (vine_sock_set(l, ns) == 0)
+				atomic_set(&l->rx_pending, 1);
 			continue;
 		}
-		ret = vine_rx_stream_one(l, s);
-		if (ret) {
+		/* Woken by the socket, directly or through the timer; the timeout
+		 * is for a stream's end, which does not announce itself as data. */
+		if (!atomic_read(&l->rx_pending))
+			wait_event_timeout(l->wq, atomic_xchg(&l->kicked, 0) || vine_stop(l) ||
+					   atomic_read(&l->rx_pending), HZ);
+		if (vine_stop(l))
+			break;
+		mutex_lock(&l->rx_lock);
+		atomic_set(&l->rx_pending, 0);
+		ret = vine_rx_drain(l, s, true);
+		if (ret < 0 && l->x->stream) {
 			/* The connection ended or lost its framing. What was half
 			 * received is gone with it. */
 			vine_sock_drop(l);
@@ -890,6 +1101,7 @@ static int vine_rx_thread(void *arg)
 			vine_rx_reset(l);
 			WRITE_ONCE(l->state, ROSE_VINE_ST_IDLE);
 		}
+		mutex_unlock(&l->rx_lock);
 	}
 	while (!kthread_should_stop())
 		msleep(20);
@@ -1570,11 +1782,15 @@ static int vine_tx_thread(void *arg)
 	int ret, i;
 
 	while (!vine_stop(l)) {
-		struct socket *s = l->sock;
+		struct socket *s;
 		int handled = 0, progress;
 
+		mutex_lock(&l->tx_lock);
+		s = l->sock;
 		if (!s) {
-			if (vine_tx_open(l))
+			ret = vine_tx_open(l);
+			mutex_unlock(&l->tx_lock);
+			if (ret)
 				wait_event_timeout(l->wq, vine_stop(l), HZ / 2);
 			continue;
 		}
@@ -1613,8 +1829,10 @@ static int vine_tx_thread(void *arg)
 		if (ret) {
 			/* The connection failed. */
 			vine_tx_fail(l);
+			mutex_unlock(&l->tx_lock);
 			continue;
 		}
+		mutex_unlock(&l->tx_lock);
 		if (!handled) {
 			/* A publish, the socket and a local change all wake us; the
 			 * timeout is only for the next advertisement, and for
@@ -1626,10 +1844,47 @@ static int vine_tx_thread(void *arg)
 					   l->held_n ? 1 : clamp_t(long, left, 1, ROSE_VINE_ANNOUNCE));
 		}
 	}
+	mutex_lock(&l->tx_lock);
 	vine_tx_fail(l);
+	mutex_unlock(&l->tx_lock);
 	while (!kthread_should_stop())
 		msleep(20);
 	return 0;
+}
+
+/* A publish, under the topic's lock: may this message leave from the
+ * publisher's context? Yes takes the link's send lock, which
+ * rose_vine_tx_inline() gives back. */
+static bool rose_vine_tx_grab(struct rose_vine_link *l, u64 msg_size)
+{
+	return vine_inline_tx_kb && msg_size <= ((u64)vine_inline_tx_kb << 10) &&
+	       READ_ONCE(l->state) == ROSE_VINE_ST_UP && !READ_ONCE(l->stopping) &&
+	       mutex_trylock(&l->tx_lock);
+}
+
+/* Send the topic's next message from here. Messages whose pages the stack
+ * still reads stay held until the next send or the thread's next pass; the
+ * thread is not woken for them. */
+static void rose_vine_tx_inline(struct rose_vine_link *l, int topic_id, int sub_id)
+{
+	struct socket *s = l->sock;
+	int ret = -ENOTCONN;
+
+	if (s && !READ_ONCE(l->stopping)) {
+		(void)vine_tx_reap(l, s, VINE_REAP_NOW);
+		ret = vine_tx_one(l, s, topic_id, sub_id);
+		if (ret >= 0) {
+			ret = vine_out_flush(l, s, 0);
+			if (ret && !l->x->stream) {
+				l->tx_skipped++;
+				ret = 0;
+			}
+		}
+		l->tx_inline++;
+	}
+	mutex_unlock(&l->tx_lock);
+	if (ret < 0)
+		rose_vine_kick(l);
 }
 
 /* ── the ioctls ── */
@@ -1638,8 +1893,12 @@ static void vine_link_free(struct rose_vine_link *l)
 {
 	int i;
 
-	if (l->sock)
+	vine_wk_drop(l, NULL);
+	if (l->sock) {
+		vine_sock_unhook(l, l->sock);
 		sock_release(l->sock);
+	}
+	del_timer_sync(&l->rx_timer);
 	if (l->lsock)
 		sock_release(l->lsock);
 	if (l->parts)
@@ -1691,6 +1950,9 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 	l->addr.sin_port = htons(ep.port);
 	mutex_init(&l->sock_lock);
 	mutex_init(&l->ctl_lock);
+	mutex_init(&l->tx_lock);
+	mutex_init(&l->rx_lock);
+	timer_setup(&l->rx_timer, vine_rx_timer, 0);
 	INIT_LIST_HEAD(&l->links);
 	mutex_init(&l->lock);
 	init_waitqueue_head(&l->wq);
@@ -1720,10 +1982,13 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 			goto err;
 		}
 		vine_sock_tune(l, s);
-		if (l->x->stream)
+		if (l->x->stream) {
 			l->lsock = s;
-		else
+		} else {
+			vine_sock_hook(l, s);
 			l->sock = s;
+			atomic_set(&l->rx_pending, 1);
+		}
 	}
 
 	if (role == ROSE_VINE_ROLE_TX) {
@@ -1774,7 +2039,10 @@ static void rose_vine_local_change(bool pub)
 			wake_up(&l->wq);
 			continue;
 		}
-		if (l->role != ROSE_VINE_ROLE_RX || READ_ONCE(l->state) != ROSE_VINE_ST_UP)
+		if (l->role != ROSE_VINE_ROLE_RX)
+			continue;
+		vine_wk_refresh(l);
+		if (READ_ONCE(l->state) != ROSE_VINE_ST_UP)
 			continue;
 		mutex_lock(&l->sock_lock);
 		if (l->sock && !l->stopping) {
@@ -1893,9 +2161,13 @@ static void rose_vine_close(struct file *f)
 			t->subs[l->exp[i].sub_id].klink = NULL;
 		mutex_unlock(&t->lock);
 	}
+	/* ... and a publisher that grabbed it before that is let finish. */
+	mutex_lock(&l->tx_lock);
+	mutex_unlock(&l->tx_lock);
 	f->private_data = NULL;
-	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu]\n",
+	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu]\n",
 		l->role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->tx_msgs, l->rx_msgs,
-		l->rx_conflict, l->rx_incomplete, l->rx_refused, l->rx_bad);
+		l->rx_conflict, l->rx_incomplete, l->rx_refused, l->rx_bad,
+		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline);
 	vine_link_free(l);
 }

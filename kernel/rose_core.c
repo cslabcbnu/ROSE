@@ -356,6 +356,12 @@ struct rose_pubentry {
 struct rose_vine_link;
 static void rose_vine_kick(struct rose_vine_link *l);
 static void rose_vine_local_change(bool pub);
+static bool rose_vine_tx_grab(struct rose_vine_link *l, u64 msg_size);
+static void rose_vine_tx_inline(struct rose_vine_link *l, int topic_id, int sub_id);
+static void rose_vine_efd_gone(struct eventfd_ctx *e);
+static void rose_vine_pump(void);
+static atomic_t g_vine_rx_hint;         /* a receiving link has something a take could place */
+#define ROSE_VINE_INLINE_LINKS 4
 
 struct rose_sub {
 	bool   valid;
@@ -1718,8 +1724,10 @@ static int rose_do_unsubscribe(struct file *f, int topic_id, int sub_id)
 	} else {
 		ucmd = rose_uring_detach(t, &t->subs[sub_id]);
 		rose_sub_settle(t, &t->subs[sub_id]);
-		if (t->subs[sub_id].efd)
+		if (t->subs[sub_id].efd) {
+			rose_vine_efd_gone(t->subs[sub_id].efd);
 			eventfd_ctx_put(t->subs[sub_id].efd);
+		}
 		t->subs[sub_id].valid = false;
 		t->subs[sub_id].efd = NULL;
 		t->subs[sub_id].klink = NULL;
@@ -2302,6 +2310,8 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	struct { u64 off, size; } retain_r[ROSE_P2_MAX_REFS + 1];
 	int retain_n = 0;
 	int i, live_subs = 0, ret = 0;
+	struct rose_vine_link *vl[ROSE_VINE_INLINE_LINKS];
+	int vsub[ROSE_VINE_INLINE_LINKS], vn = 0;
  
 	if (p.topic_id >= MAX_TOPICS)
 		return -EINVAL;
@@ -2505,11 +2515,24 @@ static int rose_do_publish(struct file *f, struct rose_p2_publish *pp,
 	for (i = 0; i < ROSE_MAX_SUBS; i++) {
 		if (t->subs[i].valid && t->subs[i].efd && !t->subs[i].ucmd)
 			rose_eventfd_signal(t->subs[i].efd);
-		if (t->subs[i].valid && t->subs[i].klink)
-			rose_vine_kick(t->subs[i].klink);
+		if (t->subs[i].valid && t->subs[i].klink) {
+			/* A small message leaves from here, in the publisher's
+			 * context, when the link is free; otherwise its thread
+			 * is woken. Grabbed under the topic lock, which is what
+			 * keeps the link alive until it is let go below. */
+			if (vn < ROSE_VINE_INLINE_LINKS &&
+			    rose_vine_tx_grab(t->subs[i].klink, p.msg_size)) {
+				vl[vn] = t->subs[i].klink;
+				vsub[vn++] = i;
+			} else {
+				rose_vine_kick(t->subs[i].klink);
+			}
+		}
 	}
 
 	mutex_unlock(&t->lock);
+	for (i = 0; i < vn; i++)
+		rose_vine_tx_inline(vl[i], t->id, vsub[i]);
 
 	/* Completions take the ring's lock, so they wait for ours to be dropped. */
 	for (i = 0; i < udone_n; i++)
@@ -3163,6 +3186,10 @@ static int rose_take(struct file *f, struct rose_p2_take __user *uarg)
 	t = &g_topics[tk.topic_id];
 	if (!t->valid)
 		return -EINVAL;
+	/* What another host sent and nobody has placed yet is placed here, by
+	 * the reader the socket woke, instead of by a thread in between. */
+	if (atomic_read(&g_vine_rx_hint))
+		rose_vine_pump();
  
 	mutex_lock(&t->lock);
  
@@ -5506,8 +5533,10 @@ static void rose_release_owner(struct file *f)
 				 * ring's own teardown (IO_URING_F_CANCEL) before the
 				 * file could be released. */
 				rose_sub_settle(t, &t->subs[s]);
-				if (t->subs[s].efd)
+				if (t->subs[s].efd) {
+					rose_vine_efd_gone(t->subs[s].efd);
 					eventfd_ctx_put(t->subs[s].efd);
+				}
 				t->subs[s].valid = false;
 				t->subs[s].efd = NULL;
 				t->sub_count--;
