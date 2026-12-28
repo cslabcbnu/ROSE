@@ -270,7 +270,7 @@ static void rose_vine_efd_gone(struct eventfd_ctx *e)
 static void vine_wk_refresh(struct rose_vine_link *l)
 {
 	bool direct = true;
-	u32 n = 0;
+	u32 n = 0, topics = 0;
 	unsigned long id;
 	int i;
 
@@ -280,6 +280,7 @@ static void vine_wk_refresh(struct rose_vine_link *l)
 	for_each_set_bit(id, l->lreg, MAX_TOPICS) {
 		struct rose_topic *t = &g_topics[id];
 
+		topics++;
 		mutex_lock(&t->lock);
 		for (i = 0; t->valid && i < ROSE_MAX_SUBS; i++) {
 			struct rose_sub *sub = &t->subs[i];
@@ -301,6 +302,14 @@ static void vine_wk_refresh(struct rose_vine_link *l)
 			spin_unlock_bh(&g_vine_wk_lock);
 		}
 		mutex_unlock(&t->lock);
+	}
+	/* What arrives is not known to be for a topic until it is read, so waking
+	 * readers directly wakes those of every topic of the link: with 8 topics
+	 * of 4 readers, 32 wake-ups a message. Only a link carrying one topic
+	 * wakes its readers; with more, the thread reads and wakes the topic's. */
+	if (topics > 1) {
+		vine_wk_drop(l, NULL);
+		direct = false;
 	}
 	WRITE_ONCE(l->wk_direct, direct && n);
 }

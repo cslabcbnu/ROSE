@@ -463,3 +463,35 @@ spends 400 ms of CPU per message (eight 4 MB copies at 10 Hz); at 4
 subscribers 48 ms and 105 ms. Array 1 KB at 1000 Hz, 8 subscribers: 0.28-0.51 ms
 and 99.1-99.5% delivered, against 0.48-0.59 ms for Cyclone DDS UDP, the best of
 the others.
+
+## Several topics, several subscribers each (M:N)
+
+M topics (one publisher process each) on one host, S subscriber processes per
+topic on the other, both directions; Array 1 KB at 100 Hz (4x1, 16x1, 4x4, 8x4)
+and PointCloud2 1 MB at 10 Hz (4x1, 4x4); real cable, default module
+parameters, one run each (`/root/netpath_bench/twohost/run_all_mn.sh`, results
+in `out/mn`, Vine after the change below in `out/mn2`).
+
+The first run showed a defect. A receiving link woke its readers directly when
+data arrived, and what arrives is not known to be for a topic until it is read:
+readers of every topic of the link were woken, 32 wake-ups a message with 8
+topics of 4 readers. Towards the Pi, 1 KB went from 0.31 ms (4x1) to 0.86 ms
+(16x1) and 1.63 ms (8x4), and the TCP link delivered 85% at 8x4. Now only a
+link carrying one topic wakes its readers; with more, the thread reads and
+wakes the topic's readers.
+
+After the change, median latency in ms (delivery 100% unless given), with the
+best of Fast DDS UDP/TCP, Cyclone DDS UDP and Zenoh TCP that delivered 99%:
+
+| | x86 -> Pi: best other | Vine UDP | Vine TCP | Pi -> x86: best other | Vine UDP | Vine TCP |
+|---|---|---|---|---|---|---|
+| 1 KB 4x1 | 0.37 | 0.31 | 0.33 | 0.46 | 0.39 | 0.38 |
+| 1 KB 16x1 | 0.39 | 0.35 | 0.35 | 0.44 | 0.34 | 0.35 |
+| 1 KB 4x4 | 0.72 | 0.41 | 0.50 | 0.50 | 0.35 | 0.38 |
+| 1 KB 8x4 | 0.94 | 0.45 | 0.56 | 0.52 | 0.36 | 0.39 |
+| 1 MB 4x1 | 31.9 | 24.2 (98%) | 21.4 | 11.0 | 12.1 | 11.1 |
+| 1 MB 4x4 | none | 25.1 (98%) | 22.9 | 18.8 | 11.7 | 11.0 |
+
+1 MB 4x4 towards the Pi: no other configuration delivered 99% (Fast DDS UDP
+0%, TCP 48%, Cyclone DDS UDP 44%, Zenoh 60%). CPU of the receiving Pi per
+message at 1 KB 8x4: 1.4-1.6 ms against 2.8-3.1 ms for the others.
