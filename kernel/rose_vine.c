@@ -74,6 +74,22 @@ static bool vine_inline_rx = true;
 module_param(vine_inline_rx, bool, 0644);
 MODULE_PARM_DESC(vine_inline_rx, "Arriving Vine data wakes subscribers directly and is placed by their take");
 
+/* The address of a message must not come back while the other host may still
+ * hold the message before it. The publisher's allocator reuses a freed range
+ * at once when it is larger than quarantine_mb, a subscriber there holds a
+ * message until its next take, and what arrives at an address still held is
+ * refused: so every message after the first was refused, and the take that
+ * would have let go never came.
+ *
+ * The sending end therefore keeps the message it sent last on each topic,
+ * as a reader that has not returned it, until it has taken the next one. The
+ * next one was allocated while the last was still kept, so two messages in a
+ * row never share an address, whatever their size. A subscriber more than one
+ * message behind can still be refused a message, as it can be lapped. */
+static bool vine_keep_last = true;
+module_param(vine_keep_last, bool, 0644);
+MODULE_PARM_DESC(vine_keep_last, "A sending Vine link keeps each topic's last sent message until the next is taken");
+
 static bool vine_zerocopy = true;
 module_param(vine_zerocopy, bool, 0644);
 MODULE_PARM_DESC(vine_zerocopy, "Vine links send references to message pages instead of copying them");
@@ -175,7 +191,9 @@ struct rose_vine_link {
 	bool announce_now;
 	unsigned long next_announce;
 	struct vine_out out;
-	struct { u32 node_id, slot_id, end_seq; } held[ROSE_VINE_HELD_MAX];   /* oldest first */
+	struct { u32 node_id, slot_id, end_seq; int topic_id; bool last; } held[ROSE_VINE_HELD_MAX];   /* oldest first */
+	struct { bool valid; int topic_id; u32 node_id, slot_id; } keep[ROSE_VINE_MAX_EXPORTS];  /* vine_keep_last */
+	bool rx_bulk;                   /* rx: a message is arriving in pieces; its pieces go to the thread */
 	u32 held_n;
 
 	/* the peer */
@@ -302,7 +320,7 @@ static void vine_rx_data_ready(struct sock *sk)
 	if (l) {
 		ready = l->saved_data_ready;
 		atomic_set(&l->rx_pending, 1);
-		if (vine_inline_rx && READ_ONCE(l->wk_direct)) {
+		if (vine_inline_rx && READ_ONCE(l->wk_direct) && !READ_ONCE(l->rx_bulk)) {
 			atomic_set(&g_vine_rx_hint, 1);
 			spin_lock_bh(&g_vine_wk_lock);
 			for (i = 0; i < g_vine_wk_n; i++)
@@ -844,6 +862,7 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 		}
 	}
 
+	WRITE_ONCE(l->rx_bulk, a->got + 1 < a->frag_cnt);
 	if (++a->got == a->frag_cnt) {
 		/* Every fragment is here; the bytes have to add up too, or part of
 		 * the message would be whatever the pages held before. */
@@ -1049,6 +1068,9 @@ static void rose_vine_pump(void)
 		if (s && !READ_ONCE(l->stopping)) {
 			l->rx_inline++;
 			if (vine_rx_drain(l, s, false)) {
+				/* a message not here whole: the thread reads it, and
+				 * its further pieces wake the thread, not readers */
+				WRITE_ONCE(l->rx_bulk, true);
 				atomic_set(&l->rx_pending, 1);
 				rose_vine_kick(l);
 			}
@@ -1173,6 +1195,38 @@ static int vine_out_flush(struct rose_vine_link *l, struct socket *s, int flags)
 	return (size_t)r == len ? 0 : -EIO;
 }
 
+/* Return the kept message of a topic (-1: of every topic). */
+static void vine_keep_return(struct rose_vine_link *l, int topic_id)
+{
+	u32 i;
+
+	for (i = 0; i < ROSE_VINE_MAX_EXPORTS; i++) {
+		if (!l->keep[i].valid || (topic_id >= 0 && l->keep[i].topic_id != topic_id))
+			continue;
+		(void)rose_do_return(l->f, l->keep[i].node_id, l->keep[i].slot_id);
+		l->keep[i].valid = false;
+	}
+}
+
+/* The stack is done with a topic's last sent message: keep it instead of
+ * returning it. */
+static void vine_keep_park(struct rose_vine_link *l, int topic_id, u32 node_id, u32 slot_id)
+{
+	u32 i;
+
+	vine_keep_return(l, topic_id);
+	for (i = 0; i < ROSE_VINE_MAX_EXPORTS; i++) {
+		if (l->keep[i].valid)
+			continue;
+		l->keep[i].valid = true;
+		l->keep[i].topic_id = topic_id;
+		l->keep[i].node_id = node_id;
+		l->keep[i].slot_id = slot_id;
+		return;
+	}
+	(void)rose_do_return(l->f, node_id, slot_id);
+}
+
 static void vine_tx_return_all(struct rose_vine_link *l)
 {
 	u32 i;
@@ -1180,6 +1234,7 @@ static void vine_tx_return_all(struct rose_vine_link *l)
 	for (i = 0; i < l->held_n; i++)
 		(void)rose_do_return(l->f, l->held[i].node_id, l->held[i].slot_id);
 	l->held_n = 0;
+	vine_keep_return(l, -1);
 }
 
 #define VINE_REAP_NOW   0    /* what can be returned already */
@@ -1222,8 +1277,13 @@ static int vine_tx_reap(struct rose_vine_link *l, struct socket *s, int need)
 		} else if (!sk_wmem_alloc_get(s->sk)) {
 			k = l->held_n;
 		}
-		for (i = 0; i < k; i++)
-			(void)rose_do_return(l->f, l->held[i].node_id, l->held[i].slot_id);
+		for (i = 0; i < k; i++) {
+			if (l->held[i].last)
+				vine_keep_park(l, l->held[i].topic_id, l->held[i].node_id,
+					       l->held[i].slot_id);
+			else
+				(void)rose_do_return(l->f, l->held[i].node_id, l->held[i].slot_id);
+		}
 		if (k) {
 			memmove(&l->held[0], &l->held[k], (l->held_n - k) * sizeof(l->held[0]));
 			l->held_n -= k;
@@ -1250,6 +1310,7 @@ static int vine_tx_unsub(struct rose_vine_link *l, struct socket *s, int i)
 		if (ret)
 			return ret;
 	}
+	vine_keep_return(l, l->exp[i].topic_id);
 	(void)rose_do_unsubscribe(l->f, l->exp[i].topic_id, l->exp[i].sub_id);
 	l->exp[i].sub_id = -1;
 	l->req_n--;
@@ -1564,10 +1625,18 @@ static int vine_tx_one(struct rose_vine_link *l, struct socket *s, int topic_id,
 			return ret;
 		}
 	}
+	/* This one is the topic's last sent message now: the one before it,
+	 * kept so that this one could not be given its address, can go. */
+	for (held = 0; held < l->held_n; held++)
+		if (l->held[held].topic_id == topic_id)
+			l->held[held].last = false;
+	vine_keep_return(l, topic_id);
 	held = l->held_n++;
 	l->held[held].node_id = tk.src_node_id;
 	l->held[held].slot_id = tk.slot_id;
 	l->held[held].end_seq = 0;
+	l->held[held].topic_id = topic_id;
+	l->held[held].last = vine_keep_last;
 	ret = vine_tx_msg(l, s, topic_id, sn, &tk);
 	if (l->x->stream)
 		l->held[held].end_seq = READ_ONCE(tcp_sk(s->sk)->write_seq);

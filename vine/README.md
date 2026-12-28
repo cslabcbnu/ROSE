@@ -407,3 +407,29 @@ ROS-SF (serialization-free ROS messages across machines), the iceoryx2 tunnel
 (same relay structure in user space), Skyway and Naos (serialization-free object
 transfer), KECho and TIPC (in-kernel publish/subscribe and messaging), Homa
 (kernel message transport), Cornflakes (scatter-gather transmit).
+
+## The last sent message is kept: large messages with the default reuse delay
+
+With the module's default `quarantine_mb=1`, no message of 1 MB or more got
+across. The publisher's allocator hands a freed range of that size out again at
+once; a subscriber on the other host holds a message until its next take; and
+what arrives at an address that is still held is refused. So every message
+after the first was refused, and the take that would have let go never came.
+
+The sending end now keeps the message it sent last on each topic, as a reader
+that has not returned it, until it has taken the next one (`vine_keep_last`,
+on by default). The next one was allocated while the last was still kept, so
+two messages in a row never share an address, whatever their size. The cost is
+one message of memory per topic on the sending host. A subscriber that is two
+or more messages behind can still be refused one message; nothing stalls.
+
+Also: while a message is arriving in pieces, its pieces wake the link's
+receive thread, not the readers (they were woken once per packet).
+
+Checked with default `quarantine_mb` on both hosts (x86 server and Raspberry
+Pi, real cable, 10 Hz, one run each): Array and PointCloud2 of 1, 2 and 4 MB,
+both directions, TCP and UDP links: 24 runs, conflicts 0, delivery 100% on TCP
+and on UDP except 4 MB towards the Pi (78% and 91%: no retransmission on UDP).
+PointCloud2 4 MB to the Pi over TCP: 39.9 ms median (51.4 ms before the
+change to how pieces wake readers). Two VMs: 1 MB x60 and 4 MB x40 all
+delivered; regression 50 PASS.
