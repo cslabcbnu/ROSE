@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Copyright (c) 2026 Heeseung Jo, AngryOvO
 """ROSE Vine figures in the style of the RTAS paper's (bench/figures/plot_*.py): 1:1 latency by size, 1:N, M:N, stage breakdown.
-Reads /root/netpath_bench/out; writes vine_fig*.{pdf,png} next to this script (or --out DIR)."""
+Reads the result directories of the measurement harness (--data DIR, or $NP_OUT_DIR; default ../bench/out); writes vine_fig*.{pdf,png} next to this script (or --out DIR)."""
 import argparse, glob, json, os
 import matplotlib
 matplotlib.use("Agg")
@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-B = "/root/netpath_bench/out"
+B = os.environ.get("NP_OUT_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bench", "out")
 HUE = {"vine_tcp": "#2a78d6", "vine_udp": "#2a78d6", "fastdds_tcp": "#e87ba4", "fastdds_udp": "#008300",
        "cyclone_udp": "#4a3aa7", "cyclone_tcp": "#eda100", "zenoh_tcp": "#8d6e63", "raw_tcp": "#8a8880"}
 LABEL = {"vine_tcp": "ROSE Vine (TCP link)", "vine_udp": "ROSE Vine (UDP link)", "fastdds_tcp": "FastDDS TCP", "fastdds_udp": "FastDDS UDP",
@@ -199,6 +199,6 @@ def fig_stage(out):
     fig.tight_layout(pad=0.4); save(fig, out, "vine_fig5_stages")
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__))); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__))); ap.add_argument("--data", default=B); a = ap.parse_args(); B = a.data
     os.makedirs(a.out, exist_ok=True)
     fig_size(a.out); fig_fan(a.out); fig_mn(a.out); fig_stage(a.out)

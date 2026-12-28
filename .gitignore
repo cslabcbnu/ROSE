@@ -40,3 +40,5 @@ kernel/rcp_test
 kernel/rose_vine
 kernel/test_mirror
 kernel/test_vine
+vine/bench/ws/
+vine/bench/out/

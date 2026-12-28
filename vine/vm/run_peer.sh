@@ -4,7 +4,7 @@
 # run_peer.sh : one throw-away VM as ROSE host 0, attached to a real NIC of this machine, exchanging topics over
 # Vine links with a real second machine (host 1) reached by ssh. Checks both directions at once.
 #
-#   PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=/root/vine_kernel vine/vm/run_peer.sh eno2 10.77.1.3
+#   PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=vine_kernel vine/vm/run_peer.sh eno2 10.77.1.3
 #
 # The VM gets its own MAC address on the NIC (macvtap), so its packets go straight onto the cable, not through
 # this machine's network stack. Nothing ROSE is loaded on this machine. On the peer, PEER_DIR must hold

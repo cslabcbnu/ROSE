@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Heeseung Jo, AngryOvO
 # run_one.sh <config> <size> <hz> [window_s=8]
 cfg=$1; size=$2; hz=$3; win=${4:-8}
-B=/root/netpath_bench; out=$B/out/runs/${cfg}_${size}; rm -rf $out; mkdir -p $out
+B=${NP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}; export NP_ROOT=$B; out=$B/out/runs/${cfg}_${size}; rm -rf $out; mkdir -p $out
 total=$(( win + 7 )); count=$(python3 -c "print(int($hz*$total))")
 PUBC=2-5; SUBC=8-11
 extraA=""; extraB=""

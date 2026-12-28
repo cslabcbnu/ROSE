@@ -5,7 +5,7 @@
 # Vine build of rose_core loaded with ranges of their own (this one host_id=0, the other host_id=1,
 # same host_nodes and arena_mb), and kernel/test_vine and kernel/rose_vine built.
 #
-#   PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=/root/vine_kernel vine/run_hosts.sh 10.77.1.1 [cases|flow] [udp|tcp]
+#   PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=vine_kernel vine/run_hosts.sh 10.77.1.1 [cases|flow] [udp|tcp]
 #
 # cases  the ten link cases of vm/run_pair.sh, in both directions at once (each program opens its own link)
 # flow   the advertise/request sequence with rose_vine holding the links and programs that know nothing

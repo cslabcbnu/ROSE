@@ -141,7 +141,7 @@ pointer inside each message):
 ```
 vine/vm/run_pair.sh                      # two VMs on a virtual cable: 5 cases each over TCP and UDP
 ARENA_B=128 vine/vm/run_pair.sh          # a host built differently: both links refused, the field named
-PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=/root/vine_kernel \
+PEER_SSH="ssh pi" PEER_IP=10.77.1.2 PEER_DIR=vine_kernel \
   vine/vm/run_peer.sh eno2 10.77.1.3     # a VM on a real NIC and a real second machine, both directions at once
 ```
 
@@ -234,7 +234,7 @@ A subscriber started on the Pi while the server publishes at 200 Hz gets its
 first message 10 to 14 ms after subscribing (UDP and TCP, two runs each).
 
 Per message at 1 kHz, 64 B and 4 KB, counted on each host as for the other
-middlewares (`/root/netpath_bench/anat`, the benchmark's own pacing excluded):
+middlewares (`netpath_bench/anat`, the benchmark's own pacing excluded):
 
 | Side | | Fast DDS UDP | Vine (UDP, TCP) |
 |---|---|---|---|
@@ -256,7 +256,7 @@ with the ordinary `publish(msg)` and callback API is one copy on each side
 remove those.
 
 Latency against the other middlewares, same harness and nodes as the page of
-earlier measurements (`/root/netpath_bench/twohost/run_all_vine.sh`, results in
+earlier measurements (`netpath_bench/twohost/run_all_vine.sh`, results in
 `out/vine`): at 16 KB to 4 MB the median is 5 to 30% below Fast DDS, Cyclone DDS
 and Zenoh and within about 10% of a bare TCP socket; at 4 KB and below all are
 within 0.1 ms of each other, and a 64 B message published on the Pi is slowest
@@ -276,7 +276,7 @@ UDP has no retransmission: 4 MB to the Pi arrived 78 to 81% of the time.
 
 ### Two hand-offs fewer for a small message
 
-Stage times taken on both hosts (`/root/netpath_bench/vstage`) showed that a
+Stage times taken on both hosts (`netpath_bench/vstage`) showed that a
 64 B message spent about half of its 0.3 to 0.4 ms waiting for a woken thread
 to run: publisher to the link's sending thread, packet to the link's receiving
 thread, receiving thread to the subscriber. The first two are now avoided:
@@ -319,8 +319,12 @@ keeps its type for as long as the module is loaded.
 | `baseline/` | Measured results the design refers to |
 | `vm/run_vm.sh` | Boots a VM on the host's kernel and runs the kernel-level tests in it |
 
-The harness scripts are a snapshot of `/root/netpath_bench/scripts` and still
-carry that absolute path. Run them from there, or change the path first.
+The harness scripts find their own directory: `bench/` is the root (`NP_ROOT`
+overrides it), `bench/scripts/build.sh` builds `npbench` into `bench/ws`, and
+results go to `bench/out`. The sections below name further scripts as
+`netpath_bench/...`: that is the authors' measurement directory on the test
+machines, of which `bench/` is the part kept here; the two-host scripts and
+the result files are not in this repository.
 
 ## What has been measured
 
@@ -439,7 +443,7 @@ delivered; regression 50 PASS.
 x86 publishes one topic; 1, 2, 4, 8 subscriber processes on the Pi (real cable,
 default module parameters, one run each, 8 s window). Same programs and
 procedure as the earlier runs of the other middlewares
-(`/root/netpath_bench/twohost/run_all_fan_vine.sh`, results in
+(`netpath_bench/twohost/run_all_fan_vine.sh`, results in
 `out/fan_vine`). Vine's CPU includes the link's kernel threads.
 
 PointCloud2 1 MB at 10 Hz, 8 subscribers:
@@ -469,7 +473,7 @@ the others.
 M topics (one publisher process each) on one host, S subscriber processes per
 topic on the other, both directions; Array 1 KB at 100 Hz (4x1, 16x1, 4x4, 8x4)
 and PointCloud2 1 MB at 10 Hz (4x1, 4x4); real cable, default module
-parameters, one run each (`/root/netpath_bench/twohost/run_all_mn.sh`, results
+parameters, one run each (`netpath_bench/twohost/run_all_mn.sh`, results
 in `out/mn`, Vine after the change below in `out/mn2`).
 
 The first run showed a defect. A receiving link woke its readers directly when
