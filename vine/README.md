@@ -499,3 +499,36 @@ best of Fast DDS UDP/TCP, Cyclone DDS UDP and Zenoh TCP that delivered 99%:
 1 MB 4x4 towards the Pi: no other configuration delivered 99% (Fast DDS UDP
 0%, TCP 48%, Cyclone DDS UDP 44%, Zenoh 60%). CPU of the receiving Pi per
 message at 1 KB 8x4: 1.4-1.6 ms against 2.8-3.1 ms for the others.
+
+## Four fixes after a code review (2026-12-28)
+
+A review of the link code pointed at six places; all six are in the code as
+described. Four are fixed here, each checked in two VMs
+(`vine/vm/run_pair.sh`, the `cases/` fragments), then run between the server
+and the Pi.
+
+| What was wrong | Fix | Check |
+|---|---|---|
+| A referenced segment that is the slot an earlier message left (a publisher refilling one buffer) was written in place as fragments arrived. A lost fragment left the earlier message part old, part new until the next whole message | On datagram links such a segment is collected beside the arena and copied in when the message is whole: one more copy of that segment (`vine_stage_shared`: 0 never, 1 datagram links, 2 every link) | `cases/reuse_*.sh`, every 397th fragment dropped: readings left torn 33 -> 0 |
+| The inline-send decision looked at the message alone: 256 B with 256 KB behind a pointer left from the publisher's context | It counts the referenced slots too | same case: sent inline 24 of 24 -> 0 |
+| A receiving link counted every topic it ever carried, so after a second topic it never woke readers directly again | It counts the topics somebody reads now | `cases/topics_*.sh`: messages placed by their reader after the second topic's reader left, 0 -> 1190 of 1200 |
+| A datagram message arriving after a newer one of its topic was registered after it | The link remembers the last sequence registered per topic and drops what is older (`stale` in the closing log line) | no reordering test: only that nothing is dropped wrongly (stale 0 in every run) |
+
+Not fixed, because they are policy and want measuring first: any take places
+what a one-topic link has received, whatever topic the take is for
+(`rose_vine_pump`, up to 64 messages a link); a link advertises at most 64 topics.
+
+Between the server and the Pi (PointCloud 1 MB and 4 MB, Array 4 MB and 4 KB,
+both links, both directions, one run each, `out/vine4` against `out/vine3`):
+medians within 0.4 ms below 1 MB and within 4 ms at 4 MB, no kernel warning.
+The staging did not run there (staged 0 KB): the benchmark's point cloud does
+not arrive as a reused slot, so the reused-buffer path is exercised by
+`test_vine` only. UDP delivery of 4 MB towards the Pi was 76 % and 40 % where it
+had been 91 % and 78 %: all of it fragments the Pi never read (incomplete), and
+it moves that much between single runs.
+
+With a stream link the segment is still written in place while the message
+arrives (tens of milliseconds for 4 MB, against the moment the publisher's own
+write takes on the sending host); `vine_stage_shared=2` trades a copy for that.
+A publisher that refills a buffer while the stack still reads the previous
+message's pages (zero-copy send) can also send a mix; nothing here prevents it.
