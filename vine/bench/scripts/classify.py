@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 """Classify perf samples of one run into cost categories; emit JSON."""
 import sys, re, json, os, statistics
 TSC_HZ = 2.2e9   # ref-cycles tick at the TSC rate on this Xeon E5-2696 v4

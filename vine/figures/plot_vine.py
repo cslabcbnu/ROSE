@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 """ROSE Vine figures in the style of the RTAS paper's (bench/figures/plot_*.py): 1:1 latency by size, 1:N, M:N, stage breakdown.
 Reads /root/netpath_bench/out; writes vine_fig*.{pdf,png} next to this script (or --out DIR)."""
 import argparse, glob, json, os

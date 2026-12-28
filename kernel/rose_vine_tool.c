@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* rose_vine_tool.c : bring up this host's Vine links and keep them up.
  *
  *   rose_vine [--udp|--tcp] [--port N] [--listen] [--peer IP[:PORT]]... [--topic NAME]... [--every S]

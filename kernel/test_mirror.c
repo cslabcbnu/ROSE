@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* ROSE Vine, step 1: mirror arenas, without a network and without ROS.
  *
  * One process plays three parts through three fds: the receive path (creates

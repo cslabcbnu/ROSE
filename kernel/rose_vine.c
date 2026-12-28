@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* rose_vine.c : links between hosts. Part of rose_core (included by
  * rose_core.c, since it works on the module's internal structures).
  *

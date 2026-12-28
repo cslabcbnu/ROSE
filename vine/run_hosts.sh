@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # run_hosts.sh : Vine links between this machine and a second real machine, no VM. Both must have the
 # Vine build of rose_core loaded with ranges of their own (this one host_id=0, the other host_id=1,
 # same host_nodes and arena_mb), and kernel/test_vine and kernel/rose_vine built.

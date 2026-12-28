@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # run_vm.sh : boot a throw-away VM on this host's kernel, load the rose_core.ko built in ../../kernel and run the
 # kernel-level tests in it. Nothing is loaded on the host. Needs qemu-system-x86_64, /dev/kvm and a static busybox.
 #

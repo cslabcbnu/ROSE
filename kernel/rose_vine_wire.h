@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+/* Copyright (c) 2026 Heeseung Jo, AngryOvO */
 /* rose_vine_wire.h : what two ROSE hosts send each other.
  *
  * The same wire messages travel on every transport. On a stream (TCP) they

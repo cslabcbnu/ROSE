@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # smoke.sh <config> <size>: 20 msgs at 10 Hz, print latency + which sockets carry data
 cfg=$1; size=$2; out=/root/netpath_bench/out/smoke; mkdir -p $out; rm -f $out/*.csv
 ip netns exec npB bash -c ". /root/netpath_bench/scripts/env.sh $cfg B; exec ros2 run npbench np_sub 20 1 $out/sub.csv" >$out/sub.log 2>&1 &

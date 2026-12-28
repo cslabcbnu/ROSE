@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 // Dump the in-memory layout of ROS 2 message types as the introspection typesupport reports it.
 #include <cstdio>
 #include <cstdint>

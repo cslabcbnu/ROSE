@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # run_peer.sh : one throw-away VM as ROSE host 0, attached to a real NIC of this machine, exchanging topics over
 # Vine links with a real second machine (host 1) reached by ssh. Checks both directions at once.
 #

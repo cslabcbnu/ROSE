@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 cmake_minimum_required(VERSION 3.8)
 project(npbench)
 set(CMAKE_CXX_STANDARD 17)

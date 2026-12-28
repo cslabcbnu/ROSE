@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # run_one.sh <config> <size> <hz> [window_s=8]
 cfg=$1; size=$2; hz=$3; win=${4:-8}
 B=/root/netpath_bench; out=$B/out/runs/${cfg}_${size}; rm -rf $out; mkdir -p $out

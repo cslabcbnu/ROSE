@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # build.sh : compile layout_dump against the installed Jazzy
 R=/opt/ros/jazzy; INC=""; for d in $R/include/*; do INC="$INC -I$d"; done
 LIBS=""; for p in sensor_msgs nav_msgs geometry_msgs std_msgs builtin_interfaces; do LIBS="$LIBS -l${p}__rosidl_typesupport_introspection_cpp -l${p}__rosidl_typesupport_cpp"; done

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Copyright (c) 2026 Heeseung Jo, AngryOvO
 // Floor: the cheapest plain-socket transfer of the same bytes.
 // rawnet udp|tcp pub <dst_ip> <size> <hz> <count> <out.csv>
 // rawnet udp|tcp sub <bind_ip> <count> <out.csv>

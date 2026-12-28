@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # iox_side.sh <A|B> <cores> <outdir> <cmd...>
 # Runs inside "ip netns exec <ns> unshare -m": private /dev/shm and /tmp/iceoryx2, one tunnel, then the command.
 side=$1; cores=$2; out=$3; shift 3

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # run_pair.sh : two throw-away VMs joined by a virtual cable, one topic per case sent from host 0 to host 1 over a
 # Vine link, checked on arrival by kernel/test_vine. Nothing is loaded on this machine.
 #

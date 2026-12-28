@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Copyright (c) 2026 Heeseung Jo, AngryOvO
 # usage: . env.sh <config> <side A|B>
 source /opt/ros/jazzy/setup.bash
 source /root/netpath_bench/ws/install/setup.bash
