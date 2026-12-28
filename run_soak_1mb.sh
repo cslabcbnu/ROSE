@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ### ── adjust these (or set ROSE_WS / ROSE_ROOT / ROSE_KDIR / ROSE_HEAPHOOK) ──
-WS=${ROSE_WS:-/root/rose_ws}
+WS=${ROSE_WS:-$HOME/rose_ws}
 ROOT=${ROSE_ROOT:-$(cd "$(dirname "$0")" && pwd)}
 KDIR=${ROSE_KDIR:-$ROOT/kernel}
 KMOD=$KDIR/rose_core.ko
