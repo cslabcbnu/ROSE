@@ -303,7 +303,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__))); ap.add_argument("--data", default=B)
     ap.add_argument("--fresh", action="store_true"); a = ap.parse_args(); B = a.data
     os.makedirs(a.out, exist_ok=True); S = Samples(a.fresh)
-    for f in (fig_size, fig_fanout, fig_topology, fig_resources, fig_hosts, fig_hosts_resources, fig_stages, fig_links):
+    # fig_hosts and fig_hosts_resources (several subscribing hosts) are not drawn: the VM host ran a research
+    # kernel when that data was taken and the data is discarded. They come back with new measurements.
+    for f in (fig_size, fig_fanout, fig_topology, fig_resources, fig_stages, fig_links):
         try: f(S, a.out)
         except FileNotFoundError as e: print("skipped", f.__name__, "-", e.filename)
     S.save()

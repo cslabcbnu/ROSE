@@ -11,9 +11,8 @@ measurements are single runs unless a section of `README.md` says otherwise.
   `vine_udp_sndbuf_kb`.
 - x86 to Raspberry Pi, 4 MB: 72 % to 100 % delivered, publisher CPU 40.6 to 3.8 ms per message. On the real
   link UDP is now within 1-2 ms of TCP.
-- First measurements with more than two hosts: twelve VMs, one publishing host and 1 to 11 subscribing hosts.
-  Per-host cost is lower than the other middlewares' at every count, but the gap does not widen with the
-  number of hosts: a link sends to each host in turn.
+- The first measurements with more than two hosts (twelve VMs, 1 to 11 subscribing hosts) were taken on a VM
+  host running a research kernel and are discarded (2026-12-29); they are to be taken again on a stock kernel.
 
 ## vine-0.5 (2026-12-28) - fixes after a code review; licence lines; no machine paths
 - A referenced buffer that a publisher reuses is no longer left half-written when a message over UDP is given
