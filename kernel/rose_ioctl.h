@@ -748,16 +748,23 @@ struct rose_mirror_put {
  *                  receiver slows the link, and the ring skips to the newest.
  *   ROSE_VINE_UDP  UDP datagrams, one per fragment, nothing resent: a message
  *                  with a lost fragment is dropped.
- * IPv4 only. A receiving end serves one sending host at a time. */
+ * IPv4 only. A receiving end serves one sending host at a time.
+ *
+ * A UDP endpoint whose address is a multicast group is a group link. CONNECT:
+ * every message is sent once, to the group, however many hosts ask for it.
+ * LISTEN: the host joins the group and receives what the sending host sends
+ * to it; what it sends back (its profile, its requests) goes to that host
+ * alone. */
 #define ROSE_VINE_TCP  1
 #define ROSE_VINE_UDP  2
 
 struct rose_vine_endpoint {
 	__u32 proto;     /* ROSE_VINE_TCP or ROSE_VINE_UDP */
-	__u32 addr;      /* IPv4 address in network byte order; LISTEN: local address, 0 = any */
+	__u32 addr;      /* IPv4 address in network byte order; LISTEN: local address, 0 = any; or a group */
 	__u16 port;      /* host byte order */
 	__u16 flags;     /* CONNECT: ROSE_VINE_F_* */
-	__u16 _pad[2];   /* zero */
+	__u32 local;     /* group links: this host's address on the interface to use, 0 = the
+	                  * routing table's choice; otherwise zero */
 };
 
 /* CONNECT: advertise every topic that has a publisher on this host, without a

@@ -2,11 +2,18 @@
 // Copyright (c) 2026 Heeseung Jo, AngryOvO
 /* rose_vine_tool.c : bring up this host's Vine links and keep them up.
  *
- *   rose_vine [--udp|--tcp] [--port N] [--listen] [--peer IP[:PORT]]... [--topic NAME]... [--every S]
+ *   rose_vine [--udp|--tcp] [--port N] [--listen] [--join GROUP] [--if ADDR]
+ *             [--peer IP[:PORT]]... [--topic NAME]... [--every S]
  *
  * --listen     receive from other hosts on the port (one sending host)
  * --peer       send to that host: advertise every topic that has a publisher
  *              here, or only the --topic ones if any are given
+ *
+ * Group links (UDP): one send reaches every host that asked.
+ * --peer GROUP send to a multicast group (239.x.x.x) instead of one host
+ * --join GROUP with --listen: receive what the sending host sends to the group
+ * --if ADDR    this host's address on the network the group is on; without
+ *              it the routing table chooses the interface
  *
  * Programs on this host need nothing: a publisher's topic is advertised, and
  * sent to a host once a program there subscribes to it. The links live as long
@@ -14,7 +21,9 @@
  * at exit, and on SIGUSR1) and ends on SIGINT or SIGTERM.
  *
  * Two hosts, both directions:
- *   A$ rose_vine --listen --peer B          B$ rose_vine --listen --peer A */
+ *   A$ rose_vine --listen --peer B          B$ rose_vine --listen --peer A
+ * One host to many, its messages sent once:
+ *   A$ rose_vine --peer 239.77.1.1 --if A   B,C,..$ rose_vine --listen --join 239.77.1.1 --if <own address> */
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -54,7 +63,8 @@ static void show(int fd, const char *what)
 
 int main(int argc, char **argv)
 {
-	const char *peers[MAX_LINKS], *topics[32];
+	const char *peers[MAX_LINKS], *topics[32], *join = NULL, *ifa = NULL;
+	uint32_t local = 0;
 	char label[MAX_LINKS][64];
 	int fds[MAX_LINKS], n = 0, np = 0, nt = 0, listen_on = 0, port = 7400, every = 5, i, k;
 	uint32_t proto = ROSE_VINE_UDP;
@@ -66,22 +76,31 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--listen")) listen_on = 1;
 		else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--every") && i + 1 < argc) every = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--join") && i + 1 < argc) join = argv[++i];
+		else if (!strcmp(argv[i], "--if") && i + 1 < argc) ifa = argv[++i];
 		else if (!strcmp(argv[i], "--peer") && i + 1 < argc && np < MAX_LINKS - 1) peers[np++] = argv[++i];
 		else if (!strcmp(argv[i], "--topic") && i + 1 < argc && nt < 32) topics[nt++] = argv[++i];
 		else {
-			fprintf(stderr, "usage: %s [--udp|--tcp] [--port N] [--listen] [--peer IP[:PORT]]... [--topic NAME]... [--every S]\n", argv[0]);
+			fprintf(stderr, "usage: %s [--udp|--tcp] [--port N] [--listen] [--join GROUP] [--if ADDR] [--peer IP[:PORT]]... [--topic NAME]... [--every S]\n", argv[0]);
 			return 2;
 		}
 	}
 	if (!listen_on && !np) { fprintf(stderr, "nothing to do: give --listen and/or --peer\n"); return 2; }
+	if (ifa && inet_pton(AF_INET, ifa, &local) != 1) { fprintf(stderr, "bad address %s\n", ifa); return 2; }
+	if (join && (!listen_on || proto != ROSE_VINE_UDP)) { fprintf(stderr, "--join goes with --listen, over udp\n"); return 2; }
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGUSR1, on_sig);
 
 	if (listen_on) {
 		memset(&ep, 0, sizeof(ep)); ep.proto = proto; ep.port = (uint16_t)port;
+		if (join) {
+			if (inet_pton(AF_INET, join, &ep.addr) != 1 || (ntohl(ep.addr) >> 28) != 14) { fprintf(stderr, "not a group address: %s\n", join); return 2; }
+			ep.local = local;
+		}
 		fds[n] = open("/dev/rose", O_RDWR);
 		if (fds[n] < 0 || ioctl(fds[n], ROSE_VINE_LISTEN, &ep)) { perror("listen"); return 1; }
-		snprintf(label[n], sizeof(label[n]), "(port %d)", port);
+		if (join) snprintf(label[n], sizeof(label[n]), "(group %.40s:%d)", join, port);
+		else snprintf(label[n], sizeof(label[n]), "(port %d)", port);
 		n++;
 	}
 	for (i = 0; i < np; i++) {
@@ -93,6 +112,10 @@ int main(int argc, char **argv)
 		memset(&ep, 0, sizeof(ep)); ep.proto = proto; ep.port = (uint16_t)pport;
 		ep.flags = nt ? 0 : ROSE_VINE_F_ALL;
 		if (inet_pton(AF_INET, ip, &ep.addr) != 1) { fprintf(stderr, "bad address %s\n", peers[i]); return 2; }
+		if ((ntohl(ep.addr) >> 28) == 14) {
+			if (proto != ROSE_VINE_UDP) { fprintf(stderr, "a group (%s) is for udp\n", ip); return 2; }
+			ep.local = local;
+		}
 		fds[n] = open("/dev/rose", O_RDWR);
 		if (fds[n] < 0 || ioctl(fds[n], ROSE_VINE_CONNECT, &ep)) { perror("connect"); return 1; }
 		for (k = 0; k < nt; k++) {

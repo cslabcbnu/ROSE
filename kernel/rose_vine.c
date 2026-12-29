@@ -46,6 +46,7 @@
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <net/net_namespace.h>
+#include <net/route.h>
 #include "rose_vine_wire.h"
 
 /* Receive buffer of a UDP link's socket. A message is thousands of datagrams
@@ -146,6 +147,7 @@ MODULE_PARM_DESC(vine_zerocopy, "Vine links send references to message pages ins
 #define ROSE_VINE_HELD_MAX     24       /* messages sent whose pages may still be referenced */
 #define ROSE_VINE_REQ_LIFE     (7 * HZ / 2)   /* a request not renewed for this long has lapsed */
 #define ROSE_VINE_ANNOUNCE     HZ       /* how often topics (and, on datagrams, HELLO) are repeated */
+#define ROSE_VINE_PEERS_MAX    32       /* hosts a group link keeps the requests of */
 
 struct rose_vine_link;
 
@@ -193,7 +195,12 @@ struct rose_vine_link {
 	struct net  *net;
 	const struct rose_vine_xport *x;
 	u32 role, proto;
-	struct sockaddr_in addr;        /* tx: the peer; rx: where we listen */
+	struct sockaddr_in addr;        /* tx: the peer, or the group; rx: where we listen */
+	bool group;                     /* addr is a multicast group: one send reaches every host that joined */
+	__be32 local;                   /* group: this host's address on the interface to use */
+	bool grp_gso;                   /* group, tx: the interface takes runs of datagrams */
+	struct { bool used; u32 host_id, boot; unsigned long seen; } peers[ROSE_VINE_PEERS_MAX];   /* group, tx */
+	u32 peers_n;
 
 	struct mutex sock_lock;         /* sock, lsock, stopping */
 	struct socket *sock;            /* tx: to the peer; rx: the datagram socket or the accepted stream */
@@ -226,6 +233,8 @@ struct rose_vine_link {
 		u32  name_hash;         /* the topic id could have been given to another topic since */
 		int  sub_id;            /* -1 until the other host asks for the topic */
 		unsigned long req_stamp;
+		u32  want;              /* group: bit per peers[] slot that asks for it ... */
+		unsigned long want_at[ROSE_VINE_PEERS_MAX];   /* ... and when it last did */
 	} exp[ROSE_VINE_MAX_EXPORTS];
 	u32 *scan_hash;
 	u32 exp_n, req_n;
@@ -250,6 +259,7 @@ struct rose_vine_link {
 	unsigned long *asked;           /* peer's topic_refs we have asked for */
 	struct { u32 seq; bool has; } *done;   /* per topic_ref: the last message registered (datagram links) */
 	u64 rx_stale;                   /* dropped: older than one already registered */
+	u64 rx_unasked;                 /* group: for a topic another host asked for, not this one */
 	u32 asked_n;
 	struct rose_vine_asm *parts;
 	u8 *buf;                        /* a datagram, or a stream's headers and skipped bytes */
@@ -512,6 +522,8 @@ static int vine_send(struct rose_vine_link *l, struct socket *s, struct kvec *v,
 	struct msghdr msg = { .msg_flags = flags | MSG_NOSIGNAL };
 	int r;
 
+	if (!to && l->group && l->role == ROSE_VINE_ROLE_TX)
+		to = &l->addr;
 	if (to) {
 		msg.msg_name = to;
 		msg.msg_namelen = sizeof(*to);
@@ -643,6 +655,68 @@ static void vine_rx_reset(struct rose_vine_link *l)
 	memset(l->done, 0, MAX_TOPICS * sizeof(*l->done));
 }
 
+/* The slot of a host on a group link's sending end (-1: no room). A host not
+ * heard from for a while gives its slot up to a new one. */
+static int vine_peer_slot(struct rose_vine_link *l, u32 hid)
+{
+	int i, k, free = -1;
+
+	if (!l->group)
+		return 0;
+	for (i = 0; i < ROSE_VINE_PEERS_MAX; i++) {
+		if (l->peers[i].used && l->peers[i].host_id == hid) {
+			l->peers[i].seen = jiffies;
+			return i;
+		}
+		if (free < 0 && (!l->peers[i].used ||
+				 time_after(jiffies, l->peers[i].seen + 4 * ROSE_VINE_REQ_LIFE)))
+			free = i;
+	}
+	if (free < 0)
+		return -1;
+	if (!l->peers[free].used)
+		l->peers_n++;
+	for (k = 0; k < ROSE_VINE_MAX_EXPORTS; k++)
+		l->exp[k].want &= ~BIT(free);
+	l->peers[free].used = true;
+	l->peers[free].host_id = hid;
+	l->peers[free].boot = 0;
+	l->peers[free].seen = jiffies;
+	return free;
+}
+
+/* A HELLO on a group link's sending end: one of the hosts that joined. The
+ * link is up once any host with our profile answered; a host with another
+ * profile is not sent to because it does not ask (it refuses us on its side),
+ * and what it would ask for is ignored. */
+static void vine_group_hello(struct rose_vine_link *l, const struct rose_vine_whdr *h,
+			     const struct rose_vine_profile *p)
+{
+	u32 boot = le32_to_cpu(h->boot);
+	int slot, k;
+
+	if (rose_vine_profile_check(p) || p->host_id == host_id) {
+		pr_warn_ratelimited("ROSE: vine group link: host %u ignored (its profile differs, or it has our host_id)\n",
+				    p->host_id);
+		return;
+	}
+	slot = vine_peer_slot(l, p->host_id);
+	if (slot < 0)
+		return;
+	if (l->peers[slot].boot != boot) {
+		/* New, or restarted: what it asked for before no longer counts. */
+		for (k = 0; k < ROSE_VINE_MAX_EXPORTS; k++)
+			l->exp[k].want &= ~BIT(slot);
+		l->peers[slot].boot = boot;
+		pr_info("ROSE: vine group link: host %u joined [%pI4, boot %08x], %u host(s)\n",
+			p->host_id, &l->addr.sin_addr, boot, l->peers_n);
+	}
+	l->peer = *p;
+	l->peer_boot = boot;
+	l->peer_seen = true;
+	WRITE_ONCE(l->state, ROSE_VINE_ST_UP);
+}
+
 /* A HELLO arrived. The link is up only if the other host's profile equals
  * ours in everything a message image depends on. */
 static void vine_peer_hello(struct rose_vine_link *l, const struct rose_vine_whdr *h,
@@ -653,6 +727,10 @@ static void vine_peer_hello(struct rose_vine_link *l, const struct rose_vine_whd
 		       memcmp(&l->peer, p, sizeof(*p)) != 0;
 	int ret;
 
+	if (l->group && l->role == ROSE_VINE_ROLE_TX) {
+		vine_group_hello(l, h, p);
+		return;
+	}
 	if (!changed)
 		return;
 	l->peer = *p;
@@ -957,6 +1035,11 @@ static int vine_rx_data(struct rose_vine_link *l, const struct rose_vine_whdr *h
 	node = le32_to_cpu(w->node_id);
 	/* Only from a peer whose profile matched, only for a topic it announced
 	 * and we accepted, and only into a band that is that host's. */
+	if (l->group && ref < MAX_TOPICS && !test_bit(ref, l->asked)) {
+		/* The group carries what any host asked for. */
+		l->rx_unasked++;
+		return vine_src_skip(src);
+	}
 	if (READ_ONCE(l->state) != ROSE_VINE_ST_UP || ref >= MAX_TOPICS || l->tmap[ref] <= 0 ||
 	    node >= MAX_NODES || node / host_nodes != l->peer.host_id) {
 		l->rx_refused++;
@@ -1374,6 +1457,10 @@ static int vine_out_flush_gso(struct rose_vine_link *l, struct socket *s, int fl
 		msg.msg_controllen = sizeof(cbuf);
 		l->tx_gso++;
 	}
+	if (l->group) {
+		msg.msg_name = &l->addr;
+		msg.msg_namelen = sizeof(l->addr);
+	}
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, o->bv, o->n, len);
 	r = sock_sendmsg(s, &msg);
 	if (o->recs) {
@@ -1509,6 +1596,7 @@ static int vine_tx_unsub(struct rose_vine_link *l, struct socket *s, int i)
 	vine_keep_return(l, l->exp[i].topic_id);
 	(void)rose_do_unsubscribe(l->f, l->exp[i].topic_id, l->exp[i].sub_id);
 	l->exp[i].sub_id = -1;
+	l->exp[i].want = 0;
 	l->req_n--;
 	return 0;
 }
@@ -1543,20 +1631,26 @@ static void vine_tx_request(struct rose_vine_link *l, struct socket *s,
 	u64 hash = le64_to_cpu(q->layout_hash);
 	struct rose_topic_info info;
 	struct rose_topic *t;
-	int i;
+	int i, k, slot;
 
 	for (i = 0; i < ROSE_VINE_MAX_EXPORTS; i++)
 		if (l->exp[i].valid && (u32)l->exp[i].topic_id == ref)
 			break;
 	if (i == ROSE_VINE_MAX_EXPORTS || l->exp[i].refused)
 		return;
+	slot = vine_peer_slot(l, le32_to_cpu(q->host_id));
+	if (slot < 0 || (l->group && !l->peers[slot].boot))
+		return;      /* a group link hears a host's profile before its requests */
 	if (!le32_to_cpu(q->want)) {
+		/* On a group the topic is read until the last host stops asking. */
+		l->exp[i].want &= ~BIT(slot);
+		for (k = 0; k < ROSE_VINE_PEERS_MAX; k++)
+			if ((l->exp[i].want & BIT(k)) &&
+			    !time_after(jiffies, l->exp[i].want_at[k] + ROSE_VINE_REQ_LIFE))
+				return;
 		(void)vine_tx_unsub(l, s, i);
 		return;
 	}
-	l->exp[i].req_stamp = jiffies;
-	if (l->exp[i].sub_id >= 0)
-		return;
 
 	t = &g_topics[ref];
 	memset(&info, 0, sizeof(info));
@@ -1567,9 +1661,22 @@ static void vine_tx_request(struct rose_vine_link *l, struct socket *s,
 	}
 	if (hash && t->layout_hash && hash != t->layout_hash) {
 		mutex_unlock(&g_topics_lock);
+		if (l->group) {
+			/* The other hosts of the group keep the topic. */
+			pr_warn_ratelimited("ROSE: vine request for %s from host %u ignored: its subscribers expect another layout\n",
+					    t->name, le32_to_cpu(q->host_id));
+			return;
+		}
 		l->exp[i].refused = true;
 		pr_warn("ROSE: vine request for %s from host %u refused: its subscribers expect another layout\n",
 			t->name, l->peer.host_id);
+		return;
+	}
+	l->exp[i].req_stamp = jiffies;
+	l->exp[i].want |= BIT(slot);
+	l->exp[i].want_at[slot] = jiffies;
+	if (l->exp[i].sub_id >= 0) {
+		mutex_unlock(&g_topics_lock);
 		return;
 	}
 	strscpy(info.topic_name, t->name, sizeof(info.topic_name));
@@ -1589,7 +1696,7 @@ static void vine_tx_request(struct rose_vine_link *l, struct socket *s,
 	mutex_unlock(&t->lock);
 	l->exp[i].sub_id = info.sub_id;
 	l->req_n++;
-	pr_info("ROSE: vine host %u asked for %s\n", l->peer.host_id, info.topic_name);
+	pr_info("ROSE: vine host %u asked for %s\n", le32_to_cpu(q->host_id), info.topic_name);
 }
 
 /* The message's segments: the master slot and the slots it points into. The
@@ -1650,11 +1757,14 @@ static u32 vine_frag_max(u32 segc)
 /* Can the device this link sends through take a run of datagrams as one
  * packet? The stack refuses such a send unless the device fills in checksums,
  * and builds it only from separate pieces. */
-static bool vine_gso_ok(struct socket *s)
+static bool vine_gso_ok(struct rose_vine_link *l, struct socket *s)
 {
-	struct dst_entry *d = sk_dst_get(s->sk);
+	struct dst_entry *d;
 	bool ok = false;
 
+	if (l->group)
+		return l->grp_gso;   /* no connected route to ask: looked up when the link opened */
+	d = sk_dst_get(s->sk);
 	if (d) {
 		ok = d->dev && (d->dev->features & (NETIF_F_IP_CSUM | NETIF_F_HW_CSUM)) &&
 		     (d->dev->features & NETIF_F_SG);
@@ -1752,7 +1862,7 @@ static int vine_tx_msg(struct rose_vine_link *l, struct socket *s, int topic_id,
 		frag_cnt = vine_frag_count(segs, segc, max);
 		if (!frag_cnt || frag_cnt > ROSE_VINE_FRAG_MAX)
 			goto skip;
-		if (vine_udp_gso && !l->gso_off && frag_cnt >= 4 && vine_gso_ok(s)) {
+		if (vine_udp_gso && !l->gso_off && frag_cnt >= 4 && vine_gso_ok(l, s)) {
 			/* Fragments of one size that divides a page, so that every
 			 * datagram but the last of a run is the same length. */
 			u32 fsz = min_t(u32, rounddown_pow_of_two(max), PAGE_SIZE);
@@ -1991,6 +2101,7 @@ static int vine_tx_scan(struct rose_vine_link *l, struct socket *s)
 		l->exp[i].topic_id = id;
 		l->exp[i].name_hash = l->scan_hash[id];
 		l->exp[i].sub_id = -1;
+		l->exp[i].want = 0;
 		n++;
 	}
 	l->exp_n = n;
@@ -2063,6 +2174,29 @@ static int vine_tx_poll(struct rose_vine_link *l, struct socket *s)
 	}
 }
 
+/* The sending end of a group link: datagrams leave by the chosen interface,
+ * reach the hosts on its network only, and do not come back to this host. */
+static int vine_group_tx_setup(struct rose_vine_link *l, struct socket *s)
+{
+	struct ip_mreqn mr = { .imr_address.s_addr = l->local };
+	struct flowi4 fl4 = { .daddr = l->addr.sin_addr.s_addr, .saddr = l->local };
+	struct rtable *rt;
+	int zero = 0, ret;
+
+	ret = s->ops->setsockopt(s, SOL_IP, IP_MULTICAST_LOOP, KERNEL_SOCKPTR(&zero), sizeof(zero));
+	if (!ret && l->local)
+		ret = s->ops->setsockopt(s, SOL_IP, IP_MULTICAST_IF, KERNEL_SOCKPTR(&mr), sizeof(mr));
+	if (ret)
+		return ret;
+	rt = ip_route_output_key(l->net, &fl4);
+	if (IS_ERR(rt))
+		return PTR_ERR(rt);
+	l->grp_gso = rt->dst.dev && (rt->dst.dev->features & (NETIF_F_IP_CSUM | NETIF_F_HW_CSUM)) &&
+		     (rt->dst.dev->features & NETIF_F_SG);
+	ip_rt_put(rt);
+	return 0;
+}
+
 /* Open the socket to the peer and exchange profiles. */
 static int vine_tx_open(struct rose_vine_link *l)
 {
@@ -2076,6 +2210,25 @@ static int vine_tx_open(struct rose_vine_link *l)
 	vine_sock_tune(l, s);
 	if (l->x->stream)
 		sock_no_linger(s->sk);       /* closing discards what was not sent: see vine_tx_fail */
+	if (l->group) {
+		/* Not connected: the answers come from each host's own address.
+		 * Every send names the group. */
+		ret = vine_group_tx_setup(l, s);
+		if (ret) {
+			sock_release(s);
+			return ret;
+		}
+		vine_sock_hook(l, s);
+		ret = vine_sock_set(l, s);
+		if (ret)
+			return ret;
+		/* Nobody need be there yet: the link is up when the first host
+		 * answers one of the periodic HELLOs. */
+		l->peer_seen = false;
+		WRITE_ONCE(l->state, ROSE_VINE_ST_IDLE);
+		l->announce_now = true;
+		return 0;
+	}
 	s->sk->sk_sndtimeo = 2 * HZ;         /* bounds the connect */
 	ret = kernel_connect(s, (struct sockaddr *)&l->addr, sizeof(l->addr), 0);
 	s->sk->sk_sndtimeo = MAX_SCHEDULE_TIMEOUT;
@@ -2267,8 +2420,11 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 	if (copy_from_user(&ep, uarg, sizeof(ep)))
 		return -EFAULT;
 	if ((ep.proto != ROSE_VINE_TCP && ep.proto != ROSE_VINE_UDP) || !ep.port ||
-	    ep._pad[0] || ep._pad[1] || (ep.flags & ~ROSE_VINE_F_ALL) ||
+	    (ep.flags & ~ROSE_VINE_F_ALL) ||
 	    (role == ROSE_VINE_ROLE_TX ? !ep.addr : ep.flags))
+		return -EINVAL;
+	/* A group is for datagrams; only a group link names an interface. */
+	if (ipv4_is_multicast(ep.addr) ? ep.proto != ROSE_VINE_UDP : ep.local != 0)
 		return -EINVAL;
 	/* Without a range of its own this host has no room for another host's
 	 * bands, and its own would collide with the other's. */
@@ -2288,6 +2444,8 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 	l->addr.sin_family = AF_INET;
 	l->addr.sin_addr.s_addr = ep.addr;
 	l->addr.sin_port = htons(ep.port);
+	l->group = ipv4_is_multicast(ep.addr);
+	l->local = ep.local;
 	mutex_init(&l->sock_lock);
 	mutex_init(&l->ctl_lock);
 	mutex_init(&l->tx_lock);
@@ -2316,6 +2474,12 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 			goto err;
 		sock_set_reuseaddr(s->sk);
 		ret = kernel_bind(s, (struct sockaddr *)&l->addr, sizeof(l->addr));
+		if (!ret && l->group) {
+			/* Bound to the group: only what is sent to it arrives here. */
+			struct ip_mreqn mr = { .imr_multiaddr.s_addr = ep.addr, .imr_address.s_addr = ep.local };
+
+			ret = s->ops->setsockopt(s, SOL_IP, IP_ADD_MEMBERSHIP, KERNEL_SOCKPTR(&mr), sizeof(mr));
+		}
 		if (!ret && l->x->stream)
 			ret = kernel_listen(s, 4);
 		if (ret) {
@@ -2354,9 +2518,9 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 	mutex_lock(&g_vine_links_lock);
 	list_add_tail(&l->links, &g_vine_links);
 	mutex_unlock(&g_vine_links_lock);
-	pr_info("ROSE: vine %s link opened [%s %pI4:%u]\n",
+	pr_info("ROSE: vine %s link opened [%s %pI4:%u%s]\n",
 		role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->x->name,
-		&l->addr.sin_addr, ep.port);
+		&l->addr.sin_addr, ep.port, l->group ? ", group" : "");
 	return 0;
 err:
 	vine_link_free(l);
@@ -2506,9 +2670,9 @@ static void rose_vine_close(struct file *f)
 	mutex_lock(&l->tx_lock);
 	mutex_unlock(&l->tx_lock);
 	f->private_data = NULL;
-	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB stale=%llu gso=%llu reads=%llu dgrams=%llu]\n",
+	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB stale=%llu gso=%llu reads=%llu dgrams=%llu unasked=%llu hosts=%u]\n",
 		l->role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->tx_msgs, l->rx_msgs,
 		l->rx_conflict, l->rx_incomplete, l->rx_refused, l->rx_bad,
-		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10, l->rx_stale, l->tx_gso, l->rx_reads, l->rx_dgrams);
+		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10, l->rx_stale, l->tx_gso, l->rx_reads, l->rx_dgrams, l->rx_unasked, l->peers_n);
 	vine_link_free(l);
 }
