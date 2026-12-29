@@ -36,6 +36,7 @@
 #include <linux/net.h>
 #include <linux/in.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/random.h>
 #include <linux/delay.h>
 #include <linux/nsproxy.h>
@@ -51,6 +52,29 @@
  * arriving faster than one thread places them, and the system default (about
  * 200 KB) holds a fraction of one large message. Set directly, so it is not
  * capped by net.core.rmem_max. 0 = leave the system default. */
+/* A message of many fragments costs one trip through the network stack per
+ * datagram when each is sent by itself (about 750 for 1 MB). With this on, the
+ * fragments of such a message are made the same size and handed over many at a
+ * time; the stack, or the device, cuts them into datagrams (UDP GSO). The
+ * receiving end sees ordinary datagrams. The bytes are copied once on the way,
+ * as a socket buffer cannot reference that many separate pieces. */
+static bool vine_udp_gso = true;
+module_param(vine_udp_gso, bool, 0644);
+MODULE_PARM_DESC(vine_udp_gso, "Send the fragments of a large message many per send call (UDP GSO); 0 = one send call per datagram");
+
+/* The other half: let the stack hand a run of same-size datagrams from one
+ * sender to the link as one read (UDP GRO) instead of one read per datagram. */
+static bool vine_udp_gro = true;
+module_param(vine_udp_gro, bool, 0644);
+MODULE_PARM_DESC(vine_udp_gro, "Take runs of datagrams from a UDP link in one read (UDP GRO); 0 = one read per datagram");
+
+/* A datagram socket lets only so many bytes wait for the device at a time
+ * (about 208 KB by default) and the sender sleeps until some have left, several
+ * times per large message. 0 leaves the system default. */
+static unsigned int vine_udp_sndbuf_kb;
+module_param(vine_udp_sndbuf_kb, uint, 0644);
+MODULE_PARM_DESC(vine_udp_sndbuf_kb, "Send buffer of a UDP Vine link, in KB (0 = system default)");
+
 static unsigned int vine_udp_rcvbuf_kb = 4096;
 module_param(vine_udp_rcvbuf_kb, uint, 0644);
 MODULE_PARM_DESC(vine_udp_rcvbuf_kb, "Receive buffer of a UDP Vine link, in KB (0 = system default)");
@@ -117,7 +141,8 @@ MODULE_PARM_DESC(vine_zerocopy, "Vine links send references to message pages ins
 #define ROSE_VINE_DGRAM_MAX    1472     /* UDP payload that fits a 1500-byte Ethernet frame */
 #define ROSE_VINE_THDR_MAX     sizeof(struct rose_vine_wtopic)
 #define ROSE_VINE_FRAG_MAX     (1u << 20)
-#define ROSE_VINE_OUT_BV       34       /* pieces in one send call: headers and page runs */
+#define ROSE_VINE_OUT_BV       128
+#define ROSE_VINE_RXBUF        65536    /* a datagram, or a run of them joined by the stack */      /* pieces in one send call: headers and page runs */
 #define ROSE_VINE_HELD_MAX     24       /* messages sent whose pages may still be referenced */
 #define ROSE_VINE_REQ_LIFE     (7 * HZ / 2)   /* a request not renewed for this long has lapsed */
 #define ROSE_VINE_ANNOUNCE     HZ       /* how often topics (and, on datagrams, HELLO) are repeated */
@@ -229,7 +254,10 @@ struct rose_vine_link {
 	struct rose_vine_asm *parts;
 	u8 *buf;                        /* a datagram, or a stream's headers and skipped bytes */
 
-	u64 tx_msgs, tx_bytes, tx_skipped, tx_sends, tx_records;
+	u64 tx_msgs, tx_bytes, tx_skipped, tx_sends, tx_records, tx_gso;
+	bool gro;                /* the socket hands over runs of datagrams */
+	u64 rx_reads, rx_dgrams;
+	bool gso_off;            /* a batched send failed: one send call per datagram from then on */
 	u64 rx_msgs, rx_bytes, rx_conflict, rx_incomplete, rx_refused, rx_bad;
 	u64 rx_staged;                  /* bytes that went through a stage buffer */
 	u32 test_n;
@@ -462,6 +490,17 @@ static void vine_sock_tune(struct rose_vine_link *l, struct socket *s)
 		s->sk->sk_userlocks |= SOCK_RCVBUF_LOCK;
 		WRITE_ONCE(s->sk->sk_rcvbuf, (int)min_t(u64, (u64)vine_udp_rcvbuf_kb << 10, INT_MAX / 2));
 		release_sock(s->sk);
+	}
+	if (!l->x->stream && vine_udp_sndbuf_kb) {
+		lock_sock(s->sk);
+		s->sk->sk_userlocks |= SOCK_SNDBUF_LOCK;
+		WRITE_ONCE(s->sk->sk_sndbuf, (int)min_t(u64, (u64)vine_udp_sndbuf_kb << 10, INT_MAX / 2));
+		release_sock(s->sk);
+	}
+	if (!l->x->stream && vine_udp_gro) {
+		int one = 1;
+
+		l->gro = !s->ops->setsockopt(s, SOL_UDP, UDP_GRO, KERNEL_SOCKPTR(&one), sizeof(one));
 	}
 }
 
@@ -1074,45 +1113,76 @@ static int vine_rx_stream_one(struct rose_vine_link *l, struct socket *s)
 	return vine_rx_dispatch(l, s, &h, l->buf, &src);
 }
 
-/* The next datagram: one or more whole wire messages. */
-static int vine_rx_dgram_one(struct rose_vine_link *l, struct socket *s)
+/* One datagram: one or more whole wire messages. */
+static void vine_rx_dgram(struct rose_vine_link *l, struct socket *s, u8 *buf, u32 r,
+			  const struct sockaddr_in *from)
 {
-	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
-	struct kvec v = { .iov_base = l->buf, .iov_len = 2048 };
-	struct sockaddr_in from;
 	u32 pos = 0;
-	int r;
 
-	msg.msg_name = &from;
-	msg.msg_namelen = sizeof(from);
-	r = kernel_recvmsg(s, &msg, &v, 1, 2048, MSG_DONTWAIT);
-	/* 0 is the socket being shut down under us, not a datagram. */
-	if (r == 0 || r == -EAGAIN || r == -EINTR || r == -ERESTARTSYS)
-		return -EAGAIN;
-	if (r < 0)
-		return r;
-	while (pos < (u32)r) {
-		struct rose_vine_whdr *h = (void *)(l->buf + pos);
+	l->rx_dgrams++;
+	while (pos < r) {
+		struct rose_vine_whdr *h = (void *)(buf + pos);
 		struct vine_src src = { .l = l };
 		u32 hdr_len, len;
 
-		if ((u32)r - pos < sizeof(*h) || !vine_whdr_ok(h)) {
+		if (r - pos < sizeof(*h) || !vine_whdr_ok(h)) {
 			l->rx_bad++;
 			break;
 		}
 		hdr_len = le16_to_cpu(h->hdr_len);
 		len = sizeof(*h) + hdr_len + le32_to_cpu(h->body_len);
-		if (len > (u32)r - pos || len < sizeof(*h) + hdr_len) {
+		if (len > r - pos || len < sizeof(*h) + hdr_len) {
 			l->rx_bad++;
 			break;
 		}
 		if (l->role == ROSE_VINE_ROLE_RX && h->type == ROSE_VINE_W_HELLO)
-			l->peer_addr = from;
-		src.buf = l->buf + pos + sizeof(*h) + hdr_len;
+			l->peer_addr = *from;
+		src.buf = buf + pos + sizeof(*h) + hdr_len;
 		src.left = le32_to_cpu(h->body_len);
-		(void)vine_rx_dispatch(l, s, h, l->buf + pos + sizeof(*h), &src);
+		(void)vine_rx_dispatch(l, s, h, buf + pos + sizeof(*h), &src);
 		pos += len;
 	}
+}
+
+/* The next read: a datagram, or a run of datagrams of one size (the last may
+ * be shorter) that the stack joined; it says so with the size of each. */
+static int vine_rx_dgram_one(struct rose_vine_link *l, struct socket *s)
+{
+	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
+	struct kvec v = { .iov_base = l->buf, .iov_len = ROSE_VINE_RXBUF };
+	char cbuf[CMSG_SPACE(sizeof(int))];
+	struct sockaddr_in from;
+	struct cmsghdr *cm;
+	u32 seg = 0, pos;
+	int r;
+
+	msg.msg_name = &from;
+	msg.msg_namelen = sizeof(from);
+	if (l->gro) {
+		msg.msg_control = cbuf;
+		msg.msg_controllen = sizeof(cbuf);
+	}
+	r = kernel_recvmsg(s, &msg, &v, 1, ROSE_VINE_RXBUF, MSG_DONTWAIT);
+	/* 0 is the socket being shut down under us, not a datagram. */
+	if (r == 0 || r == -EAGAIN || r == -EINTR || r == -ERESTARTSYS)
+		return -EAGAIN;
+	if (r < 0)
+		return r;
+	l->rx_reads++;
+	if (l->gro) {
+		/* What is left of the control buffer tells how much was written. */
+		size_t used = sizeof(cbuf) - msg.msg_controllen;
+
+		cm = (struct cmsghdr *)cbuf;
+		if (used >= CMSG_LEN(sizeof(int)) && cm->cmsg_level == SOL_UDP && cm->cmsg_type == UDP_GRO)
+			seg = (u32)*(int *)CMSG_DATA(cm);
+	}
+	if (!seg || seg >= (u32)r) {
+		vine_rx_dgram(l, s, l->buf, (u32)r, &from);
+		return 0;
+	}
+	for (pos = 0; pos < (u32)r; pos += seg)
+		vine_rx_dgram(l, s, l->buf + pos, min_t(u32, seg, (u32)r - pos), &from);
 	return 0;
 }
 
@@ -1282,15 +1352,28 @@ static void vine_out_page(struct vine_out *o, struct page *page, u32 off, u32 le
  * on a datagram transport. With zc the stack takes references to the pages
  * instead of copying them (and copies after all where the device cannot
  * gather). */
-static int vine_out_flush(struct rose_vine_link *l, struct socket *s, int flags)
+static int vine_out_flush_gso(struct rose_vine_link *l, struct socket *s, int flags, u16 gso)
 {
 	struct vine_out *o = &l->out;
-	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | flags | (l->zc ? MSG_SPLICE_PAGES : 0) };
+	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL | flags | (l->zc && !gso ? MSG_SPLICE_PAGES : 0) };
+	char cbuf[CMSG_SPACE(sizeof(u16))];
 	size_t len = o->len;
 	int r;
 
 	if (!o->n)
 		return 0;
+	if (gso && len > gso) {
+		struct cmsghdr *cm = (struct cmsghdr *)cbuf;
+
+		memset(cbuf, 0, sizeof(cbuf));
+		cm->cmsg_level = SOL_UDP;
+		cm->cmsg_type = UDP_SEGMENT;
+		cm->cmsg_len = CMSG_LEN(sizeof(u16));
+		*(u16 *)CMSG_DATA(cm) = gso;
+		msg.msg_control = cbuf;
+		msg.msg_controllen = sizeof(cbuf);
+		l->tx_gso++;
+	}
 	iov_iter_bvec(&msg.msg_iter, ITER_SOURCE, o->bv, o->n, len);
 	r = sock_sendmsg(s, &msg);
 	if (o->recs) {
@@ -1301,6 +1384,11 @@ static int vine_out_flush(struct rose_vine_link *l, struct socket *s, int flags)
 	if (r < 0)
 		return r;
 	return (size_t)r == len ? 0 : -EIO;
+}
+
+static int vine_out_flush(struct rose_vine_link *l, struct socket *s, int flags)
+{
+	return vine_out_flush_gso(l, s, flags, 0);
 }
 
 /* Return the kept message of a topic (-1: of every topic). */
@@ -1559,9 +1647,25 @@ static u32 vine_frag_max(u32 segc)
 	       sizeof(struct rose_vine_wdata) - segc * sizeof(struct rose_vine_wseg);
 }
 
-static u32 vine_frag_count(const struct vine_seg *segs, u32 segc)
+/* Can the device this link sends through take a run of datagrams as one
+ * packet? The stack refuses such a send unless the device fills in checksums,
+ * and builds it only from separate pieces. */
+static bool vine_gso_ok(struct socket *s)
 {
-	u32 max = vine_frag_max(segc), i, n = 0;
+	struct dst_entry *d = sk_dst_get(s->sk);
+	bool ok = false;
+
+	if (d) {
+		ok = d->dev && (d->dev->features & (NETIF_F_IP_CSUM | NETIF_F_HW_CSUM)) &&
+		     (d->dev->features & NETIF_F_SG);
+		dst_release(d);
+	}
+	return ok;
+}
+
+static u32 vine_frag_count(const struct vine_seg *segs, u32 segc, u32 max)
+{
+	u32 i, n = 0;
 
 	for (i = 0; i < segc; i++) {
 		u64 full = segs[i].size >> PAGE_SHIFT;
@@ -1645,9 +1749,67 @@ static int vine_tx_msg(struct rose_vine_link *l, struct socket *s, int topic_id,
 		 * being put together if it fits, so small messages that are
 		 * waiting together travel together. */
 		max = vine_frag_max(segc);
-		frag_cnt = vine_frag_count(segs, segc);
+		frag_cnt = vine_frag_count(segs, segc, max);
 		if (!frag_cnt || frag_cnt > ROSE_VINE_FRAG_MAX)
 			goto skip;
+		if (vine_udp_gso && !l->gso_off && frag_cnt >= 4 && vine_gso_ok(s)) {
+			/* Fragments of one size that divides a page, so that every
+			 * datagram but the last of a run is the same length. */
+			u32 fsz = min_t(u32, rounddown_pow_of_two(max), PAGE_SIZE);
+			u16 gso = (u16)(hlen + fsz);
+
+			frag_cnt = vine_frag_count(segs, segc, fsz);
+			if (!frag_cnt || frag_cnt > ROSE_VINE_FRAG_MAX)
+				goto skip;
+			hd.w.frag_cnt = cpu_to_le32(frag_cnt);
+			if (vine_out_flush(l, s, 0))
+				goto skip;
+			for (i = 0; i < segc; i++) {
+				u64 off = 0;
+
+				while (off < segs[i].size) {
+					struct page *page = rose_payload_page(sn, segs[i].pg0 + (off >> PAGE_SHIFT));
+					u32 c = (u32)min3((u64)fsz, segs[i].size - off,
+							  (u64)(PAGE_SIZE - (off & ~PAGE_MASK)));
+
+					if (!page)
+						return -ENOMEM;
+					hd.w.seg_idx  = cpu_to_le16((u16)i);
+					hd.w.seg_off  = cpu_to_le64(off);
+					hd.w.frag_idx = cpu_to_le32(frag++);
+					vine_whdr(&hd.h, ROSE_VINE_W_DATA, th_len, c);
+					p = NULL;
+					if (o->n + 2 <= ROSE_VINE_OUT_BV && o->len + gso <= 65000 && o->recs < 64)
+						p = vine_out_hdr(o, hlen);
+					if (!p) {
+						if (vine_out_flush_gso(l, s, 0, gso))
+							goto gso_fail;
+						p = vine_out_hdr(o, hlen);
+						if (!p)
+							return -ENOMEM;
+					}
+					memcpy(p, &hd, hlen);
+					vine_out_page(o, page, (u32)(off & ~PAGE_MASK), c);
+					o->recs++;
+					off += c;
+					/* A short fragment can only be the last of a run. */
+					if (c < fsz && vine_out_flush_gso(l, s, 0, gso))
+						goto gso_fail;
+				}
+			}
+			if (vine_out_flush_gso(l, s, 0, gso))
+				goto gso_fail;
+			l->tx_msgs++;
+			l->tx_bytes += total;
+			return 1;
+gso_fail:
+			/* The device or route cannot do it: this message is lost,
+			 * the next ones go a datagram at a time. */
+			if (READ_ONCE(l->stopping))
+				return -ESHUTDOWN;
+			l->gso_off = true;
+			goto skip;
+		}
 		hd.w.frag_cnt = cpu_to_le32(frag_cnt);
 		for (i = 0; i < segc; i++) {
 			u64 off = 0;
@@ -2089,7 +2251,7 @@ static void vine_link_free(struct rose_vine_link *l)
 	vine_out_reset(&l->out);
 	kvfree(l->names);
 	kvfree(l->scan_hash);
-	kfree(l->buf);
+	kvfree(l->buf);
 	if (l->net)
 		put_net(l->net);
 	kfree(l);
@@ -2134,7 +2296,7 @@ static int rose_vine_open(struct file *f, struct rose_vine_endpoint __user *uarg
 	INIT_LIST_HEAD(&l->links);
 	mutex_init(&l->lock);
 	init_waitqueue_head(&l->wq);
-	l->buf = kmalloc(2048, GFP_KERNEL);
+	l->buf = kvmalloc(ROSE_VINE_RXBUF, GFP_KERNEL);
 	ret = -ENOMEM;
 	if (!l->buf)
 		goto err;
@@ -2344,9 +2506,9 @@ static void rose_vine_close(struct file *f)
 	mutex_lock(&l->tx_lock);
 	mutex_unlock(&l->tx_lock);
 	f->private_data = NULL;
-	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB stale=%llu]\n",
+	pr_info("ROSE: vine %s link closed [tx=%llu rx=%llu conflict=%llu incomplete=%llu refused=%llu bad=%llu inline=%llu staged=%lluKB stale=%llu gso=%llu reads=%llu dgrams=%llu]\n",
 		l->role == ROSE_VINE_ROLE_TX ? "sending" : "receiving", l->tx_msgs, l->rx_msgs,
 		l->rx_conflict, l->rx_incomplete, l->rx_refused, l->rx_bad,
-		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10, l->rx_stale);
+		l->role == ROSE_VINE_ROLE_TX ? l->tx_inline : l->rx_inline, l->rx_staged >> 10, l->rx_stale, l->tx_gso, l->rx_reads, l->rx_dgrams);
 	vine_link_free(l);
 }

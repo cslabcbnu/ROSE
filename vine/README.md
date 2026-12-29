@@ -532,3 +532,45 @@ arrives (tens of milliseconds for 4 MB, against the moment the publisher's own
 write takes on the sending host); `vine_stage_shared=2` trades a copy for that.
 A publisher that refills a buffer while the stack still reads the previous
 message's pages (zero-copy send) can also send a mix; nothing here prevents it.
+
+## Large messages on a UDP link: runs of datagrams per send and per read (2026-12-29)
+
+A UDP link sent each datagram with a send call of its own and read each with a read of its own: about 750 trips
+through the network stack on either side for 1 MB. Now the fragments of a message of four or more fragments are made
+one size (1024 bytes of payload, a size that divides a page) and handed to the stack up to 56 at a time (UDP GSO);
+the receiving socket takes runs of datagrams in one read (UDP GRO). The wire format is unchanged and the two ends
+need not agree: a run arrives as ordinary datagrams. Module parameters `vine_udp_gso`, `vine_udp_gro` (both on),
+`vine_udp_sndbuf_kb` (0 = system default; 4096 made no difference below).
+
+- The bytes of such a message are copied once on the way out; a socket buffer cannot reference that many pieces.
+- Smaller fragments: about 3 % more bytes on the wire.
+- A device that cannot take such a send (no checksum offload or no scatter-gather) is found out before sending and
+  gets one datagram per send as before.
+
+Server (x86) and Raspberry Pi 4 over the direct cable, PointCloud2, 10 Hz, one publisher and one subscriber, single
+runs. CPU is per message, the benchmark processes plus the link threads plus interrupt time.
+
+| | | delivered | median ms | p99 ms | publisher host CPU ms | subscriber host CPU ms |
+|---|---|---|---|---|---|---|
+| x86 to Pi, 1 MB | UDP before | 100 % | 14.4 | 16.5 | 10.9 | 20.4 |
+| | UDP now | 100 % | 11.8 | 12.1 | 1.4 | 16.1 |
+| | TCP | 100 % | 11.2 | 13.1 | 0.6 | 17.0 |
+| x86 to Pi, 4 MB | UDP before | 72 % | 45.4 | 48.2 | 40.6 | 66.0 |
+| | UDP now | 100 % | 42.3 | 43.3 | 3.8 | 61.8 |
+| | TCP | 100 % | 39.9 | 51.0 | 5.4 | 63.9 |
+| Pi to x86, 1 MB | UDP before | 100 % | 12.0 | 22.6 | 16.9 | 7.5 |
+| | UDP now | 100 % | 12.0 | 12.4 | 9.8 | 3.6 |
+| | TCP | 100 % | 11.8 | 12.9 | 10.4 | 4.0 |
+| Pi to x86, 4 MB | UDP before | 100 % | 42.3 | 55.5 | 39.5 | 19.9 |
+| | UDP now | 100 % | 42.1 | 44.0 | 12.6 | 11.1 |
+| | TCP | 100 % | 40.1 | 41.5 | 15.1 | 13.0 |
+
+Four 1 MB topics at once, x86 to Pi: 86 % delivered before (72 % on the worst topic), 98 % now. Array 64 KB x 4 topics:
+unchanged but for the x86 publisher's CPU (0.77 to 0.21 ms). Kernel logs clean on both hosts.
+
+Between VMs the gap to TCP stays (1 MB: 7.8 ms against 1.6 ms): a virtio NIC carries a TCP segment of 64 KB whole and
+has no such thing for UDP, so the guest cuts the run into packets itself. That is a property of the virtual link.
+
+Checked with the two-VM cases (their NIC has no checksum offload: the fallback), and with `test_vine` between two
+VMs whose NIC has it: 1 MB, 4 MB, 256 B + 64 KB and + 1 MB referenced, 100 000 B: nothing corrupt, nothing lost.
+
