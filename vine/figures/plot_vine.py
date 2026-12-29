@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Copyright (c) 2026 Heeseung Jo, AngryOvO
-"""ROSE Vine figures in the style of the RTAS paper's (bench/figures/plot_*.py): 1:1 latency by size, 1:N, M:N, stage breakdown.
+"""ROSE Vine figures in the style of the RTAS paper's (bench/figures/plot_*.py): 1:1 latency by size, 1:N, M:N, stage breakdown, large messages on the real link, UDP runs of datagrams, 1 to 11 subscribing hosts.
 Reads the result directories of the measurement harness (--data DIR, or $NP_OUT_DIR; default ../bench/out); writes vine_fig*.{pdf,png} next to this script (or --out DIR)."""
 import argparse, glob, json, os
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
@@ -27,6 +28,10 @@ def style(ax, grid="y"):
     ax.tick_params(colors=INK2, labelsize=FS["tick"], length=2.5, which="both")
     (ax.yaxis if grid == "y" else ax.xaxis).grid(True, color="#e6e4df", linewidth=0.6)
     ax.set_axisbelow(True)
+
+def plain_log(ax):
+    """log axis with plain numbers (0.2, 5, 100) instead of powers of ten"""
+    ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5))); ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}")); ax.yaxis.set_minor_formatter(NullFormatter())
 
 def handles(arms):
     return [Line2D([], [], color=HUE[a], marker=MK[a], ms=3.6, lw=1.3, linestyle=LS.get(a, "-"), label=LABEL[a]) for a in arms]
@@ -198,7 +203,107 @@ def fig_stage(out):
     fig.legend(handles=hs, fontsize=FS["legend"] - 0.3, frameon=False, ncol=3, loc="upper center", bbox_to_anchor=(0.5, 0.0), columnspacing=1.0)
     fig.tight_layout(pad=0.4); save(fig, out, "vine_fig5_stages")
 
+def bar(ax, x, v, w, arm, dl):
+    ax.bar(x, v, w * 0.9, color=HUE[arm], hatch="////" if arm == "vine_udp" else None, edgecolor="white" if arm == "vine_udp" else "none",
+           linewidth=0, alpha=1.0 if dl >= 99.5 else 0.45, zorder=3)
+
+def cross(ax, x, arm):
+    ax.text(x, 0, "×", ha="center", va="bottom", fontsize=FS["anno"] + 2, color=HUE[arm], transform=ax.get_xaxis_transform())
+
+def bar_handles(arms):
+    hs = [Patch(facecolor=HUE[a], hatch="////" if a == "vine_udp" else None, edgecolor="white" if a == "vine_udp" else "none", linewidth=0, label=LABEL[a]) for a in arms]
+    return hs + [Patch(facecolor=INK3, alpha=0.45, label="lost messages (% delivered, worst sub)"), Line2D([], [], color=INK2, marker="$×$", lw=0, ms=5, label="below 50% delivered")]
+
+# ---------- large messages on the real link, vine-0.6 (runs of datagrams on UDP links)
+def fig_large(out):
+    R = {}
+    for dd in ("mn5_base", "mn5_on"):
+        for p in glob.glob(f"{B}/{dd}/*/result.json"):
+            r = json.load(open(p)); R[(r["dir"], r["type"], r["M"], r["cfg"])] = r
+    arms = ["fastdds_udp", "fastdds_tcp", "cyclone_udp", "zenoh_tcp", "vine_udp", "vine_tcp"]
+    conds = [("Array64k", 4, "64 KB\n4 topics"), ("PointCloud1m", 1, "1 MB\n1 topic"), ("PointCloud1m", 4, "1 MB\n4 topics"), ("PointCloud4m", 1, "4 MB\n1 topic")]
+    cols = [("lat", "latency p50, tick p99 (ms, log)"), ("pub_host_cpu_ms_per_msg", "sending host CPU per message (ms, log)"), ("sub_host_cpu_ms_per_msg", "receiving host CPU per message (ms, log)")]
+    fig, axs = plt.subplots(2, 3, figsize=(7.1, 4.4)); w = 0.13
+    for row, d in enumerate(("x2pi", "pi2x")):
+        for ax, (key, yl) in zip(axs[row], cols):
+            for ci, (t, M, _) in enumerate(conds):
+                for ai, arm in enumerate(arms):
+                    r = R.get((d, t, M, arm)); x = ci + (ai - (len(arms) - 1) / 2) * w
+                    if not r or r["lat_ms"]["p50"] is None or r["delivery_min_sub"] < 50: cross(ax, x, arm); continue
+                    dl = r["delivery_min_sub"]; v = r["lat_ms"]["p50"] if key == "lat" else r[key]
+                    bar(ax, x, v, w, arm, dl); top = v
+                    if key == "lat":
+                        top = r["lat_ms"]["p99"]; ax.plot([x, x], [v, top], color=INK2, lw=0.6, zorder=4); ax.plot([x], [top], marker="_", color=INK2, ms=3, mew=0.6, zorder=4)
+                        if dl < 99.5: ax.text(x, top * 1.08, f"{dl:.0f}%", ha="center", va="bottom", fontsize=FS["anno"] - 1, color=INK2, rotation=90)
+            ax.set_yscale("log"); ax.set_xticks(range(len(conds))); ax.set_xticklabels([c[2] for c in conds], fontsize=FS["tick"] - 0.6)
+            lo, hi = ax.get_ylim(); ax.set_ylim(lo, hi * 1.6)
+            if row == 0: ax.set_title(yl, fontsize=FS["title"] - 1.2, color=INK)
+            style(ax)
+        axs[row][0].set_ylabel(DIRT[d], color=INK2, fontsize=FS["label"] - 0.8)
+    fig.legend(handles=bar_handles(arms), fontsize=FS["legend"], frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.5, 0.01), columnspacing=1.0)
+    fig.tight_layout(pad=0.4, h_pad=1.0); save(fig, out, "vine_fig6_large")
+
+# ---------- UDP link before and after runs of datagrams (vine-0.5 -> vine-0.6), with the TCP link
+def fig_udp_runs(out):
+    R = {}
+    for dd, tag in (("mn5_off", "off"), ("mn5_on", "on")):
+        for p in glob.glob(f"{B}/{dd}/*/result.json"):
+            r = json.load(open(p)); R[(r["dir"], r["type"], r["M"], r["cfg"], tag)] = r
+    rows = [("vine_udp", "off", "UDP link, one datagram per call (0.5)", "#9bbfe8", None), ("vine_udp", "on", "UDP link, runs of datagrams (0.6)", HUE["vine_udp"], "////"), ("vine_tcp", "on", "TCP link", "#1f5fae", None)]
+    conds = [("x2pi", "PointCloud1m", "1 MB"), ("x2pi", "PointCloud4m", "4 MB"), ("pi2x", "PointCloud1m", "1 MB"), ("pi2x", "PointCloud4m", "4 MB")]
+    cols = [("delivery_pct", "delivered (%)", False), ("pub_host_cpu_ms_per_msg", "sending host CPU\nper message (ms)", False), ("sub_host_cpu_ms_per_msg", "receiving host CPU\nper message (ms)", False), ("p99", "latency p99 (ms)", False)]
+    fig, axs = plt.subplots(1, 4, figsize=(7.1, 2.3)); w = 0.26
+    for ax, (key, title, _) in zip(axs, cols):
+        for ci, (d, t, _) in enumerate(conds):
+            for ri, (arm, tag, _, col, hatch) in enumerate(rows):
+                r = R.get((d, t, 1, arm, tag))
+                if not r: continue
+                v = r["lat_ms"]["p99"] if key == "p99" else r[key]; x = ci + (ri - 1) * w
+                ax.bar(x, v, w * 0.9, color=col, hatch=hatch, edgecolor="white" if hatch else "none", linewidth=0, zorder=3)
+                if key == "delivery_pct" and v < 99.5: ax.text(x, v + 2, f"{v:.0f}", ha="center", va="bottom", fontsize=FS["anno"], color=INK2)
+        ax.set_xticks(range(len(conds))); ax.set_xticklabels([c[2] for c in conds]); ax.set_title(title, fontsize=FS["title"] - 1.4, color=INK); style(ax)
+        ax.axvline(1.5, color=INK3, lw=0.5, linestyle=(0, (2, 2)))
+        for xc, lab in ((0.25, "x86 → Pi"), (0.75, "Pi → x86")): ax.text(xc, -0.2, lab, transform=ax.transAxes, ha="center", va="top", fontsize=FS["anno"] + 0.4, color=INK2)
+        if key == "delivery_pct": ax.set_ylim(0, 108)
+    hs = [Patch(facecolor=col, hatch=hatch, edgecolor="white" if hatch else "none", linewidth=0, label=lab) for _, _, lab, col, hatch in rows]
+    fig.legend(handles=hs, fontsize=FS["legend"], frameon=False, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.02), columnspacing=1.0)
+    fig.tight_layout(pad=0.4); save(fig, out, "vine_fig7_udp_runs")
+
+# ---------- one publishing host, 1..11 subscribing hosts (VMs)
+def fig_hosts(out):
+    R = {}
+    for p in glob.glob(f"{B}/mh1/*/result.json"):
+        r = json.load(open(p))
+        if r["cfg"] != "vine_udp": R[(r["type"], r["cfg"], r["H"])] = r           # vine_udp of mh1 predates 0.6
+    for p in glob.glob(f"{B}/mh2/*/result.json"):
+        r = json.load(open(p))
+        if r["cfg"] == "vine_udp": R[(r["type"], r["cfg"], r["H"])] = r
+    arms = ["fastdds_udp", "fastdds_tcp", "cyclone_udp", "zenoh_tcp", "vine_udp", "vine_tcp"]; HS = [1, 2, 4, 8, 11]
+    R = {(t, "zenoh_tcp" if c == "zenoh_rt" else c, h): r for (t, c, h), r in R.items()}
+    wl = [("Array1k", "Array 1 KB, 100 Hz, 4 topics"), ("Array64k", "Array 64 KB, 50 Hz, 4 topics"), ("PointCloud1m", "PointCloud2 1 MB, 10 Hz, 2 topics")]
+    met = [("lat", "latency p50 (ms, log)", 1.0), ("pub_host_cpu_ms_per_msg", "publishing host CPU\nper message (ms, log)", 1.0),
+           ("sub_host_cpu_ms_per_msg", "subscribing host CPU\nper message (ms, log)", 1.0), ("pub_wire_bytes_per_msg", "sent by the publishing host\nper message (MB, log)", 1e-6)]
+    fig, axs = plt.subplots(4, 3, figsize=(7.1, 7.0), sharex=True)
+    for ri, (key, yl, sc) in enumerate(met):
+        for ax, (t, title) in zip(axs[ri], wl):
+            for arm in arms:
+                ys, dl = [], []
+                for h in HS:
+                    r = R.get((t, arm, h)); v = None
+                    if r: v = r["lat_ms"]["p50"] if key == "lat" else r.get(key)
+                    ys.append(v * sc if v is not None and v > 0 else None); dl.append(r["delivery_min_reader"] if r else None)
+                line(ax, arm, HS, ys, dl)
+            ax.set_yscale("log"); ax.set_xticks(HS); ax.set_xticklabels(HS); style(ax); plain_log(ax)
+            if ri == 0: ax.set_title(title, fontsize=FS["title"] - 0.8, color=INK)
+            if ri == len(met) - 1: ax.set_xlabel("subscribing hosts", color=INK2, fontsize=FS["label"])
+        axs[ri][0].set_ylabel(yl, color=INK2, fontsize=FS["label"] - 1.0)
+    fig.legend(handles=handles(arms) + [Line2D([], [], color=INK2, marker="o", mfc="white", lw=0, ms=3.6, label="lost messages (<99.5%, worst reader); <50% not drawn")],
+               fontsize=FS["legend"], frameon=False, ncol=4, loc="upper center", bbox_to_anchor=(0.5, 0.01), handlelength=2.2, columnspacing=1.0)
+    fig.tight_layout(pad=0.4, h_pad=0.8); save(fig, out, "vine_fig8_hosts")
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(); ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__))); ap.add_argument("--data", default=B); a = ap.parse_args(); B = a.data
     os.makedirs(a.out, exist_ok=True)
-    fig_size(a.out); fig_fan(a.out); fig_mn(a.out); fig_stage(a.out)
+    for f in (fig_size, fig_fan, fig_mn, fig_stage, fig_large, fig_udp_runs, fig_hosts):
+        try: f(a.out)
+        except FileNotFoundError as e: print("skipped", f.__name__, "-", e.filename)
